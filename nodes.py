@@ -226,7 +226,7 @@ class ScaleLockedResidualKSampler:
 PATCH_LATTICE_CORRECTIONS = ("off", "final_latent")
 
 
-def _prepare_krea2_nag(settings, *, model, negative, cfg, sampler_name, schedule, regeneration_mode):
+def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name, schedule, regeneration_mode):
     """Validate an enabled NAG configuration before any sampling work."""
     if settings is None:
         return None
@@ -251,7 +251,7 @@ def _prepare_krea2_nag(settings, *, model, negative, cfg, sampler_name, schedule
             "the NAG sigma window [%g, %g] contains no sigma of the %d-step schedule; widen "
             "nag_sigma_start/nag_sigma_end" % (settings.sigma_end, settings.sigma_start, len(schedule) - 1)
         )
-    krea2_nag.preflight(model, settings, negative)
+    krea2_nag.preflight(model, settings, negative, positive)
     logger.info("Krea 2 NAG enabled: %s; attention dispatch: %s",
                 settings.describe(), krea2_nag.describe_backend(model))
     return settings
@@ -811,7 +811,7 @@ class Krea2TurboFlowAlignedRegenerate:
             full_lock_sigma=composition_lock_sigma,
         )
         nag_settings = _prepare_krea2_nag(
-            nag_settings, model=model, negative=negative, cfg=cfg, sampler_name=sampler_name,
+            nag_settings, model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
             schedule=schedule, regeneration_mode=regeneration_mode,
         )
         # Keep the opt-in out of ComfyUI sampler.extra_options and scope it to

@@ -68,6 +68,21 @@ tau 2.5 and alpha 0.25.
 - `refinement_only`: every higher-resolution pass. The planner is unguided.
 - `all`: both.
 
+A scope that guides only one side of a handoff changes the guidance field at
+that handoff; the Scale-Locked solver contracts are unchanged:
+
+- `refinement_only` in trajectory modes: composition-locked target steps
+  receive the unguided planner predictions (and, for SA-Solver PECE, the
+  unguided corrected planner anchors), and the target model is guided from the
+  lock release on. Multistep solver history across the release therefore
+  combines unguided planner predictions with guided target predictions, in the
+  same way it already combines planner predictions with target predictions.
+- `planner_only`: locked target steps reuse guided planner predictions, then
+  the target model continues without NAG after the release. The completed
+  planner latent passed to later stages is the guided result.
+- Every pass starts a fresh Spectrum session, so forecast history never spans
+  a handoff.
+
 `planner_final_upscale_only` performs no refinement evaluations, so
 `refinement_only` is rejected in that mode. Learned-only enlargement never
 evaluates the model and is never guided.

@@ -447,13 +447,20 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
                          (dict(nag_sigma_start=0.01, nag_sigma_end=0.005), "contains no sigma"),
                          (dict(regeneration_mode="planner_final_upscale_only", latent_upscale_method="interpolate",
                                nag_stage_scope="refinement_only"), "refinement_only"),
-                         (dict(nag_tau=0.5), "nag_tau")):
+                         (dict(nag_tau=0.5), "nag_tau"),
+                         (dict(reference=True), "reference latents")):
+        reference = kwargs.pop("reference", False)
+        saved = positive[0][1]
+        if reference:
+            positive[0][1] = {"reference_latents": [torch.zeros(1, 16, 1, 12, 14)]}
         try:
             sample(model, nag_enabled=True, steps=8, stage_megapixels="0.02", **kwargs)
         except ValueError as exc:
             assert text in str(exc), (text, str(exc))
         else:
             raise AssertionError(f"accepted {kwargs}")
+        finally:
+            positive[0][1] = saved
         assert calls == [], "sampling started before validation"
 
     # A failing evaluation leaves no NAG state behind; the next run is clean.

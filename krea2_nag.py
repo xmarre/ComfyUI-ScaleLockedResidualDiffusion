@@ -40,7 +40,7 @@ outside its sigma window) execute the unmodified native path.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import logging
 import math
 from typing import Any, Optional
@@ -190,7 +190,6 @@ class NAGStats:
     passthrough_attention_calls: int = 0
     active_sigma_min: Optional[float] = None
     active_sigma_max: Optional[float] = None
-    reasons: dict = field(default_factory=dict)
 
     def note_sigma(self, sigma: float) -> None:
         self.active_sigma_min = sigma if self.active_sigma_min is None else min(self.active_sigma_min, sigma)
@@ -429,8 +428,9 @@ class _AttentionOverride:
     def _delegate(self, func, q, k, v, heads, options, **kwargs):
         if self.previous is not None:
             return self.previous(func, q, k, v, heads, transformer_options=options, **kwargs)
-        block = options.get("block_index")
-        fn = _backend(self._krea2_nag_call.owner, block, func) if type(block) is int else func
+        block = options.get("block_index") if isinstance(options, dict) else None
+        owner = self._krea2_nag_call.owner
+        fn = _backend(owner, block, func) if type(block) is int and 0 <= block < owner.blocks else func
         return fn(q, k, v, heads, transformer_options=options, **kwargs)
 
     def __call__(self, func, q, k, v, heads, mask=None, attn_precision=None,
@@ -509,10 +509,17 @@ def installed(model_options: dict) -> Optional[Krea2NAG]:
     return owner if isinstance(owner, Krea2NAG) else None
 
 
-def preflight(model_patcher, settings: NAGSettings, negative) -> None:
+def preflight(model_patcher, settings: NAGSettings, negative, positive=None) -> None:
     """Reject an unsupported NAG configuration before any sampling work."""
     inner = _diffusion_model(model_patcher)
     extract_negative_context(negative, inner)
+    for entry in positive or ():
+        if (isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], dict)
+                and entry[1].get("reference_latents")):
+            raise Krea2NAGUnsupported(
+                "Krea 2 NAG does not support reference latents (Krea 2 edit / reference conditioning); "
+                "remove the references from the positive conditioning or disable NAG"
+            )
     _check_transformer_options(getattr(model_patcher, "model_options", {}) or {})
 
 
