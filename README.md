@@ -725,6 +725,32 @@ flow-aligned handoff, use the generic Scale-Locked Residual KSampler.
 That generic path has different noise-coupling and resolution-stage
 semantics; it is not interchangeable with the Krea-specific integration.
 
+### Negative prompts at CFG 1.0: Normalized Attention Guidance
+
+The Krea 2 node can apply Normalized Attention Guidance (NAG) with the
+existing `negative` input. NAG evaluates each block's image attention against
+the positive and the negative text context from one shared image state and
+extrapolates away from the negative one, so Krea 2 Turbo gets a working
+negative prompt at CFG 1.0 without a second denoiser pass. It is off by
+default (`nag_enabled`); saved workflows are unchanged.
+
+- `nag_scale` is phi in `A_pos + phi * (A_pos - A_neg)`. Implementations that
+  name the positive coefficient `nag_scale` (official NAG pipelines, ComfyUI's
+  built-in node) use phi + 1: 3.0 here equals 4.0 there.
+- Defaults: phi 3.0, tau 2.5, alpha 0.25, all stages, full sigma window.
+  These are starting points; real-checkpoint quality is not yet validated.
+- Requires `cfg` 1.0 and a single plain negative conditioning entry.
+  ModeExplorer, Diff-Aid and other attention patches are rejected with NAG.
+- `nag_stage_scope` selects planner, refinement or all passes; the sigma
+  window uses each evaluation's actual flow sigma. Composition-locked steps
+  still skip the model.
+- Spectrum forecasting stays enabled with the companion Spectrum release; the
+  attention backend, per-block ComfyAttention preferences and Sol-Krea2 serve
+  both contexts.
+
+See [Krea 2 NAG](docs/krea2-nag.md) for the equations, parameters, costs,
+compatibility matrix and how to verify that NAG and forecasting are active.
+
 ## Resolution Selector (Uncapped)
 
 `Resolution Selector (Uncapped)` (category `utilities`) behaves like ComfyUI's

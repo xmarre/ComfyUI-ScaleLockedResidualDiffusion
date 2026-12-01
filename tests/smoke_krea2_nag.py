@@ -338,7 +338,7 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     nodes_module._report_krea2_nag = capture
     calls = []
 
-    def sample(selected, latent=(1, 4, 24, 28), count=True, **kwargs):
+    def sample(selected, latent=(1, 4, 24, 28), count=True, mask=None, **kwargs):
         requests.clear()
         calls.clear()
         # Spectrum declines hooked models, so only count calls without it.
@@ -346,8 +346,10 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
             lambda module, args: calls.append(tuple(args[0].shape[-2:]))) if count else None
         try:
             with torch.inference_mode():
-                result = node.sample(selected, positive, negative, {"samples": torch.zeros(*latent)},
-                                     42, .01, 0.0, 0.0, **kwargs)
+                latent_dict = {"samples": torch.zeros(*latent)}
+                if mask is not None:
+                    latent_dict["noise_mask"] = mask
+                result = node.sample(selected, positive, negative, latent_dict, 42, .01, 0.0, 0.0, **kwargs)
         finally:
             if hook is not None:
                 hook.remove()
@@ -423,6 +425,22 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         assert sum(s[1] for s in stages) == sum(counts.values()), (label, stages, counts)
         assert all(torch.isfinite(r["samples"]).all() for r in result)
         summary[label] = stages
+
+    # Masked sampling: the full-lock skip is disabled by the noise mask, so
+    # every target step evaluates the model, each with NAG.
+    mask = torch.zeros(1, 24, 28)
+    mask[:, 6:18, 8:20] = 1.0
+    masked_base, _, masked_counts = sample(model, mask=mask, steps=8)
+    masked, request, counts = sample(model, mask=mask, steps=8, nag_enabled=True)
+    assert counts == masked_counts, (counts, masked_counts)
+    stages = stage_summary(request)
+    assert [s[1] for s in stages] == [c for _, c in sorted(counts.items(), key=lambda kv: kv[0][0] * kv[0][1])]
+    assert all(s[1] == s[2] and s[3] == s[2] * blocks for s in stages), stages
+    outside = (mask[0] == 0)
+    # Unmasked latent cells are preserved by the sampler, guided or not.
+    assert torch.equal(masked[0]["samples"][..., outside], masked_base[0]["samples"][..., outside])
+    assert not torch.equal(masked[0]["samples"], masked_base[0]["samples"])
+    summary["masked"] = stages
 
     # Invalid configurations fail before sampling.
     for kwargs, text in ((dict(cfg=2.0), "cfg 1.0"),
