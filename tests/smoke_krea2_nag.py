@@ -338,17 +338,19 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     nodes_module._report_krea2_nag = capture
     calls = []
 
-    def sample(selected, latent=(1, 4, 24, 28), **kwargs):
+    def sample(selected, latent=(1, 4, 24, 28), count=True, **kwargs):
         requests.clear()
         calls.clear()
+        # Spectrum declines hooked models, so only count calls without it.
         hook = base.diffusion_model.register_forward_pre_hook(
-            lambda module, args: calls.append(tuple(args[0].shape[-2:])))
+            lambda module, args: calls.append(tuple(args[0].shape[-2:]))) if count else None
         try:
             with torch.inference_mode():
                 result = node.sample(selected, positive, negative, {"samples": torch.zeros(*latent)},
                                      42, .01, 0.0, 0.0, **kwargs)
         finally:
-            hook.remove()
+            if hook is not None:
+                hook.remove()
         request = requests[-1] if requests else None
         counts = {shape: calls.count(shape) for shape in set(calls)}
         return result, request, counts
@@ -467,7 +469,8 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         reports = []
         token = spectrum.reports.set(reports)
         try:
-            result, request, counts = sample(selected, nag_enabled=True, steps=12, stage_megapixels="0.02")
+            result, request, counts = sample(selected, count=False, nag_enabled=True, steps=12,
+                                             stage_megapixels="0.02")
         finally:
             spectrum.reports.reset(token)
         assert all(r["fallback"] is None for r in reports), reports
@@ -484,8 +487,8 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         reports = []
         token = spectrum.reports.set(reports)
         try:
-            sample(selected, nag_enabled=True, nag_sigma_start=0.75, nag_sigma_end=0.0, steps=12,
-                   stage_megapixels="0.02")
+            sample(selected, count=False, nag_enabled=True, nag_sigma_start=0.75, nag_sigma_end=0.0,
+                   steps=12, stage_megapixels="0.02")
         finally:
             spectrum.reports.reset(token)
         assert all(r["fallback"] is None for r in reports), reports

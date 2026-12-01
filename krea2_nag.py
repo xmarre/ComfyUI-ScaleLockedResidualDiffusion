@@ -286,15 +286,8 @@ class Krea2NAG:
         self._device_context: dict = {}
 
     # -- regime --------------------------------------------------------------
-    def active(self, options: dict) -> bool:
-        """Whether NAG modifies the model evaluation described by ``options``.
-
-        A full window needs no sigma read. A partial window reads the
-        per-row denoiser sigma once per model evaluation (one host transfer,
-        never per block).
-        """
-        if self.settings.full_window:
-            return True
+    def _window(self, options: dict):
+        """(inside, sigma) for a partial window. One host transfer per evaluation."""
         sigmas = options.get("sigmas")
         if not torch.is_tensor(sigmas) or sigmas.numel() < 1:
             raise RuntimeError("Krea 2 NAG needs the denoiser sigma of each evaluation for its sigma window")
@@ -302,16 +295,26 @@ class Krea2NAG:
         inside = {self.settings.contains(v) for v in values}
         if len(inside) != 1:
             raise RuntimeError("Krea 2 NAG: batch rows straddle the sigma window in one evaluation")
-        if inside.pop():
-            self.stats.note_sigma(values[0])
+        return inside.pop(), values[0]
+
+    def active(self, options: dict) -> bool:
+        """Whether NAG modifies the model evaluation described by ``options``.
+
+        A full window needs no sigma read; a partial window reads the per-row
+        denoiser sigma once per model evaluation, never per block.
+        """
+        if self.settings.full_window:
             return True
-        return False
+        inside, sigma = self._window(options)
+        if inside:
+            self.stats.note_sigma(sigma)
+        return inside
 
     def regime(self, options: dict):
-        """Guidance regime of the next evaluation: None if it never changes."""
+        """Guidance regime of an evaluation (no side effects): None if it never changes."""
         if self.settings.full_window:
             return None
-        return self.active(options)
+        return self._window(options)[0]
 
     # -- execution -----------------------------------------------------------
     def negative_text(self, batch: int, device, dtype, options: dict) -> torch.Tensor:
