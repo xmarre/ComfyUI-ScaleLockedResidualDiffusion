@@ -45,6 +45,7 @@ from .slrd_core import (
     init_scale_lock_state,
     latent_manifold_compand,
     latent_target_hw_from_megapixels,
+    intermediate_stage_hw,
     resolve_scale_lock_step_index,
     resize_4d_tensor,
     resize_latent_dict,
@@ -1314,7 +1315,6 @@ def _run_resolution_ladder(
     diagnostics: Optional["Krea2HandoffDiagnostics"] = None,
     latent_upscale_method: str = "interpolate",
     auto_refinement: bool = False,
-    completed_first: bool = False,
     retime_short_restarts: bool = False,
     highres_min_step_fraction: float = 0.25,
 ) -> ScaleLockedSampleResult:
@@ -1333,8 +1333,6 @@ def _run_resolution_ladder(
     a late, low-noise start cannot remove. A later stage is a fresh solver
     start, so multistep solvers begin it at first order.
 
-    With ``completed_first`` there is no trajectory-driven first stage: the
-    first stage is also a completed-latent handoff, from the finished planner.
     """
     if config.full_lock_sigma is None:
         raise ValueError("resolution stages require the composition lock")
@@ -1375,7 +1373,7 @@ def _run_resolution_ladder(
     sampler = comfy.samplers.sampler_object(sampler_name) if sampler_name not in SNR_SOLVER_NAMES else None
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
     x0_output: dict = {}
-    finished = lowres_out["samples"] if completed_first else None
+    finished = None
     if diagnostics is not None:
         diagnostics.set_planner(lowres_out["samples"])
 
@@ -1423,7 +1421,7 @@ def _run_resolution_ladder(
                 # The off-grid tail has no corresponding planner prediction.
                 # Preserve the established anchor path when band locks are set.
                 can_retime = (
-                    retime_short_restarts and not krea2_within_native_range(hw)
+                    retime_short_restarts
                     and config.lock_strength == 0.0 and config.mid_strength == 0.0
                     and sampler_name in KREA2_SAMPLERS
                 )
@@ -1552,7 +1550,6 @@ def _run_resolution_ladder(
 
 REGENERATION_MODES = ("trajectory", "planner_final_img2img", "planner_final_upscale_only", "planner_final_native_refine",
                       "spectral_progressive", "trajectory_auto", "trajectory_auto_native")
-KREA2_NATIVE_MAX_AXIS_PX = 2048
 HANDOFF_DIAGNOSTIC_MODES = ("off", "log", "log_and_save_latents")
 
 
@@ -1953,62 +1950,6 @@ def _run_planner_final_upscale_only(
     )
 
 
-def krea2_within_native_range(hw) -> bool:
-    """Whether a latent grid lies inside Krea 2's documented per-axis range."""
-    return max(map(int, hw)) * 8 <= KREA2_NATIVE_MAX_AXIS_PX
-
-
-def krea2_native_first_stage_hw(
-    planner_hw: tuple, final_hw: tuple, max_stage_upscale: float = 0.0,
-) -> Optional[tuple]:
-    """Largest feasible native-range grid, also respecting the stage area cap.
-
-    A zero cap preserves the native-mode policy of adding a native-range pass
-    even when ordinary automatic stage splitting has been disabled.
-    """
-    if krea2_within_native_range(final_hw):
-        return None
-    try:
-        nh, nw = krea2_native_refine_hw(planner_hw, final_hw)
-    except ValueError:
-        return None
-    ph, pw = map(int, planner_hw)
-    if max_stage_upscale > 0.0:
-        growth = (nh * nw) / (ph * pw)
-        if growth > max_stage_upscale:
-            # Round down to the 16-pixel grid so the selected first pass
-            # cannot exceed the user-configured per-stage area growth.
-            shrink = math.sqrt(max_stage_upscale / growth)
-            nh = 2 * math.floor(nh * shrink / 2)
-            nw = 2 * math.floor(nw * shrink / 2)
-            if nh <= ph or nw <= pw:
-                return None
-    return (nh, nw)
-
-
-def krea2_native_refine_hw(planner_hw: tuple, final_hw: tuple) -> tuple:
-    """Maximum in-range Krea 2 target grid retaining the final aspect ratio.
-
-    Krea 2 Turbo's official inference guidance covers axes up to 2048 px.
-    Refine once within that range, then upscale the *finished* VAE latent
-    without invoking the DiT above that resolution.
-    """
-    ph, pw = map(int, planner_hw)
-    fh, fw = map(int, final_hw)
-    max_latent_side = KREA2_NATIVE_MAX_AXIS_PX // 8
-    if max(fh, fw) <= max_latent_side:
-        raise ValueError("planner_final_native_refine requires a final resolution above "
-                         "2048 pixels per axis; use planner_final_img2img otherwise")
-    scale = max_latent_side / max(fh, fw)
-    nh = max(2, min(fh, 2 * round(fh * scale / 2)))
-    nw = max(2, min(fw, 2 * round(fw * scale / 2)))
-    if nh <= ph or nw <= pw:
-        raise ValueError("planner_final_native_refine requires a planner smaller than "
-                         "the 2048-pixel native refinement stage on both axes; "
-                         "reduce planner_megapixels or choose another regeneration mode")
-    return (nh, nw)
-
-
 def _run_planner_final_native_refine(
     *, model, positive, negative, cfg, sampler_name, sigmas,
     highres_latent: dict, lowres_latent: dict, lowres_out: dict,
@@ -2017,21 +1958,14 @@ def _run_planner_final_native_refine(
     planner_fidelity_strength: float, planner_detail_strength: float,
     sampler_options: Optional[dict], diagnostics: Optional[Krea2HandoffDiagnostics],
 ) -> ScaleLockedSampleResult:
-    """Native-range img2img refinement followed by SesquiLSR-only enlargement.
-
-    The DiT is never evaluated above its official 2048 px axis range. This
-    does not guarantee anatomy fidelity: the native img2img pass can still
-    change the image, and the trained upscaler cannot invent information
-    absent from the completed native stage.
-    """
+    """Intermediate img2img refinement followed by SesquiLSR-only enlargement."""
     final_hw = tuple(map(int, highres_latent["samples"].shape[-2:]))
-    native_hw = krea2_native_refine_hw(lowres_out["samples"].shape[-2:], final_hw)
+    native_hw = intermediate_stage_hw(lowres_out["samples"].shape[-2:], final_hw)
     _LOGGER.info(
-        "Krea 2 native-range refine: planner %sx%s -> native img2img %sx%s "
-        "-> SesquiLSR-only output %sx%s (no diffusion beyond %d px axis)",
+        "Krea 2 intermediate refine: planner %sx%s -> img2img %sx%s "
+        "-> SesquiLSR-only output %sx%s (no final-resolution diffusion)",
         lowres_out["samples"].shape[-1] * 8, lowres_out["samples"].shape[-2] * 8,
         native_hw[1] * 8, native_hw[0] * 8, final_hw[1] * 8, final_hw[0] * 8,
-        KREA2_NATIVE_MAX_AXIS_PX,
     )
     native_target = resize_latent_dict(highres_latent, native_hw)
     refined = _run_planner_final_img2img(
@@ -2440,24 +2374,7 @@ def run_scale_locked_ksampler(
     if regeneration_mode not in REGENERATION_MODES:
         raise ValueError(f"regeneration_mode must be one of {', '.join(REGENERATION_MODES)}")
     auto_refinement = regeneration_mode in ("trajectory_auto", "trajectory_auto_native")
-    # trajectory_auto_native: a pass may start at the composition-lock release
-    # only on a grid inside the model's documented range. When the first
-    # high-resolution grid lies outside it, that pass is a completed-latent
-    # handoff from the finished planner, like every later pass.
-    completed_first = False
-    if regeneration_mode == "trajectory_auto_native":
-        first_hw = tuple(map(int, stage_hw[0])) if stage_hw else tuple(map(int, latent_image["samples"].shape[-2:]))
-        completed_first = not krea2_within_native_range(first_hw)
-        _LOGGER.info(
-            "Krea 2 trajectory_auto_native: first high-resolution pass %sx%s is %s the %d px native range; %s",
-            first_hw[1] * 8, first_hw[0] * 8, "outside" if completed_first else "inside",
-            KREA2_NATIVE_MAX_AXIS_PX,
-            "it restarts from the finished planner at an automatically selected sigma" if completed_first
-            else "it follows the planner trajectory and refines from the composition-lock release",
-        )
-        if completed_first and isinstance(latent_image.get("noise_mask"), torch.Tensor):
-            raise ValueError("trajectory_auto_native does not support latent noise masks above the native range")
-    if auto_refinement and (stage_hw or completed_first) and (not add_noise or noise_mode != "patch_coupled"):
+    if auto_refinement and stage_hw and (not add_noise or noise_mode != "patch_coupled"):
         raise ValueError("trajectory_auto requires added patch-coupled noise for completed-latent handoffs")
     progressive = regeneration_mode == "spectral_progressive"
     if (isinstance(spectral_tolerance, bool) or not isinstance(spectral_tolerance, (int, float))
@@ -2495,10 +2412,9 @@ def run_scale_locked_ksampler(
     learned_handoff_unused = (
         trajectory
         and not stage_hw
-        and not completed_first
         and latent_upscale_method != "interpolate"
     )
-    if auto_refinement and not stage_hw and not completed_first:
+    if auto_refinement and not stage_hw:
         _LOGGER.info("Krea 2 trajectory_auto: no completed-latent handoff; using the first trajectory refinement")
     if learned_handoff_unused:
         _LOGGER.warning(
@@ -2606,10 +2522,10 @@ def run_scale_locked_ksampler(
             raise ValueError("planner-final img2img does not support latent noise masks")
         if native_refine:
             if stage_hw:
-                raise ValueError("planner_final_native_refine computes its sole native-range "
+                raise ValueError("planner_final_native_refine computes its intermediate "
                                  "refinement stage automatically; clear stage_megapixels")
-            krea2_native_refine_hw(lowres_latent["samples"].shape[-2:],
-                                   highres_latent["samples"].shape[-2:])
+            intermediate_stage_hw(lowres_latent["samples"].shape[-2:],
+                                  highres_latent["samples"].shape[-2:])
     disable_noise = not bool(add_noise)
     planner_seed = int(seed)
     detail_seed = int(seed) ^ 0x9E3779B97F4A7C15
@@ -2676,7 +2592,7 @@ def run_scale_locked_ksampler(
             latent_upscale_method=latent_upscale_method,
         )
 
-    if stage_hw or completed_first:
+    if stage_hw:
         return _run_resolution_ladder(
             model=model, positive=positive, negative=negative, cfg=cfg,
             sampler_name=sampler_name, sigmas=sigmas, highres_latent=highres_latent,
@@ -2686,7 +2602,7 @@ def run_scale_locked_ksampler(
             config=config, stage_hw=tuple(stage_hw), sampler_options=sampler_options,
             pece_corrected_anchors=pece_corrections, diagnostics=diagnostics,
             latent_upscale_method=latent_upscale_method,
-            auto_refinement=auto_refinement, completed_first=completed_first,
+            auto_refinement=auto_refinement,
             retime_short_restarts=regeneration_mode == "trajectory_auto_native",
             highres_min_step_fraction=highres_min_step_fraction,
         )

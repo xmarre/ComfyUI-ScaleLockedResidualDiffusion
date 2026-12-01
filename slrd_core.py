@@ -856,6 +856,35 @@ def parse_stage_megapixels(text: str) -> list[float]:
     return values
 
 
+def intermediate_stage_hw(planner_hw: tuple, final_hw: tuple) -> tuple:
+    """One geometric area midpoint on the aligned latent grid, without an axis cap.
+
+    A two-pass request needs a distinct intermediate grid. Permit an unchanged
+    axis when alignment requires it, but never silently collapse to one pass.
+    """
+    ph, pw = map(int, planner_hw)
+    fh, fw = map(int, final_hw)
+    if any(v < 2 or v % 2 for v in (ph, pw, fh, fw)) or ph > fh or pw > fw:
+        raise ValueError("two-pass planning requires increasing 16-pixel-aligned image grids")
+    if (fh - ph + fw - pw) < 4:
+        raise ValueError("two-pass planning requires room for a distinct intermediate 16-pixel-aligned grid; reduce planner_megapixels or use manual planning")
+    # Interpolate each axis in log space. This exactly balances area growth
+    # before alignment and preserves the aspect ratio for proportional grids.
+    h = max(ph, min(fh, 2 * round(math.sqrt(ph * fh) / 2)))
+    w = max(pw, min(fw, 2 * round(math.sqrt(pw * fw) / 2)))
+    if (h, w) == (ph, pw):
+        if fh - ph >= fw - pw:
+            h += 2
+        else:
+            w += 2
+    if (h, w) == (fh, fw):
+        if fh - ph >= fw - pw:
+            h -= 2
+        else:
+            w -= 2
+    return h, w
+
+
 def plan_stage_megapixels(planner_area_px: float, target_area_px: float, max_stage_upscale: float) -> list[float]:
     """Geometric intermediate stage sizes so no stage grows the area by more than the limit."""
     max_stage_upscale = float(max_stage_upscale)
