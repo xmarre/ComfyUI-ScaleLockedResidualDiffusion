@@ -476,6 +476,8 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         assert all(r["fallback"] is None for r in reports), reports
         assert all(r.get("nag", {}).get("qualified") for r in reports), reports
         assert reports[0]["forecast"] > 0, reports
+        # The planner's forecasts are served from NAG-conditioned actual anchors.
+        assert reports[0]["nag"]["nag_forecast"] == reports[0]["forecast"], reports[0]["nag"]
         stages = stage_summary(request)
         assert [s[1] for s in stages] == [r["actual"] for r in reports], (stages, reports)
         native_result, _, _ = sample(model, nag_enabled=True, steps=12, stage_megapixels="0.02")
