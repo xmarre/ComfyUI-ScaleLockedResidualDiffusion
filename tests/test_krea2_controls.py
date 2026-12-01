@@ -750,6 +750,7 @@ def test_auto_two_passes_rejects_impossible_intermediate_before_sampling():
     node, calls, args = _node()
     args = list(args)
     args[3] = {"samples": torch.empty(1, 16, 124, 126)}
+    args[5] = 0.99  # Rounds the planner to (124, 124); only one grid increment fits.
     with pytest.raises(ValueError, match="distinct intermediate"):
         node.sample(*args, regeneration_mode="trajectory_auto_native", stage_planning="auto_two_passes")
     assert not calls

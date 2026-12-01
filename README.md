@@ -326,27 +326,6 @@ runtime and does not load weights independently.
     area cap is ignored; if alignment makes an intermediate impossible the
     node raises an explicit error. Manual planning and explicit stages remain
     available. See [Automatic trajectory refinement](docs/krea2-auto-refinement.md).
-  - `trajectory_auto_native` (experimental) places the trajectory-driven
-    refinement inside the model's 2048-pixel-per-axis range. With empty
-    `stage_megapixels` the first stage becomes the largest in-range size of
-    the output aspect ratio that respects positive `max_stage_upscale` limits
-    from the planner. A value of 0 disables the area cap but still inserts an
-    in-range stage. Every pass above the range restarts from a completed
-    latent at an automatically selected sigma. With both band locks at zero,
-    a coarse schedule can retime the last two evaluations when their native
-    restart exceeds the measured structure limit. For outputs inside
-    the range it is identical to `trajectory_auto`. See
-    [Automatic trajectory refinement](docs/krea2-auto-refinement.md#native-range-first-refinement).
-    For opt-in automatic stage budgeting, set `stage_planning=auto_two_passes`
-    and clear `stage_megapixels`. The node computes the area-growth cap from
-    the connected final LATENT and the rounded planner grid instead of requiring
-    manual tuning of `max_stage_upscale` after every resolution change. It
-    selects two high-resolution passes when a native-range intermediate exists,
-    otherwise just one direct target pass (including when the planner already
-    exceeds 2048 pixels on an axis). The selector never promises a fixed
-    image-quality improvement, and manual mode remains the default. Existing
-    `ScaleLockedResolutionSelector` connections are sufficient; no additional
-    resolution node is needed.
     **The number of resolution stages and the number of steps are independent.**
     For completed-latent automatic refinements, `highres_min_step_fraction`
     (default `0.25`) retains at least a quarter of the requested `steps`
@@ -400,22 +379,9 @@ runtime and does not load weights independently.
     diffusion. Set `latent_upscale_method=sesqui_wan21`, keep
     `stage_megapixels` empty and configure `img2img_start_sigma`.
     The intermediate is not constrained by an absolute axis length.
-  - **Native-range refine + learned final upscale**:
-    For outputs above Krea 2 Turbo's documented 2048px-per-axis inference
-    range, set `regeneration_mode=planner_final_native_refine`,
-    `latent_upscale_method=sesqui_wan21`, keep `stage_megapixels` empty,
-    and use `img2img_start_sigma` as in planner-final img2img. This
-    finishes the planner, runs **one** native img2img target pass at no
-    more than 2048px on either axis (with the final canvas aspect ratio),
-    then enlarges the completed native output through SesquiLSR to the
-    requested dimensions **without running diffusion at the final size**.
-    The planner must be smaller than the native refinement canvas on both
-    axes. Both band-lock strengths must be 0. This retains some model-based
-    detail synthesis, which `planner_final_upscale_only` cannot produce,
-    while avoiding target denoising outside the advertised resolution
-    range. It is **experimental**, and does not guarantee anatomically
-    correct refinement or absence of VAE/upscaler artifacts. The prior
-    modes, including the interpolation default, remain unchanged.
+    Both band-lock strengths must be zero. The mode retains model-based
+    detail synthesis but does not guarantee image quality or absence of
+    VAE/upscaler artifacts.
   - **Planner-final learned upscale without target denoising**:
     Select `regeneration_mode=planner_final_upscale_only` and
     `latent_upscale_method=sesqui_wan21`. The sampler completes the planner,
@@ -695,7 +661,7 @@ runtime and does not load weights independently.
   denoiser already drew into image content is not a constant offset and is
   not removed. In one real-checkpoint run the pattern was already present in
   the finished planner and in the first model prediction of every stage,
-  including the native 2048 px range, while enlarged sources were clean; see
+  including the 2048 px test canvas, while enlarged sources were clean; see
   [the patch-lattice diagnostics guide](docs/patch-lattice.md).
 - **Planner check against the stock KSampler:** with
   `handoff_diagnostics=log_and_save_latents` the node also runs the planner

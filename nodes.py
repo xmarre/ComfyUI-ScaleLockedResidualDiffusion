@@ -285,10 +285,10 @@ class Krea2TurboFlowAlignedRegenerate:
                 "max_stage_upscale": ("FLOAT", {"default": 4.0, "min": 0.0, "max": 64.0, "step": 0.25,
                     "tooltip": "Largest pixel-area growth per resolution stage (4.0 = 2x per side). Larger jumps are "
                                "split into geometrically spaced intermediate stages. 0 disables manual splitting. "
-                                "Ignored by auto_two_passes and explicit stage_megapixels."}),
+                               "Ignored by active auto_two_passes and explicit stage_megapixels."}),
                 "stage_megapixels": ("STRING", {"default": "", "multiline": False,
                     "tooltip": "Optional explicit intermediate stage sizes in megapixels, ascending and between the "
-                               "planner and the output, e.g. '4, 8'. Empty uses max_stage_upscale."}),
+                               "planner and the output, e.g. '4, 8'. Empty uses stage_planning and max_stage_upscale."}),
                 "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 100.0, "step": 0.1, "round": 0.01,
                     "tooltip": "ComfyUI CFG. Krea 2 Turbo normally uses 1.0 (no classifier-free guidance). Higher values alter conditioning and require visual validation."}),
                 "sampler_name": (krea2_sampler_names(), {"default": "euler",
@@ -351,10 +351,10 @@ class Krea2TurboFlowAlignedRegenerate:
                                "Use sesqui_wan21 for learned latent scaling. No extra target diffusion texture is "
                                "synthesized; high-resolution denoiser evaluations are exactly zero. "
                                "planner_final_native_refine (legacy name): finish the planner, run one img2img "
-                                "refinement at the geometric intermediate resolution, then SesquiLSR-upscale "
-                                "to final dimensions without final-resolution diffusion. Requires sesqui_wan21; "
-                                "stage_megapixels must be empty. No model-specific axis cap. "
-                                "spectral_progressive (experimental): no separate planner pass. One denoising "
+                               "refinement at the geometric intermediate resolution, then SesquiLSR-upscale "
+                               "to final dimensions without final-resolution diffusion. Requires sesqui_wan21; "
+                               "stage_megapixels must be empty. No model-specific axis cap. "
+                               "spectral_progressive (experimental): no separate planner pass. One denoising "
                                "trajectory starts at the planner size and grows to each stage and the output size "
                                "at transition points, spectrally expanding the noisy state with fresh "
                                "high-frequency noise and the matching sigma alignment. Early steps run at the "
@@ -365,10 +365,10 @@ class Krea2TurboFlowAlignedRegenerate:
                                "trajectory_auto (experimental): keep the first trajectory refinement and choose "
                                "native restart steps automatically for later completed-latent handoffs. "
                                "trajectory_auto_native (legacy name, experimental): trajectory_auto with "
-                                "optional two-step sigma retiming on completed-latent handoffs. The first "
-                                "refinement always follows composition_lock_sigma, regardless of resolution. "
-                                "If two discrete steps exceed the measured structure limit, both may be retimed "
-                                "without changing their count."}),
+                               "optional two-step sigma retiming on completed-latent handoffs. The first "
+                               "refinement always follows composition_lock_sigma, regardless of resolution. "
+                               "If two discrete steps exceed the measured structure limit, both may be retimed "
+                               "without changing their count."}),
                 "img2img_start_sigma": ("FLOAT", {"default": 0.65, "min": 0.01, "max": 0.99, "step": 0.01,
                     "tooltip": "planner_final_img2img only: noise level the finished image is re-noised to before "
                                "each high-resolution stage. The first sigma of the native refinement suffix is "
@@ -424,10 +424,10 @@ class Krea2TurboFlowAlignedRegenerate:
                     "default": "manual",
                     "tooltip": "manual preserves max_stage_upscale and explicit stage_megapixels. "
                                "auto_two_passes applies to trajectory_auto and trajectory_auto_native when "
-                                "stage_megapixels is empty. It selects one aligned geometric intermediate "
-                                "resolution from the actual planner and target grids, then the final pass. "
-                                "The manual area cap is ignored. If no distinct intermediate fits, the node "
-                                "reports an error instead of silently dropping a pass.",
+                               "stage_megapixels is empty. It selects one aligned geometric intermediate "
+                               "resolution from the actual planner and target grids, then the final pass. "
+                               "The manual area cap is ignored. If no distinct intermediate fits, the node "
+                               "reports an error instead of silently dropping a pass.",
                  }),
                 "highres_min_step_fraction": ("FLOAT", {
                     "default": 0.25, "min": 0.0, "max": 1.0, "step": 0.05, "round": 0.01,
@@ -608,6 +608,8 @@ class Krea2TurboFlowAlignedRegenerate:
         )
         if stage_planning == "auto_two_passes" and explicit_stages:
             logger.info("Krea 2 auto stage planning is inactive: explicit stage_megapixels takes precedence")
+        elif stage_planning == "auto_two_passes" and not auto_two_passes:
+            logger.info("Krea 2 auto stage planning is inactive in regeneration_mode=%s", regeneration_mode)
         stage_hw = []
         previous = (low_h, low_w)
         if native_refine:
