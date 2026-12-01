@@ -29,7 +29,7 @@ REGENERATION_MODES = ("trajectory", "planner_final_img2img", "planner_final_upsc
 SAMPLERS = ("euler", "dpmpp_2m", "res_multistep", "deis", "ipndm", "ipndm_v", "gradient_estimation", "er_sde", "sa_solver", "sa_solver_pece")
 
 
-def _node(native_first=None, planned=()):
+def _node(planned=()):
     source = ast.parse((ROOT / "nodes.py").read_text())
     cls = next(n for n in source.body if isinstance(n, ast.ClassDef)
                and n.name == "Krea2TurboFlowAlignedRegenerate")
@@ -49,15 +49,18 @@ def _node(native_first=None, planned=()):
     results = []
     log_lines = []
     planning = []
-    native_calls = []
     model = SimpleNamespace(
         model=Krea2(),
         get_model_object=lambda name: SimpleNamespace(shift=1.15),
     )
 
-    def target_hw(latent, megapixels):
-        side = int(round(math.sqrt(megapixels * 1_000_000) / 16)) * 2
-        return (side, side)
+    # Use the actual geometry helpers, including the aspect-ratio rounding.
+    core_source = ast.parse((ROOT / "slrd_core.py").read_text())
+    geometry = {"math": math, "torch": torch}
+    core_helpers = [n for n in core_source.body if isinstance(n, ast.FunctionDef)
+                    and n.name in ("_round_to_multiple", "latent_target_hw_from_megapixels", "intermediate_stage_hw")]
+    exec(compile(ast.Module(body=core_helpers, type_ignores=[]), str(ROOT / "slrd_core.py"),
+                 "exec"), geometry)
 
     def calculate_sigmas(model, scheduler, steps, denoise):
         del model, denoise
@@ -82,15 +85,12 @@ def _node(native_first=None, planned=()):
         "krea2_sampler_names": lambda: list(SAMPLERS),
         "REGENERATION_MODES": REGENERATION_MODES,
         "fix_latent_channels": lambda model, latent: latent,
-        "latent_target_hw_from_megapixels": target_hw,
+        "latent_target_hw_from_megapixels": geometry["latent_target_hw_from_megapixels"],
+        "intermediate_stage_hw": geometry["intermediate_stage_hw"],
         "parse_stage_megapixels": lambda text: (
             [float(x) for x in text.split(",") if x.strip()] if text else []
         ),
         "plan_stage_megapixels": lambda *args: (planning.append(args), list(planned))[1],
-        "krea2_native_refine_hw": lambda planner, target: (256, 256),
-        "krea2_native_first_stage_hw": lambda planner, target, cap: (
-            native_calls.append((planner, target, cap)), native_first
-        )[1],
         "full_lock_prefix_length": prefix,
         "calculate_sigmas": calculate_sigmas,
         "effective_er_sde_sigmas": lambda sigmas, model: sigmas,
@@ -121,7 +121,6 @@ def _node(native_first=None, planned=()):
     latent = {"samples": torch.zeros(1, 16, 200, 200)}
     base_args = (model, "positive", "negative", latent, 42, 1.0, 0.0, 0.0)
     node.planning = planning
-    node.native_calls = native_calls
     return node, calls, base_args
 
 
@@ -699,79 +698,62 @@ def test_trajectory_auto_uses_existing_widgets_without_manual_refinement_sigmas(
     assert call["progressive_transition_sigmas"] == []
 
 
-def test_trajectory_auto_native_plans_the_in_range_grid_as_first_stage():
-    # Planner 1 MP -> (124, 124) on the test grid; output (200, 200).
-    node, calls, args = _node(native_first=(150, 150), planned=(2.0,))
-    node.sample(*args, regeneration_mode="trajectory_auto_native")
-    call = calls[-1]
-    assert call["regeneration_mode"] == "trajectory_auto_native"
-    # The in-range grid leads; later stages are planned from it, not from the planner.
-    assert call["stage_hw"] == ((150, 150), (176, 176))
-    assert node.native_calls == [((124, 124), (200, 200), 4.0)]
-    assert node.planning[-1][0] == 150 * 150 * 64.0
-    assert call["img2img_start_sigma"] is None
-
-
-def test_auto_two_passes_uses_target_grid_instead_of_a_fixed_upscale_cap():
-    node, calls, args = _node(native_first=(150, 150))
-    node.sample(*args, regeneration_mode="trajectory_auto_native",
-                stage_planning="auto_two_passes", max_stage_upscale=2.0)
-    assert calls[-1]["stage_hw"] == ((150, 150),)
-    assert node.native_calls[-1] == ((124, 124), (200, 200), 0.0)
-    assert node.planning[-1][2] == pytest.approx(
-        1.02 * max((150 / 124) ** 2, (200 / 150) ** 2)
-    )
-
-    # Same planner and native stage; a larger connected target automatically
-    # increases the area cap without changing any widget values.
-    enlarged = list(args)
-    enlarged[3] = {"samples": torch.zeros(1, 16, 300, 300)}
-    node.sample(*enlarged, regeneration_mode="trajectory_auto_native",
-                stage_planning="auto_two_passes", max_stage_upscale=2.0)
-    assert node.native_calls[-1] == ((124, 124), (300, 300), 0.0)
-    assert node.planning[-1][2] == pytest.approx(
-        1.02 * max((150 / 124) ** 2, (300 / 150) ** 2)
-    )
+@pytest.mark.parametrize("mode", ["trajectory_auto", "trajectory_auto_native"])
+@pytest.mark.parametrize("target,planner,expected", [
+    ((572, 572), 4.0, (378, 378)),
+    ((702, 468), 4.0, (464, 308)),
+    ((468, 702), 4.0, (308, 464)),
+])
+def test_auto_two_passes_is_aspect_ratio_independent(mode, target, planner, expected):
+    node, calls, args = _node()
+    args = list(args)
+    args[3] = {"samples": torch.empty(1, 16, *target, device="meta")}
+    args[5] = planner
+    for cap in (0.0, 2.0, 4.0, 64.0):
+        node.sample(*args, regeneration_mode=mode, stage_planning="auto_two_passes",
+                    max_stage_upscale=cap)
+        assert calls[-1]["stage_hw"] == (expected,)
+        assert calls[-1]["regeneration_mode"] == mode
+    assert not node.planning
+    assert any("high_resolution_passes=2" in line[0] for line in node.log_lines)
 
 
 def test_auto_two_passes_respects_explicit_stages_and_other_modes():
-    node, calls, args = _node(native_first=(150, 150), planned=(2.0,))
+    node, calls, args = _node(planned=(2.0,))
     node.sample(*args, regeneration_mode="trajectory_auto_native",
                 stage_planning="auto_two_passes", stage_megapixels="2")
     assert calls[-1]["stage_hw"] == ((176, 176),)
-    assert not node.native_calls and not node.planning
+    assert not node.planning
 
     node.sample(*args, regeneration_mode="trajectory",
                 stage_planning="auto_two_passes")
-    assert node.native_calls == []
     assert node.planning[-1][2] == 4.0
     with pytest.raises(ValueError, match="stage_planning"):
         node.sample(*args, stage_planning="invalid")
 
 
-def test_auto_two_passes_falls_back_to_single_pass_without_native_stage():
-    node, calls, args = _node(native_first=None)
-    node.sample(*args, regeneration_mode="trajectory_auto_native",
-                stage_planning="auto_two_passes")
+@pytest.mark.parametrize("mode", ["trajectory_auto", "trajectory_auto_native"])
+def test_manual_auto_modes_respect_user_area_cap_and_explicit_sizes(mode):
+    node, calls, args = _node(planned=(2.0,))
+    node.sample(*args, regeneration_mode=mode)
+    assert calls[-1]["stage_hw"] == ((176, 176),)
+    assert node.planning[-1] == (124 * 124 * 64.0, 200 * 200 * 64.0, 4.0)
+    node.sample(*args, regeneration_mode=mode, stage_megapixels="2", max_stage_upscale=0.)
+    assert calls[-1]["stage_hw"] == ((176, 176),)
+    node, calls, args = _node()
+    node.sample(*args, regeneration_mode=mode, max_stage_upscale=0.)
     assert calls[-1]["stage_hw"] == ()
-    assert node.planning[-1][2] == pytest.approx(1.02 * (200 / 124) ** 2)
+    assert node.planning[-1][2] == 0.0
 
 
-def test_trajectory_auto_native_without_an_in_range_grid_keeps_the_planned_layout():
-    node, calls, args = _node(native_first=None, planned=(2.0,))
-    node.sample(*args, regeneration_mode="trajectory_auto_native")
-    assert calls[-1]["stage_hw"] == ((176, 176),)
-    assert node.planning[-1][0] == 124 * 124 * 64.0
-
-
-def test_native_first_stage_is_specific_to_its_mode_and_respects_explicit_stages():
-    node, calls, args = _node(native_first=(150, 150), planned=(2.0,))
-    node.sample(*args, regeneration_mode="trajectory_auto")
-    assert calls[-1]["stage_hw"] == ((176, 176),)
-    node.sample(*args, regeneration_mode="trajectory")
-    assert calls[-1]["stage_hw"] == ((176, 176),)
-    node.sample(*args, regeneration_mode="trajectory_auto_native", stage_megapixels="2")
-    assert calls[-1]["stage_hw"] == ((176, 176),)
+def test_auto_two_passes_rejects_impossible_intermediate_before_sampling():
+    node, calls, args = _node()
+    args = list(args)
+    args[3] = {"samples": torch.empty(1, 16, 124, 126)}
+    args[5] = 0.99  # Rounds the planner to (124, 124); only one grid increment fits.
+    with pytest.raises(ValueError, match="distinct intermediate"):
+        node.sample(*args, regeneration_mode="trajectory_auto_native", stage_planning="auto_two_passes")
+    assert not calls
 
 
 def test_highres_step_budget_reaches_runtime_and_rejects_invalid_values():
