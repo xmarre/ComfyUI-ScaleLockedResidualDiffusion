@@ -25,9 +25,7 @@ In practice, this is meant to reduce:
 **4096 × 4096 pixels (16.78 million pixels)** successfully on a
 96 GB Blackwell GPU using a custom merged Krea 2 checkpoint. These are
 user-reported visual results and sampler logs, **not** a benchmark across
-checkpoints, seeds or GPU configurations. The 4096-pixel axis is **outside**
-Krea 2 Turbo's documented 2048-pixel-axis inference range, so anatomy,
-composition, VRAM and speed are not guaranteed at this size.
+checkpoints, seeds or GPU configurations. Anatomy, composition, VRAM and speed depend on the checkpoint, settings and hardware.
 
 | Control | Tested trajectory profile |
 |---|---|
@@ -318,6 +316,16 @@ runtime and does not load weights independently.
     high-resolution pass it produces the same result as `trajectory`.
     See [Automatic trajectory refinement](docs/krea2-auto-refinement.md)
     for the selection rule and a matched-seed comparison procedure.
+  - `trajectory_auto_native` (legacy name, experimental) is `trajectory_auto`
+    with optional two-step sigma retiming at completed-latent handoffs when
+    both band locks are zero. No absolute resolution threshold selects the
+    stage layout, initialization or retiming eligibility.
+    Both automatic trajectory modes support `stage_planning=auto_two_passes`
+    with empty `stage_megapixels`: one geometric intermediate and the final
+    refinement, irrespective of aspect ratio or axis lengths. The manual
+    area cap is ignored; if alignment makes an intermediate impossible the
+    node raises an explicit error. Manual planning and explicit stages remain
+    available. See [Automatic trajectory refinement](docs/krea2-auto-refinement.md).
   - `trajectory_auto_native` (experimental) places the trajectory-driven
     refinement inside the model's 2048-pixel-per-axis range. With empty
     `stage_megapixels` the first stage becomes the largest in-range size of
@@ -385,6 +393,13 @@ runtime and does not load weights independently.
     Each stage evaluates the model once per remaining step (SA-Solver PECE
     also evaluates its corrections), the same per-stage cost as the trajectory
     mode at an equal release sigma.
+  - **Intermediate refine + learned final upscale**:
+    The saved mode value `planner_final_native_refine` now performs one
+    img2img refinement at the aligned geometric intermediate between planner
+    and final resolution, followed by SesquiLSR enlargement without final-size
+    diffusion. Set `latent_upscale_method=sesqui_wan21`, keep
+    `stage_megapixels` empty and configure `img2img_start_sigma`.
+    The intermediate is not constrained by an absolute axis length.
   - **Native-range refine + learned final upscale**:
     For outputs above Krea 2 Turbo's documented 2048px-per-axis inference
     range, set `regeneration_mode=planner_final_native_refine`,
@@ -727,8 +742,6 @@ For an initial experiment, use a **1024x1024 planner (1.0 MP)** and a
 **2048x2048 final latent (4.19 MP)**. Use the same native model, prompt,
 seed, LoRAs and reference conditioning in both stages, all supplied through
 the single node. The source/target widths need not have an integral ratio.
-The official Krea 2 Turbo range is roughly 1K–2K per axis; larger target
-canvases are experimental and may run out of memory or generate artifacts.
 
 A meaningful A/B must compare the same high-resolution model, step
 count (**12 by default**), seed, prompt and conditioning both **with and
