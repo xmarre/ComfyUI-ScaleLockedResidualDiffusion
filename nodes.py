@@ -227,12 +227,12 @@ PATCH_LATTICE_CORRECTIONS = ("off", "final_latent")
 
 
 def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name, schedule, regeneration_mode,
-                       stage_hw=(), composition_lock_sigma=None, img2img_start_sigma=None):
+                       stage_hw=(), composition_lock_sigma=None):
     """Validate an enabled NAG configuration before any sampling work.
 
     Only configurations that are conclusively ineffective are rejected here.
-    Stage schedules that are retimed during sampling are checked against the
-    sigmas actually evaluated, after the run (``_report_krea2_nag``).
+    Refinement sigmas that are determined during sampling are checked against
+    the sigmas actually evaluated, after the run (``_report_krea2_nag``).
     """
     if settings is None:
         return None
@@ -251,32 +251,32 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
         )
     raw = torch.tensor(schedule, dtype=torch.float64)
     effective = effective_er_sde_sigmas(raw, model) if sampler_name in SNR_SOLVER_NAMES else raw
-    # The planner (and the first spectral-progressive segment) evaluates only
-    # these sigmas. Refinement passes evaluate a subset of the raw schedule,
-    # the exact img2img start sigma, or, in trajectory_auto_native, retimed
-    # sigmas that are only known once the completed latent exists.
-    knots = set(raw[:-1].tolist()) | set(effective[:-1].tolist())
-    planner_hit = any(settings.contains(float(s)) for s in knots)
-    refinement_knots = set(knots)
-    if img2img_start_sigma is not None:
-        refinement_knots.add(float(img2img_start_sigma))
-    refinement_known = regeneration_mode != "trajectory_auto_native"
-    refinement_hit = (not refinement_known) or any(settings.contains(float(s)) for s in refinement_knots)
     scope = settings.stage_scope
-    if ((scope == "planner_only" and not planner_hit)
-            or (scope == "refinement_only" and not refinement_hit)
-            or (scope == "all" and not planner_hit and not refinement_hit)):
-        raise ValueError(
-            "the NAG sigma window [%g, %g] contains no sigma that nag_stage_scope=%s can evaluate on the "
-            "%d-step schedule; widen nag_sigma_start/nag_sigma_end"
-            % (settings.sigma_end, settings.sigma_start, scope, len(schedule) - 1)
-        )
+    # The planner (and the first spectral-progressive segment, a prefix of the
+    # same schedule) evaluates only these sigmas, so a planner-only window
+    # that contains none of them is conclusively ineffective. Refinement
+    # passes evaluate sigmas that are only known during sampling (img2img
+    # start sigmas, spectral-progressive alignment, restart retiming); they
+    # are checked against the sigmas actually evaluated after the run.
+    if scope == "planner_only":
+        knots = set(raw[:-1].tolist()) | set(effective[:-1].tolist())
+        if not any(settings.contains(float(s)) for s in knots):
+            raise ValueError(
+                "the NAG sigma window [%g, %g] contains no sigma the planner evaluates on the %d-step "
+                "schedule, so nag_stage_scope=planner_only has no effect; widen nag_sigma_start/nag_sigma_end"
+                % (settings.sigma_end, settings.sigma_start, len(schedule) - 1)
+            )
     trajectory = regeneration_mode in ("trajectory", "trajectory_auto", "trajectory_auto_native")
     if (scope == "refinement_only" and trajectory and not stage_hw and composition_lock_sigma is not None
             and full_lock_prefix_length(effective.tolist(), float(composition_lock_sigma)) >= len(schedule) - 1):
+        # Every target step is fully composition-locked: its prediction is the
+        # planner's, whether the target model is skipped or (with a latent
+        # noise mask) evaluated and then discarded.
         raise ValueError(
-            "nag_stage_scope=refinement_only has no effect: composition_lock_sigma locks every target step "
-            "to the planner, so the refinement pass evaluates no model; choose all or planner_only"
+            "nag_stage_scope=refinement_only has no effect: composition_lock_sigma fully locks every target "
+            "step, so the planner's predictions replace every refinement prediction (with a latent noise "
+            "mask the target model still runs, but its output is discarded); choose all or planner_only, or "
+            "lower composition_lock_sigma"
         )
     krea2_nag.preflight(model, settings, negative, positive)
     logger.info("Krea 2 NAG enabled: %s; attention dispatch: %s",
@@ -854,7 +854,6 @@ class Krea2TurboFlowAlignedRegenerate:
             nag_settings, model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
             schedule=schedule, regeneration_mode=regeneration_mode, stage_hw=tuple(stage_hw),
             composition_lock_sigma=composition_lock_sigma,
-            img2img_start_sigma=float(img2img_start_sigma) if img2img else None,
         )
         # Keep the opt-in out of ComfyUI sampler.extra_options and scope it to
         # this invocation. No numerical solver implementation is replaced.

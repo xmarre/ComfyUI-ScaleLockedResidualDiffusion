@@ -446,6 +446,54 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         assert all(torch.isfinite(r["samples"]).all() for r in result), sampler_name
         summary["sampler_" + sampler_name] = stages
 
+    # Off-grid refinement sigmas: NAG windows that contain no knot of the base
+    # schedule are accepted and guide the sigma actually evaluated.
+    evaluated = []
+    sigma_hook = base.diffusion_model.register_forward_pre_hook(
+        lambda m, a, k: evaluated.append((tuple(a[0].shape[-2:]), float(k["transformer_options"]["sigmas"][0]))),
+        with_kwargs=True)
+    try:
+        for label, steps, window, kwargs in (
+                # Restart retiming of the completed-latent hand-off (4 steps, lock 0.8).
+                ("retimed", 4, (0.72, 0.65), dict(regeneration_mode="trajectory_auto_native",
+                                                  stage_planning="auto_two_passes", composition_lock_sigma=0.8)),
+                # Spectral-progressive alignment of a new segment's first sigma.
+                ("progressive_aligned", 8, (0.62, 0.6), dict(regeneration_mode="spectral_progressive",
+                                                             progressive_transition_sigmas="0.8, 0.6",
+                                                             stage_megapixels="0.02")),
+        ):
+            knots = runtime.calculate_sigmas(model, "simple", steps, 1.0).tolist()
+            assert not any(window[1] <= k <= window[0] for k in knots), (label, knots)
+            evaluated.clear()
+            result, request, _ = sample(model, steps=steps, nag_enabled=True, nag_stage_scope="refinement_only",
+                                        nag_sigma_start=window[0], nag_sigma_end=window[1], **kwargs)
+            inside = [(shape, sigma) for shape, sigma in evaluated if window[1] <= sigma <= window[0]]
+            assert inside and all(min(abs(sigma - k) for k in knots) > 1e-4 for _, sigma in inside), (label, evaluated)
+            guided = [o for o in request.owners if o.stats.active_forwards]
+            assert sum(o.stats.active_forwards for o in request.owners) == len(inside), (label, inside)
+            assert all(o.stage == "highres" for o in request.owners)
+            for owner in guided:
+                assert any(abs(owner.stats.active_sigma_min - sigma) < 1e-5 for _, sigma in inside)
+            summary["offgrid_" + label] = {"evaluated_in_window": inside, "knots": knots}
+    finally:
+        sigma_hook.remove()
+
+    # Masked full lock: the target model runs (the skip is disabled by the
+    # noise mask) but every prediction is replaced by the planner's.
+    mask = torch.ones(1, 24, 28)
+    masked_locked, request, counts = sample(model, steps=8, mask=mask, max_stage_upscale=0.0,
+                                            composition_lock_sigma=0.0, nag_enabled=True)
+    planner, target = request.owners
+    assert target.stats.requests > 0 and target.stats.forwards == target.stats.active_forwards > 0
+    try:
+        sample(model, steps=8, mask=mask, max_stage_upscale=0.0, composition_lock_sigma=0.0,
+               nag_enabled=True, nag_stage_scope="refinement_only")
+    except ValueError as exc:
+        assert "output is discarded" in str(exc)
+    else:
+        raise AssertionError("refinement-only NAG on fully locked masked target accepted")
+    summary["masked_fully_locked"] = stage_summary(request)
+
     # Fully composition-locked target pass: no target model call, no error.
     for sampler_name in ("euler", "dpmpp_2m", "sa_solver_pece"):
         locked, request, counts = sample(model, steps=8, sampler_name=sampler_name, max_stage_upscale=0.0,
@@ -459,7 +507,7 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         sample(model, steps=8, max_stage_upscale=0.0, composition_lock_sigma=0.0, nag_enabled=True,
                nag_stage_scope="refinement_only")
     except ValueError as exc:
-        assert "locks every target step" in str(exc)
+        assert "fully locks every target step" in str(exc)
     else:
         raise AssertionError("ineffective refinement-only NAG accepted")
     assert calls == []
@@ -509,7 +557,8 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
 
     # Invalid configurations fail before sampling.
     for kwargs, text in ((dict(cfg=2.0), "cfg 1.0"),
-                         (dict(nag_sigma_start=0.01, nag_sigma_end=0.005), "contains no sigma"),
+                         (dict(nag_sigma_start=0.01, nag_sigma_end=0.005, nag_stage_scope="planner_only"),
+                          "planner_only has no effect"),
                          (dict(regeneration_mode="planner_final_upscale_only", latent_upscale_method="interpolate",
                                nag_stage_scope="refinement_only"), "refinement_only"),
                          (dict(nag_tau=0.5), "nag_tau"),

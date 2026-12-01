@@ -848,7 +848,7 @@ def test_patch_lattice_correction_rejects_unknown_values_before_sampling():
     (dict(nag_tau=0.5), "nag_tau"),
     (dict(nag_alpha=1.5), "nag_alpha"),
     (dict(nag_sigma_start=0.2, nag_sigma_end=0.3), "sigma window"),
-    (dict(nag_sigma_start=0.004, nag_sigma_end=0.001), "contains no sigma"),
+    (dict(nag_sigma_start=0.004, nag_sigma_end=0.001, nag_stage_scope="planner_only"), "planner_only has no effect"),
     (dict(nag_stage_scope="refinement_only", regeneration_mode="planner_final_upscale_only"),
      "refinement_only has no effect"),
     (dict(nag_stage_scope="highres"), "nag_stage_scope"),
@@ -875,14 +875,17 @@ def test_disabled_or_identity_nag_keeps_the_existing_sampler_call(kwargs):
 
 
 @pytest.mark.parametrize("kwargs", [
-    # Retimed refinement sigmas exist only after the completed latent is known:
-    # a window with no knot of the base schedule may still guide them.
+    # Refinement sigmas are determined during sampling (retiming, exact img2img
+    # starts, spectral-progressive alignment): only the run can decide.
     dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="refinement_only"),
     dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="all"),
-    # The exact img2img start sigma is evaluated although it is no base knot.
     dict(regeneration_mode="planner_final_img2img", img2img_start_sigma=0.62, nag_stage_scope="refinement_only"),
+    dict(regeneration_mode="spectral_progressive", progressive_transition_sigmas="0.7",
+         nag_stage_scope="refinement_only"),
+    dict(nag_stage_scope="refinement_only"),
+    dict(nag_stage_scope="all"),
 ])
-def test_nag_window_outside_base_knots_is_not_rejected_when_refinement_sigmas_differ(kwargs, monkeypatch):
+def test_nag_window_outside_base_knots_is_not_rejected_for_refinement_scopes(kwargs, monkeypatch):
     node, calls, args = _node()
     checked = []
     monkeypatch.setattr(krea2_nag, "preflight", lambda *a, **k: checked.append(True))
@@ -893,14 +896,13 @@ def test_nag_window_outside_base_knots_is_not_rejected_when_refinement_sigmas_di
 
 
 @pytest.mark.parametrize("kwargs, message", [
-    (dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="planner_only"), "planner_only"),
-    (dict(nag_stage_scope="refinement_only"), "refinement_only"),
-    (dict(composition_lock_sigma=0.0, nag_stage_scope="refinement_only", nag_sigma_start=1.0,
-          nag_sigma_end=0.0), "locks every target step"),
+    (dict(nag_stage_scope="planner_only", nag_sigma_start=0.65, nag_sigma_end=0.6), "planner_only has no effect"),
+    (dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="planner_only",
+          nag_sigma_start=0.65, nag_sigma_end=0.6), "planner_only has no effect"),
+    (dict(composition_lock_sigma=0.0, nag_stage_scope="refinement_only"), "fully locks every target step"),
 ])
 def test_conclusively_ineffective_nag_is_rejected_before_sampling(kwargs, message):
     node, calls, args = _node()
-    kwargs = {"nag_sigma_start": 0.65, "nag_sigma_end": 0.6, **kwargs}
     with pytest.raises(ValueError, match=message):
         node.sample(*args, nag_enabled=True, **kwargs)
     assert calls == []

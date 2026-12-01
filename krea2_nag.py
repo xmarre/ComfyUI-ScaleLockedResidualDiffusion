@@ -193,6 +193,11 @@ class NAGStats:
     """
     requests: int = 0
     forwards: int = 0
+    # Sol-Krea2 sparse attention calls per NAG context, read from Sol's own
+    # runtime counter around each context call (no device synchronization).
+    sol_positive_sparse: int = 0
+    sol_negative_sparse: int = 0
+    sol_unwitnessed: int = 0
     active_forwards: int = 0
     guided_attention_calls: int = 0
     passthrough_attention_calls: int = 0
@@ -453,6 +458,33 @@ class _AttentionOverride:
     def __init__(self, call: _Call, previous):
         self._krea2_nag_call = call
         self.previous = previous
+        self._sol_status = None
+        if previous is not None and getattr(previous, "_sol_krea2_owner", None) is not None:
+            import sys
+            module = sys.modules.get(getattr(previous, "__module__", None))
+            status = getattr(module, "spectrum_runtime_status", None)
+            self._sol_status = status if callable(status) else None
+
+    def _sol_sparse_calls(self):
+        if self._sol_status is None:
+            return None
+        status = self._sol_status(self.previous)
+        return None if status is None else status.get("sparse_calls")
+
+    def _counted(self, context, *args, **kwargs):
+        """Delegate one context call; attribute Sol sparse calls to the context."""
+        before = self._sol_sparse_calls()
+        out = self._delegate(*args, **kwargs)
+        if self._sol_status is not None:
+            after = self._sol_sparse_calls()
+            stats = self._krea2_nag_call.owner.stats
+            if before is None or after is None:
+                stats.sol_unwitnessed += 1
+            elif context == "positive":
+                stats.sol_positive_sparse += after - before
+            else:
+                stats.sol_negative_sparse += after - before
+        return out
 
     def _delegate(self, func, q, k, v, heads, options, **kwargs):
         if self.previous is not None:
@@ -487,8 +519,8 @@ class _AttentionOverride:
         positive_options = dict(options)
         positive_options["img_slice"] = [p, p + i]
         # The positive context [positive text | image] is a zero-copy prefix.
-        positive = self._delegate(func, q[:, :, :p + i], k[:, :, :p + i], v[:, :, :p + i], heads,
-                                  positive_options, **common)
+        positive = self._counted("positive", func, q[:, :, :p + i], k[:, :, :p + i], v[:, :, :p + i], heads,
+                                 positive_options, **common)
         negative_options = dict(options)
         if self.previous is None:
             # Native dispatch: [image | negative text] is the zero-copy suffix
@@ -507,7 +539,7 @@ class _AttentionOverride:
             qn = torch.cat((q[:, :, p + i:], q[:, :, p:p + i]), dim=2)
             kn = torch.cat((k[:, :, p + i:], k[:, :, p:p + i]), dim=2)
             vn = torch.cat((v[:, :, p + i:], v[:, :, p:p + i]), dim=2)
-            negative = self._delegate(func, qn, kn, vn, heads, negative_options, **common)
+            negative = self._counted("negative", func, qn, kn, vn, heads, negative_options, **common)
             del qn, kn, vn
             negative_image, negative_text = slice(n, n + i), slice(0, n)
         if (positive.ndim != 3 or positive.shape[1] != p + i or negative.shape[1] != n + i
