@@ -15,6 +15,9 @@ NAG is off by default. Saved workflows run unchanged.
 2. Keep `cfg` at **1.0**.
 3. Set `nag_enabled` to true. Start with the defaults below.
 
+`workflows/krea2-nag.api.json` is a minimal API-format example (load it with
+ComfyUI's workflow import; the model file names are placeholders for your own).
+
 The negative conditioning must be one plain text entry. Area, mask, timestep
 range, hooks, control and reference entries are rejected before sampling,
 because a single NAG text context cannot represent them.
@@ -85,7 +88,10 @@ that handoff; the Scale-Locked solver contracts are unchanged:
 
 `planner_final_upscale_only` performs no refinement evaluations, so
 `refinement_only` is rejected in that mode. Learned-only enlargement never
-evaluates the model and is never guided.
+evaluates the model and is never guided. A trajectory run whose
+`composition_lock_sigma` locks every target step evaluates no target model
+either; `all` still guides its planner, and `refinement_only` is rejected
+before sampling.
 
 ### Sigma window
 
@@ -94,8 +100,15 @@ flow sigma in [0, 1] that ComfyUI passes to Krea 2), not a step index or
 model timestep. Shortened, retimed and restarted stage schedules therefore use
 the same window, and ER-SDE/SA-Solver's offset first sigma is handled
 correctly. A partial window reads the evaluation's sigma once per model call.
-The sampler rejects a window that contains no sigma of the configured schedule
-before sampling, and reports an error if a run guided no evaluation at all.
+
+Before sampling, the node rejects a window only when it is conclusively
+ineffective for the selected scope: no sigma the planner evaluates lies in it
+(`planner_only`), or no sigma a refinement pass can evaluate lies in it
+(`refinement_only`; base schedule knots plus the exact img2img start sigma).
+`trajectory_auto_native` retimes restart sigmas from the completed latent, so
+its refinement sigmas are only known during sampling and are not pre-checked.
+After sampling, every pass in scope whose evaluated sigmas all missed the
+window is logged, and a run in which NAG guided no evaluation at all fails.
 
 ## Implementation
 
@@ -110,10 +123,22 @@ forward is replaced.
   block computes Q/K/V projections, QK normalization, RoPE, the sigmoid gate,
   output projection, modulation and MLP once for the whole sequence, so image
   work is not duplicated. The override evaluates the positive context
-  `[positive text | image]` and the negative context `[negative text | image]`
-  as two attention calls with the block's own attention backend, applies NAG to
-  the image rows, and passes `[positive text | guided image | negative text]`
-  to the native gate and output projection.
+  `[positive text | image]` and the negative context over
+  `negative text` + `image` as two attention calls with the block's own
+  attention backend, applies NAG to the image rows, and passes
+  `[positive text | guided image | negative text]` to the native gate and
+  output projection.
+- With native dispatch (global backend or per-block `ComfyAttention`), both
+  contexts are views of the joint Q/K/V: the positive context is its prefix,
+  the negative context its `[image | negative text]` suffix. RoPE is already
+  applied and attention is equivariant to permuting query, key and value rows
+  together, so this is the same attention without copying image Q/K/V.
+  Token-blocked quantizing backends may round the two orders slightly
+  differently, within their own approximation. A prefix-based override
+  (Sol-Krea2) receives `[negative text | image]` with its own prefix, which
+  needs one copy of the image Q/K/V.
+- The negative conditioning is copied into a private snapshot when a pass is
+  set up, so later changes to the source CONDITIONING cannot affect it.
 - The negative text stream evolves through every block from its own attention
   over `[negative text | image]`; the positive text stream as in native Krea 2.
   Only the guided image stream continues. Native output selection returns the
@@ -131,26 +156,41 @@ active for that evaluation.
 
 | Component | Status |
 |---|---|
-| All Krea 2 node samplers (Euler, DPM++ 2M, RES, DEIS, iPNDM, iPNDM-V, gradient estimation, ER-SDE, SA-Solver, SA-Solver PECE) | Supported; covered by CPU integration tests. |
-| All regeneration modes, automatic/manual/explicit stages, masked latents, batches | Supported; covered by CPU integration tests. |
+| Krea 2 node samplers | Every sampler the node offers runs NAG-enabled in the CPU integration test (two-stage trajectory ladder). Fully composition-locked target passes are tested with Euler, DPM++ 2M and SA-Solver PECE. |
+| Regeneration modes | NAG-enabled CPU tests cover `trajectory` (manual and explicit stages, fully locked), `trajectory_auto` and `trajectory_auto_native` with `auto_two_passes`, `planner_final_img2img`, `planner_final_native_refine`, `planner_final_upscale_only` (planner scope), `spectral_progressive`, masked latents and batch 2. Every stage scope and a partial sigma window are tested with Euler. |
 | CFG other than 1.0 | Rejected. |
 | Native attention backends (PyTorch SDPA, Sage, Flash, xformers) | Both contexts use the selected backend. CPU tests use SDPA; GPU backends are not validated here. |
 | Per-block `ComfyAttention` preferences (e.g. Comfy Kitchen INT8 or Sol attention) | Dispatched explicitly for both contexts. Not GPU-validated here. |
-| Sol-Krea2 (ComfyUI-Sol-H3) attention override | Both contexts are routed through it with their own `[text | image]` prefix. Verified with Sol's wrappers and an exact CPU stand-in for its CUDA kernel; the sparse kernel's approximation of the NAG difference is not validated on GPU. |
-| Spectrum Krea 2 | Forecasting qualified with the companion Spectrum release that recognizes NAG; history restarts at the NAG sigma-window boundary. Older Spectrum versions fall back to native evaluation with a logged reason. |
+| Sol-Krea2 (ComfyUI-Sol-H3) attention override | Both contexts are routed through it with their own `[text | image]` prefix; Sol applies its token threshold to each, so one context can be sparse while the other is dense. Verified with Sol's wrappers and an exact CPU stand-in for its CUDA kernel (Euler and SA-Solver PECE, including a mixed route); the sparse kernel's approximation of the NAG difference is not validated on GPU. |
+| Spectrum Krea 2 | Forecasting qualified with the companion Spectrum release that recognizes NAG; history restarts at the NAG sigma-window boundary, and Sol routes are tracked per NAG context. CPU tests demonstrate forecasts with Euler in the Scale-Locked sampler and with Euler and SA-Solver PECE in Spectrum's own native test. Older Spectrum versions fall back to native evaluation with a logged reason. |
 | Quantized weights (FP8/INT8 ops), LoRA/DoRA weight patches | NAG calls the model's own modules, so active patched or quantized operations apply to both text paths and the image path. LoRA-style weight patches are covered by a CPU test; quantized checkpoints are not validated here. |
 | ModeExplorer, Diff-Aid, ComfyUI's `Normalized Attention Guidance` node, other attention/input patches or unknown attention overrides | Rejected before sampling. These patches address tokens by position and would treat the appended negative text rows as image tokens. |
-| Reference latents (Krea 2 edit/reference conditioning) | Rejected when they reach the model. |
+| Reference latents (Krea 2 edit/reference conditioning) | Rejected before sampling (positive conditioning) and if they reach the model. |
+| Quantized production checkpoints, Comfy Kitchen INT8/Sol attention, the Sol CUDA kernel, the DoRA runtime-bypass loader, GPU backends | Not validated; require GPU runs. |
 
 ## Cost
 
-Per guided evaluation NAG adds: one text fusion pass of the negative prompt;
+Per guided evaluation NAG adds one text fusion pass of the negative prompt;
 Q/K/V, gate, output projection, modulation and MLP for the negative text rows;
-and one additional attention call over `[negative text | image]` per block,
-which includes the full image-to-image attention. The negative context's Q/K/V
-are copied into native `[text | image]` order for that call. These are expected
-costs, not measurements; attention dominates at large resolutions. Planner-only
-scope limits the extra attention to the small planner canvas.
+and one additional attention call per block over the negative context, which
+includes the full image-to-image attention. Planner-only scope limits the extra
+attention to the small planner canvas. These are expected costs, not
+measurements.
+
+Additional activation memory per block attention, from the source (analysis
+only, not measured). `I` is the image token count (`H*W/256` pixels), `D` the
+model width (6144 for Krea 2), 2 bytes per BF16 element; one `I x D` tensor is
+about 0.77 GiB at 4096x4096 pixels (65,536 image tokens), 0.19 GiB at
+2048x2048:
+
+| Dispatch | Extra live tensors during one block's attention |
+|---|---|
+| Native dispatch (global backend, per-block ComfyAttention) | No Q/K/V copies. One additional attention output (`I x D`) while NAG combines the two outputs and assembles the result; NAG's FP32 temporaries are bounded to a few 64 MiB chunks. |
+| Sol-Krea2 override | As above, plus one copy of the image Q, K and V (`3 x I x D`, about 2.25 GiB at 4096x4096) during the negative call. |
+| Comfy Kitchen INT8 per-block attention | As native dispatch. In addition, ComfyUI's container path normally lets the INT8 backend release the full-precision Q/K/V after prequantization; any attention override receives plain tensors, so under NAG the full-precision Q/K/V (`3 x (I + text) x D`) stay alive during both attention kernels. Not measured. |
+
+Measure peak VRAM on the target GPU before relying on NAG at the largest
+resolutions.
 
 ## Verifying that NAG and forecasting are active
 
@@ -158,26 +198,37 @@ With NAG enabled the sampler logs:
 
 - `Krea 2 NAG enabled: ...` with the effective parameters and the attention
   dispatch (global backend, per-block ComfyAttention or Sol-Krea2).
-- One `Krea 2 NAG pass N (planner|highres): native_forwards=... nag_forwards=...
-  unguided_forwards=... guided_attention_calls=...` line per model pass. The run
-  fails if a guided evaluation did not reach every block, or if a pass in scope
-  executed no native forward (another wrapper replaced the model).
+- One `Krea 2 NAG pass N (planner|highres): requested_predictions=...
+  native_forwards=... nag_forwards=... unguided_forwards=...
+  guided_attention_calls=...` line per model pass, or `no model evaluation
+  (fully composition-locked)` for a pass whose every prediction the lock
+  answers. The run fails if a guided evaluation did not reach every block, or
+  if a pass requested predictions but ran no native forward (another wrapper
+  replaced the model). A pass whose evaluated sigmas all missed the window
+  logs a warning.
 - With Spectrum: `Spectrum Krea 2: NAG-conditioned forecasting qualified (...)`
   or a `rejected` warning with the reason, and a `nag` section in each
-  `Spectrum Krea 2 summary` (`nag_actual`, `nag_forecast`, `regime_resets`).
+  `Spectrum Krea 2 summary`: `nag_actual` (guided evaluations witnessed from
+  NAG's own counter), `nag_actual_expected` (from the sigma window),
+  `nag_forecast` (feature forecasts from guided history),
+  `nag_pece_solver_skip` (guided SA-PECE predicted phases owned by the
+  solver) and `regime_resets`. A mismatch between witnessed and expected
+  guided evaluations disables forecasting for that pass.
 
-`nag_forwards` counts model evaluations; `guided_attention_calls` counts block
-attention calls. Spectrum's `nag_forecast` counts forecasts served from
-NAG-conditioned history; those evaluations do not run the model.
+`requested_predictions` counts predictions the sampler asked for (Spectrum
+forecasts included); `nag_forwards` counts native model evaluations with NAG;
+`guided_attention_calls` counts block attention calls.
 
 ## What is and is not verified
 
 Verified on CPU with real ComfyUI and a small random Krea 2 model: agreement
 with an independent block-by-block reference implementation of the equations
-above, shared image Q/K/V between contexts, single block execution, dependence
-on the negative conditioning, batch independence, sigma-window and stage-scope
-behavior, unchanged model call counts and locked-step skipping, and cleanup
-after an interrupted run.
+above, shared (uncopied) image Q/K/V between contexts, single block execution,
+dependence on the negative conditioning, batch independence, sigma-window and
+stage-scope behavior, unchanged model call counts and locked-step skipping,
+fully locked passes, nested invocations, the conditioning snapshot, and
+cleanup after an interrupted run. The coverage of samplers and modes is listed
+in the compatibility table.
 
 Not verified: image quality, negative-prompt adherence, identity retention,
 speed and memory on the real Krea 2 checkpoint and on GPUs. These require a

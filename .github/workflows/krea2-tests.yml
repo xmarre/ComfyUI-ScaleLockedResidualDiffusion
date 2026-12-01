@@ -18,6 +18,7 @@ on:
       - "diagnostic_load.py"
       - "tests/test_diagnostic_load.py"
       - "workflows/krea2-handoff-diagnostics.json"
+      - "workflows/krea2-nag.api.json"
       - "resolution.py"
       - "tests/test_krea2_flow.py"
       - "tests/test_krea2_composition_lock.py"
@@ -45,6 +46,7 @@ on:
       - "diagnostic_load.py"
       - "tests/test_diagnostic_load.py"
       - "workflows/krea2-handoff-diagnostics.json"
+      - "workflows/krea2-nag.api.json"
       - "resolution.py"
       - "tests/test_krea2_flow.py"
       - "tests/test_krea2_composition_lock.py"
@@ -103,7 +105,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: xmarre/ComfyUI-Spectrum-Krea2
-          ref: 845dd0a451da44d52a36f95ea009c5be529bfdfc
+          ref: 458d7bc62545ad9eb4a586a8a9169a5635cae850
           path: _spectrum_nag
       - name: Install real ComfyUI CPU test dependencies
         run: |

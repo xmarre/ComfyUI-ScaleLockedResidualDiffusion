@@ -904,3 +904,31 @@ def test_conclusively_ineffective_nag_is_rejected_before_sampling(kwargs, messag
     with pytest.raises(ValueError, match=message):
         node.sample(*args, nag_enabled=True, **kwargs)
     assert calls == []
+
+
+def test_nag_example_workflow_uses_valid_node_inputs(monkeypatch):
+    import json
+    workflow = json.loads((ROOT / "workflows" / "krea2-nag.api.json").read_text())
+    nodes = [n for n in workflow.values() if n["class_type"] == "Krea2TurboFlowAlignedRegenerate"]
+    assert len(nodes) == 1
+    inputs = nodes[0]["inputs"]
+    node, calls, args = _node()
+    schema = node.INPUT_TYPES()
+    declared = {**schema["required"], **schema["optional"]}
+    widgets = {k: v for k, v in inputs.items() if not isinstance(v, list)}
+    assert set(widgets) <= set(declared)
+    for name, value in widgets.items():
+        spec = declared[name]
+        if isinstance(spec[0], list):
+            assert value in spec[0], name
+        elif len(spec) > 1 and "min" in spec[1]:
+            assert spec[1]["min"] <= value <= spec[1]["max"], name
+    assert inputs["nag_enabled"] is True and inputs["cfg"] == 1.0
+    monkeypatch.setattr(krea2_nag, "preflight", lambda *a, **k: None)
+    monkeypatch.setattr(krea2_nag, "describe_backend", lambda model: "stub")
+    model, positive, negative, latent = args[:4]
+    widgets.pop("seed"); widgets.pop("planner_megapixels")
+    widgets.pop("coarse_lock_strength"); widgets.pop("mid_lock_strength")
+    node.sample(model, positive, negative, latent, inputs["seed"], inputs["planner_megapixels"],
+                inputs["coarse_lock_strength"], inputs["mid_lock_strength"], **widgets)
+    assert len(calls) == 1
