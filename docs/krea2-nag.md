@@ -88,10 +88,11 @@ that handoff; the Scale-Locked solver contracts are unchanged:
 
 `planner_final_upscale_only` performs no refinement evaluations, so
 `refinement_only` is rejected in that mode. Learned-only enlargement never
-evaluates the model and is never guided. A trajectory run whose
-`composition_lock_sigma` locks every target step evaluates no target model
-either; `all` still guides its planner, and `refinement_only` is rejected
-before sampling.
+evaluates the model and is never guided. When `composition_lock_sigma` fully
+locks every target step of a trajectory run, the planner's predictions replace
+every target prediction: the target model is skipped, or, with a latent noise
+mask, evaluated and its output discarded. `all` still guides the planner;
+`refinement_only` cannot affect the output and is rejected before sampling.
 
 ### Sigma window
 
@@ -101,14 +102,14 @@ model timestep. Shortened, retimed and restarted stage schedules therefore use
 the same window, and ER-SDE/SA-Solver's offset first sigma is handled
 correctly. A partial window reads the evaluation's sigma once per model call.
 
-Before sampling, the node rejects a window only when it is conclusively
-ineffective for the selected scope: no sigma the planner evaluates lies in it
-(`planner_only`), or no sigma a refinement pass can evaluate lies in it
-(`refinement_only`; base schedule knots plus the exact img2img start sigma).
-`trajectory_auto_native` retimes restart sigmas from the completed latent, so
-its refinement sigmas are only known during sampling and are not pre-checked.
-After sampling, every pass in scope whose evaluated sigmas all missed the
-window is logged, and a run in which NAG guided no evaluation at all fails.
+Before sampling, the node rejects a window only when that is conclusive: with
+`planner_only`, a window containing no sigma the planner evaluates. Refinement
+passes evaluate sigmas that are only determined during sampling (the exact
+img2img start sigma, spectral-progressive alignment of a new segment's first
+sigma, restart retiming in `trajectory_auto_native`), so they are not
+pre-checked. After sampling, every pass in scope whose evaluated sigmas all
+missed the window is logged, and a run in which NAG guided no evaluation at
+all fails.
 
 ## Implementation
 
@@ -130,13 +131,19 @@ forward is replaced.
   output projection.
 - With native dispatch (global backend or per-block `ComfyAttention`), both
   contexts are views of the joint Q/K/V: the positive context is its prefix,
-  the negative context its `[image | negative text]` suffix. RoPE is already
-  applied and attention is equivariant to permuting query, key and value rows
-  together, so this is the same attention without copying image Q/K/V.
-  Token-blocked quantizing backends may round the two orders slightly
-  differently, within their own approximation. A prefix-based override
-  (Sol-Krea2) receives `[negative text | image]` with its own prefix, which
-  needs one copy of the image Q/K/V.
+  the negative context its `[image | negative text]` suffix. This removes the
+  explicit Q/K/V reconstruction; backends may still allocate internally (for
+  example to make inputs contiguous or to quantize them). RoPE is already
+  applied, so exact dense attention is equivariant to permuting query, key and
+  value rows together, and the suffix order computes the same attention up to
+  floating-point reduction order (verified on CPU with PyTorch SDPA).
+  Token-block quantized or approximate backends (SageAttention, Comfy Kitchen
+  INT8 or Sol attention) group tokens by position, so moving the negative text
+  from a prefix to a suffix can change their rounding or sparsity selection for
+  the negative context. That difference has not been measured; no numerical
+  equivalence is claimed for those backends.
+- A prefix-based override (Sol-Krea2) receives `[negative text | image]` with
+  its own prefix, which needs one copy of the image Q/K/V.
 - The negative conditioning is copied into a private snapshot when a pass is
   set up, so later changes to the source CONDITIONING cannot affect it.
 - The negative text stream evolves through every block from its own attention
@@ -161,7 +168,7 @@ active for that evaluation.
 | CFG other than 1.0 | Rejected. |
 | Native attention backends (PyTorch SDPA, Sage, Flash, xformers) | Both contexts use the selected backend. CPU tests use SDPA; GPU backends are not validated here. |
 | Per-block `ComfyAttention` preferences (e.g. Comfy Kitchen INT8 or Sol attention) | Dispatched explicitly for both contexts. Not GPU-validated here. |
-| Sol-Krea2 (ComfyUI-Sol-H3) attention override | Both contexts are routed through it with their own `[text | image]` prefix; Sol applies its token threshold to each, so one context can be sparse while the other is dense. Verified with Sol's wrappers and an exact CPU stand-in for its CUDA kernel (Euler and SA-Solver PECE, including a mixed route); the sparse kernel's approximation of the NAG difference is not validated on GPU. |
+| Sol-Krea2 (ComfyUI-Sol-H3) attention override | Both contexts are routed through it with their own `[text | image]` prefix; Sol applies its token threshold to each, so one context can be sparse while the other is dense. NAG records Sol's sparse calls per context for Spectrum. Verified with Sol's wrappers and an exact CPU stand-in for its CUDA kernel (Euler and SA-Solver PECE, including a mixed route); the sparse kernel's approximation of the NAG difference is not validated on GPU. |
 | Spectrum Krea 2 | Forecasting qualified with the companion Spectrum release that recognizes NAG; history restarts at the NAG sigma-window boundary, and Sol routes are tracked per NAG context. CPU tests demonstrate forecasts with Euler in the Scale-Locked sampler and with Euler and SA-Solver PECE in Spectrum's own native test. Older Spectrum versions fall back to native evaluation with a logged reason. |
 | Quantized weights (FP8/INT8 ops), LoRA/DoRA weight patches | NAG calls the model's own modules, so active patched or quantized operations apply to both text paths and the image path. LoRA-style weight patches are covered by a CPU test; quantized checkpoints are not validated here. |
 | ModeExplorer, Diff-Aid, ComfyUI's `Normalized Attention Guidance` node, other attention/input patches or unknown attention overrides | Rejected before sampling. These patches address tokens by position and would treat the appended negative text rows as image tokens. |
@@ -185,12 +192,14 @@ about 0.77 GiB at 4096x4096 pixels (65,536 image tokens), 0.19 GiB at
 
 | Dispatch | Extra live tensors during one block's attention |
 |---|---|
-| Native dispatch (global backend, per-block ComfyAttention) | No Q/K/V copies. One additional attention output (`I x D`) while NAG combines the two outputs and assembles the result; NAG's FP32 temporaries are bounded to a few 64 MiB chunks. |
+| Native dispatch (global backend, per-block ComfyAttention) | No explicit Q/K/V reconstruction (backend-internal allocations are not covered by this analysis). One additional attention output (`I x D`) while NAG combines the two outputs and assembles the result; NAG's FP32 temporaries are bounded to a few 64 MiB chunks. |
 | Sol-Krea2 override | As above, plus one copy of the image Q, K and V (`3 x I x D`, about 2.25 GiB at 4096x4096) during the negative call. |
 | Comfy Kitchen INT8 per-block attention | As native dispatch. In addition, ComfyUI's container path normally lets the INT8 backend release the full-precision Q/K/V after prequantization; any attention override receives plain tensors, so under NAG the full-precision Q/K/V (`3 x (I + text) x D`) stay alive during both attention kernels. Not measured. |
 
 Measure peak VRAM on the target GPU before relying on NAG at the largest
-resolutions.
+resolutions. The Sol reconstruction copies and the Comfy Kitchen container
+lifetime above are unresolved and unmeasured; Comfy Kitchen INT8/Sol attention
+could not be executed in the CPU test environment.
 
 ## Verifying that NAG and forecasting are active
 
