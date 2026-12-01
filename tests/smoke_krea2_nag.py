@@ -191,9 +191,12 @@ def transformer_checks(torch, comfy, base, model, nag):
     assert len(captured) == 2, len(captured)
     (qp, kp, vp, sp), (qn, kn, vn, sn) = captured
     p, n, i = 3, 7, image_tokens
-    assert sp == [p, p + i] and sn == [n, n + i]
-    for a, b_ in ((qp[:, :, p:], qn[:, :, n:]), (kp[:, :, p:], kn[:, :, n:]), (vp[:, :, p:], vn[:, :, n:])):
+    # Native dispatch: positive [text | image] prefix and negative
+    # [image | text] suffix are both views of the joint Q/K/V (no copies).
+    assert sp == [p, p + i] and sn == [0, i]
+    for a, b_ in ((qp[:, :, p:], qn[:, :, :i]), (kp[:, :, p:], kn[:, :, :i]), (vp[:, :, p:], vn[:, :, :i])):
         assert torch.equal(a, b_)
+        assert a.data_ptr() == b_.data_ptr(), "image Q/K/V were copied"
 
     # A Sol-style previous override receives canonical [text | image] calls.
     sol_calls = []
@@ -212,7 +215,9 @@ def transformer_checks(torch, comfy, base, model, nag):
     # Positive and negative text fusion (4 blocks each) also reach the override.
     assert len(sol_calls) - len(main_calls) == 2 * 4, sol_calls
     ours, _ = run(settings)
-    assert torch.allclose(sol_out, ours, atol=1e-6)
+    # Key order differs between the two layouts: same attention, other reduction order.
+    layout_error = float((sol_out - ours).abs().max())
+    assert layout_error <= 2e-6 * float(ours.abs().max()), layout_error
 
     # Identical positive and negative contexts make NAG an identity.
     identical_negative = [[positive[:1].clone(), {}]]
@@ -415,6 +420,9 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
             ("er_sde", dict(steps=8, sampler_name="er_sde", stage_megapixels="0.02")),
             ("sa_pece", dict(steps=8, sampler_name="sa_solver_pece", stage_megapixels="0.02")),
             ("batch2", dict(steps=8, stage_megapixels="0.02")),
+            ("auto", dict(steps=8, regeneration_mode="trajectory_auto", stage_planning="auto_two_passes")),
+            ("native_refine", dict(steps=8, regeneration_mode="planner_final_native_refine",
+                                   img2img_start_sigma=0.6, latent_upscale_method="sesqui_wan21")),
     ):
         latent = (2, 4, 24, 28) if label == "batch2" else (1, 4, 24, 28)
         kwargs = dict(kwargs)
@@ -425,6 +433,63 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         assert sum(s[1] for s in stages) == sum(counts.values()), (label, stages, counts)
         assert all(torch.isfinite(r["samples"]).all() for r in result)
         summary[label] = stages
+
+    # NAG enabled with every Krea 2 node sampler on a two-stage ladder.
+    for sampler_name in nodes_module.krea2_sampler_names():
+        result, request, counts = sample(model, steps=8, stage_megapixels="0.02", sampler_name=sampler_name,
+                                         nag_enabled=True)
+        stages = stage_summary(request)
+        assert [s[0] for s in stages] == ["planner", "highres", "highres"], (sampler_name, stages)
+        assert all(s[1] == s[2] > 0 and s[3] == s[2] * blocks for s in stages), (sampler_name, stages)
+        assert sum(s[1] for s in stages) == sum(counts.values()), (sampler_name, stages, counts)
+        assert all(o.stats.requests >= o.stats.forwards for o in request.owners), sampler_name
+        assert all(torch.isfinite(r["samples"]).all() for r in result), sampler_name
+        summary["sampler_" + sampler_name] = stages
+
+    # Fully composition-locked target pass: no target model call, no error.
+    for sampler_name in ("euler", "dpmpp_2m", "sa_solver_pece"):
+        locked, request, counts = sample(model, steps=8, sampler_name=sampler_name, max_stage_upscale=0.0,
+                                         composition_lock_sigma=0.0, nag_enabled=True)
+        planner, target = request.owners
+        assert planner.stage == "planner" and planner.stats.active_forwards > 0
+        assert target.stage == "highres" and target.stats.requests == target.stats.forwards == 0, sampler_name
+        assert list(counts) == [(12, 14)], counts
+        summary["fully_locked_" + sampler_name] = stage_summary(request)
+    try:
+        sample(model, steps=8, max_stage_upscale=0.0, composition_lock_sigma=0.0, nag_enabled=True,
+               nag_stage_scope="refinement_only")
+    except ValueError as exc:
+        assert "locks every target step" in str(exc)
+    else:
+        raise AssertionError("ineffective refinement-only NAG accepted")
+    assert calls == []
+
+    # A disabled nested invocation never inherits an enclosing NAG request.
+    with runtime.krea2_nag_scope(nag.NAGSettings()) as outer:
+        assert runtime._NAG_REQUEST.get() is outer
+        with runtime.krea2_nag_scope(None) as inner:
+            assert inner is None and runtime._NAG_REQUEST.get() is None
+            guider = runtime.create_cfg_guider(model, positive, negative, 1.0, spectrum_stage="planner")
+            assert nag.installed(guider.model_options) is None and not outer.owners
+        assert runtime._NAG_REQUEST.get() is outer
+    assert runtime._NAG_REQUEST.get() is None
+
+    # The installation snapshots the negative conditioning and freezes its identity.
+    source = torch.randn(1, 5, 32, generator=g)
+    snapshot_guider = None
+    with runtime.krea2_nag_scope(nag.NAGSettings()) as request:
+        snapshot_guider = runtime.create_cfg_guider(model, positive, [[source, {}]], 1.0, spectrum_stage="planner")
+    owner = nag.installed(snapshot_guider.model_options)
+    assert owner.negative is not source and torch.equal(owner.negative, source)
+    source.add_(1.0)
+    assert not torch.equal(owner.negative, source)
+    for name in ("negative", "settings", "inner", "stage", "post_input"):
+        try:
+            setattr(owner, name, None)
+        except AttributeError:
+            pass
+        else:
+            raise AssertionError(f"Krea2NAG.{name} is mutable")
 
     # Masked sampling: the full-lock skip is disabled by the noise mask, so
     # every target step evaluates the model, each with NAG.

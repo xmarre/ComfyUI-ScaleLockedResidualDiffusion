@@ -183,7 +183,15 @@ def normalized_attention_guidance(positive: torch.Tensor, negative: torch.Tensor
 
 @dataclass
 class NAGStats:
-    """Invocation-local counters. Counting needs no device synchronization."""
+    """Invocation-local counters. Counting needs no device synchronization.
+
+    ``requests`` counts denoiser predictions the sampler actually requested
+    from this pass's guider (composition-locked predictions answered from the
+    planner are not requests). ``forwards`` counts native Krea 2 forwards
+    that reached the NAG input patch; Spectrum forecasts are requests without
+    forwards.
+    """
+    requests: int = 0
     forwards: int = 0
     active_forwards: int = 0
     guided_attention_calls: int = 0
@@ -268,21 +276,42 @@ def _check_transformer_options(model_options: dict) -> None:
 
 
 class Krea2NAG:
-    """One immutable NAG configuration bound to one Krea 2 model and stage."""
+    """One immutable NAG configuration bound to one Krea 2 model and stage.
+
+    The negative conditioning is snapshotted into a private copy at
+    installation, so later replacement or in-place modification of the source
+    CONDITIONING cannot change this pass, and the device copies cached from
+    the snapshot cannot become stale. Identity attributes cannot be
+    reassigned. (Inference-mode tensors carry no version counter, so the
+    snapshot's privacy, not a version check, provides the guarantee.)
+    """
 
     api = API_VERSION
+    _FROZEN = ("settings", "negative", "inner", "stage", "blocks", "post_input")
 
     def __init__(self, settings: NAGSettings, negative: torch.Tensor, inner, stage: str):
         if not isinstance(settings, NAGSettings):
             raise TypeError("settings must be NAGSettings")
-        self.settings = settings
-        self.negative = negative
-        self.inner = inner
-        self.stage = stage
-        self.blocks = len(inner.blocks)
-        self.stats = NAGStats()
-        self.post_input = _PostInput(self)
-        self._device_context: dict = {}
+        snapshot = negative.detach().clone()
+        set_ = object.__setattr__
+        set_(self, "settings", settings)
+        set_(self, "negative", snapshot)
+        set_(self, "inner", inner)
+        set_(self, "stage", stage)
+        set_(self, "blocks", len(inner.blocks))
+        set_(self, "stats", NAGStats())
+        set_(self, "post_input", _PostInput(self))
+        set_(self, "_device_context", {})
+
+    def __setattr__(self, name, value):
+        if name in self._FROZEN:
+            raise AttributeError(f"Krea2NAG.{name} is fixed at installation")
+        object.__setattr__(self, name, value)
+
+    @property
+    def negative_tokens(self) -> int:
+        """Negative text length (text fusion preserves the token count)."""
+        return int(self.negative.shape[1])
 
     # -- regime --------------------------------------------------------------
     def _window(self, options: dict):
@@ -455,28 +484,41 @@ class _AttentionOverride:
                 "another patch)" % block
             )
         p, i, n = call.positive_tokens, call.image_tokens, call.negative_tokens
-        image = slice(p, p + i)
         positive_options = dict(options)
         positive_options["img_slice"] = [p, p + i]
-        negative_options = dict(options)
-        negative_options["img_slice"] = [n, n + i]
+        # The positive context [positive text | image] is a zero-copy prefix.
         positive = self._delegate(func, q[:, :, :p + i], k[:, :, :p + i], v[:, :, :p + i], heads,
                                   positive_options, **common)
-        # The negative context keeps the native [text | image] order so that
-        # token-blocked backends treat both contexts alike.
-        qn = torch.cat((q[:, :, p + i:], q[:, :, image]), dim=2)
-        kn = torch.cat((k[:, :, p + i:], k[:, :, image]), dim=2)
-        vn = torch.cat((v[:, :, p + i:], v[:, :, image]), dim=2)
-        negative = self._delegate(func, qn, kn, vn, heads, negative_options, **common)
-        del qn, kn, vn
+        negative_options = dict(options)
+        if self.previous is None:
+            # Native dispatch: [image | negative text] is the zero-copy suffix
+            # of the joint sequence. RoPE is already applied, and attention is
+            # equivariant to permuting query, key and value rows together, so
+            # this is the same attention as [negative text | image] without
+            # copying the image Q/K/V.
+            negative_options["img_slice"] = [0, i]
+            negative = self._delegate(func, q[:, :, p:], k[:, :, p:], v[:, :, p:], heads,
+                                      negative_options, **common)
+            negative_image, negative_text = slice(0, i), slice(i, i + n)
+        else:
+            # A prefix-based override (Sol-Krea2) requires native
+            # [text | image] order; this needs one copy of the image Q/K/V.
+            negative_options["img_slice"] = [n, n + i]
+            qn = torch.cat((q[:, :, p + i:], q[:, :, p:p + i]), dim=2)
+            kn = torch.cat((k[:, :, p + i:], k[:, :, p:p + i]), dim=2)
+            vn = torch.cat((v[:, :, p + i:], v[:, :, p:p + i]), dim=2)
+            negative = self._delegate(func, qn, kn, vn, heads, negative_options, **common)
+            del qn, kn, vn
+            negative_image, negative_text = slice(n, n + i), slice(0, n)
         if (positive.ndim != 3 or positive.shape[1] != p + i or negative.shape[1] != n + i
                 or negative.shape[2] != positive.shape[2]):
             raise RuntimeError("Krea 2 NAG: attention backend returned an unexpected layout")
-        out = positive.new_empty((positive.shape[0], call.total, positive.shape[2]))
-        out[:, :p] = positive[:, :p]
-        normalized_attention_guidance(positive[:, p:], negative[:, n:], owner.settings.scale,
-                                      owner.settings.tau, owner.settings.alpha, out=out[:, image])
-        out[:, p + i:] = negative[:, :n]
+        # Guide in place (chunked FP32), keep only the small negative text rows,
+        # and release the negative attention output before assembling.
+        normalized_attention_guidance(positive[:, p:], negative[:, negative_image], owner.settings.scale,
+                                      owner.settings.tau, owner.settings.alpha, out=positive[:, p:])
+        negative = negative[:, negative_text].clone()
+        out = torch.cat((positive, negative), dim=1)
         owner.stats.guided_attention_calls += 1
         return out
 

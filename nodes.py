@@ -226,8 +226,14 @@ class ScaleLockedResidualKSampler:
 PATCH_LATTICE_CORRECTIONS = ("off", "final_latent")
 
 
-def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name, schedule, regeneration_mode):
-    """Validate an enabled NAG configuration before any sampling work."""
+def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name, schedule, regeneration_mode,
+                       stage_hw=(), composition_lock_sigma=None, img2img_start_sigma=None):
+    """Validate an enabled NAG configuration before any sampling work.
+
+    Only configurations that are conclusively ineffective are rejected here.
+    Stage schedules that are retimed during sampling are checked against the
+    sigmas actually evaluated, after the run (``_report_krea2_nag``).
+    """
     if settings is None:
         return None
     if settings.identity:
@@ -243,13 +249,34 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
             "nag_stage_scope=refinement_only has no effect in planner_final_upscale_only, which performs "
             "no refinement model evaluations; choose all or planner_only"
         )
-    evaluated = torch.tensor(schedule, dtype=torch.float64)
-    if sampler_name in SNR_SOLVER_NAMES:
-        evaluated = effective_er_sde_sigmas(evaluated, model)
-    if not any(settings.contains(float(s)) for s in evaluated[:-1].tolist()):
+    raw = torch.tensor(schedule, dtype=torch.float64)
+    effective = effective_er_sde_sigmas(raw, model) if sampler_name in SNR_SOLVER_NAMES else raw
+    # The planner (and the first spectral-progressive segment) evaluates only
+    # these sigmas. Refinement passes evaluate a subset of the raw schedule,
+    # the exact img2img start sigma, or, in trajectory_auto_native, retimed
+    # sigmas that are only known once the completed latent exists.
+    knots = set(raw[:-1].tolist()) | set(effective[:-1].tolist())
+    planner_hit = any(settings.contains(float(s)) for s in knots)
+    refinement_knots = set(knots)
+    if img2img_start_sigma is not None:
+        refinement_knots.add(float(img2img_start_sigma))
+    refinement_known = regeneration_mode != "trajectory_auto_native"
+    refinement_hit = (not refinement_known) or any(settings.contains(float(s)) for s in refinement_knots)
+    scope = settings.stage_scope
+    if ((scope == "planner_only" and not planner_hit)
+            or (scope == "refinement_only" and not refinement_hit)
+            or (scope == "all" and not planner_hit and not refinement_hit)):
         raise ValueError(
-            "the NAG sigma window [%g, %g] contains no sigma of the %d-step schedule; widen "
-            "nag_sigma_start/nag_sigma_end" % (settings.sigma_end, settings.sigma_start, len(schedule) - 1)
+            "the NAG sigma window [%g, %g] contains no sigma that nag_stage_scope=%s can evaluate on the "
+            "%d-step schedule; widen nag_sigma_start/nag_sigma_end"
+            % (settings.sigma_end, settings.sigma_start, scope, len(schedule) - 1)
+        )
+    trajectory = regeneration_mode in ("trajectory", "trajectory_auto", "trajectory_auto_native")
+    if (scope == "refinement_only" and trajectory and not stage_hw and composition_lock_sigma is not None
+            and full_lock_prefix_length(effective.tolist(), float(composition_lock_sigma)) >= len(schedule) - 1):
+        raise ValueError(
+            "nag_stage_scope=refinement_only has no effect: composition_lock_sigma locks every target step "
+            "to the planner, so the refinement pass evaluates no model; choose all or planner_only"
         )
     krea2_nag.preflight(model, settings, negative, positive)
     logger.info("Krea 2 NAG enabled: %s; attention dispatch: %s",
@@ -264,13 +291,26 @@ def _report_krea2_nag(request) -> None:
     guided = 0
     for index, owner in enumerate(request.owners):
         owner.verify()
-        if owner.stats.forwards == 0:
+        stats = owner.stats
+        if stats.requests > 0 and stats.forwards == 0:
+            # Predictions were requested but no native forward ran. A forecaster
+            # always evaluates its warmup natively, so another wrapper replaced
+            # the native forward and NAG could not be applied.
             raise RuntimeError(
-                "Krea 2 NAG: the %s pass ran no native Krea 2 forward, so NAG could not be applied; "
-                "another diffusion-model wrapper replaced the native forward" % owner.stage
+                "Krea 2 NAG: the %s pass requested %d predictions but ran no native Krea 2 forward; "
+                "another diffusion-model wrapper replaced the native forward" % (owner.stage, stats.requests)
             )
-        logger.info("Krea 2 NAG pass %d (%s): %s", index, owner.stage, owner.describe_stats())
-        guided += owner.stats.active_forwards
+        if stats.requests == 0 and stats.forwards == 0:
+            # Fully composition-locked: the planner predictions answer every step.
+            logger.info("Krea 2 NAG pass %d (%s): no model evaluation (fully composition-locked)",
+                        index, owner.stage)
+            continue
+        logger.info("Krea 2 NAG pass %d (%s): requested_predictions=%d %s", index, owner.stage,
+                    stats.requests, owner.describe_stats())
+        if stats.active_forwards == 0:
+            logger.warning("Krea 2 NAG pass %d (%s): no evaluated sigma was inside the NAG sigma window",
+                           index, owner.stage)
+        guided += stats.active_forwards
     if guided == 0:
         raise RuntimeError(
             "Krea 2 NAG was enabled but no model evaluation fell inside nag_stage_scope and the NAG "
@@ -812,7 +852,9 @@ class Krea2TurboFlowAlignedRegenerate:
         )
         nag_settings = _prepare_krea2_nag(
             nag_settings, model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
-            schedule=schedule, regeneration_mode=regeneration_mode,
+            schedule=schedule, regeneration_mode=regeneration_mode, stage_hw=tuple(stage_hw),
+            composition_lock_sigma=composition_lock_sigma,
+            img2img_start_sigma=float(img2img_start_sigma) if img2img else None,
         )
         # Keep the opt-in out of ComfyUI sampler.extra_options and scope it to
         # this invocation. No numerical solver implementation is replaced.

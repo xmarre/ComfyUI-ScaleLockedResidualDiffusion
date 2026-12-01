@@ -113,7 +113,7 @@ def _node(planned=()):
         "krea2_sa_solver_options": lambda model, **kwargs: kwargs,
         "sa_native_only_scope": lambda enabled: nullcontext(),
         "krea2_nag": krea2_nag,
-        "krea2_nag_scope": lambda settings: nullcontext(settings),
+        "krea2_nag_scope": lambda settings: nullcontext(None),
         "SNR_SOLVER_NAMES": frozenset({"er_sde", "sa_solver", "sa_solver_pece"}),
         "ScaleLockConfig": SimpleNamespace,
         "run_scale_locked_ksampler": run,
@@ -872,3 +872,35 @@ def test_disabled_or_identity_nag_keeps_the_existing_sampler_call(kwargs):
     reference.sample(*reference_args, **{k: v for k, v in kwargs.items() if not k.startswith("nag_")})
     assert len(calls) == len(reference_calls) == 1
     assert calls[0].keys() == reference_calls[0].keys()
+
+
+@pytest.mark.parametrize("kwargs", [
+    # Retimed refinement sigmas exist only after the completed latent is known:
+    # a window with no knot of the base schedule may still guide them.
+    dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="refinement_only"),
+    dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="all"),
+    # The exact img2img start sigma is evaluated although it is no base knot.
+    dict(regeneration_mode="planner_final_img2img", img2img_start_sigma=0.62, nag_stage_scope="refinement_only"),
+])
+def test_nag_window_outside_base_knots_is_not_rejected_when_refinement_sigmas_differ(kwargs, monkeypatch):
+    node, calls, args = _node()
+    checked = []
+    monkeypatch.setattr(krea2_nag, "preflight", lambda *a, **k: checked.append(True))
+    monkeypatch.setattr(krea2_nag, "describe_backend", lambda model: "stub")
+    # The 12-step linear test schedule has knots at k/12; [0.6, 0.65] holds none.
+    node.sample(*args, nag_enabled=True, nag_sigma_start=0.65, nag_sigma_end=0.6, **kwargs)
+    assert checked and len(calls) == 1
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    (dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="planner_only"), "planner_only"),
+    (dict(nag_stage_scope="refinement_only"), "refinement_only"),
+    (dict(composition_lock_sigma=0.0, nag_stage_scope="refinement_only", nag_sigma_start=1.0,
+          nag_sigma_end=0.0), "locks every target step"),
+])
+def test_conclusively_ineffective_nag_is_rejected_before_sampling(kwargs, message):
+    node, calls, args = _node()
+    kwargs = {"nag_sigma_start": 0.65, "nag_sigma_end": 0.6, **kwargs}
+    with pytest.raises(ValueError, match=message):
+        node.sample(*args, nag_enabled=True, **kwargs)
+    assert calls == []

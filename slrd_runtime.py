@@ -674,11 +674,12 @@ _NAG_REQUEST = contextvars.ContextVar("slrd_krea2_nag_request", default=None)
 
 @contextmanager
 def krea2_nag_scope(settings: Optional[krea2_nag.NAGSettings]):
-    """Scope NAG to the Krea 2 stage guiders created inside this invocation."""
-    if settings is None:
-        yield None
-        return
-    request = Krea2NAGRequest(settings, [])
+    """Scope NAG to the Krea 2 stage guiders created inside this invocation.
+
+    A disabled invocation also sets its own (empty) request, so a nested
+    invocation never inherits an enclosing invocation's NAG.
+    """
+    request = None if settings is None else Krea2NAGRequest(settings, [])
     token = _NAG_REQUEST.set(request)
     try:
         yield request
@@ -709,6 +710,18 @@ def create_cfg_guider(model, positive, negative, cfg, *, spectrum_stage=None):
         # belongs to this sampler call, including when the MODEL is reused.
         guider.model_options = {**guider.model_options, _SPECTRUM_STAGE_OPTION: spectrum_stage}
         guider.model_options = _with_stage_nag(model, guider.model_options, negative, spectrum_stage)
+        owner = krea2_nag.installed(guider.model_options)
+        if owner is not None:
+            # Count predictions the sampler requests from this pass. Scale-lock
+            # wrappers installed later answer composition-locked steps before
+            # this point, so a fully locked pass legitimately requests none.
+            requested = guider.predict_noise
+
+            def _nag_requested(self, x, timestep, model_options=None, seed=None):
+                owner.stats.requests += 1
+                return requested(x, timestep, model_options=model_options, seed=seed)
+
+            guider.predict_noise = types.MethodType(_nag_requested, guider)
     guider.set_conds(positive, negative)
     guider.set_cfg(cfg)
     return guider
