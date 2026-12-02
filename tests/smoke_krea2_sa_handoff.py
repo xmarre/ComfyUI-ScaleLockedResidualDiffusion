@@ -25,6 +25,7 @@ Diagnostic evidence, not a quality test:
 import argparse
 import copy
 import json
+from itertools import groupby
 import math
 from pathlib import Path
 import sys
@@ -568,7 +569,7 @@ def main():
     def predictors(requests):
         # The real native PECE loop requests the corrected state immediately
         # after its predictor at the same sigma. Keep the first of each group.
-        return list(dict(requests[::-1]).values())[::-1]
+        return [next(group)[1] for _, group in groupby(requests, key=lambda request: request[0])]
 
     decomposition = {}
     cases = (("sa_solver default SDE window", dict(sampler_name="sa_solver")),
@@ -745,6 +746,124 @@ def main():
                              - model.model.process_latent_in(load(name + "_prediction"))) / sigma_value
             assert torch.allclose(load(flows[0]), expected_flow, atol=1e-3), label
             experiment[label] = {k: v for k, v in results.items() if k != "released_sigmas"}
+    # 9. Forecast-positive production first-stage comparison with NAG.
+    # Trace the actual outer reports and model schedule rather than inferring
+    # either contract from the requested forecast flag or the solver options.
+    if spectrum is not None:
+        from dataclasses import asdict
+        from unittest.mock import patch
+
+        selected = spectrum.apply().apply(model, preset="turbo")[0]
+        nodes = sys.modules[package_name + ".nodes"]
+        stock_report_nag = nodes._report_krea2_nag
+        nag_stats = []
+
+        def capture_nag(request):
+            stock_report_nag(request)
+            nag_stats.append([asdict(owner.stats) for owner in request.owners])
+
+        common = dict(steps=16, composition_lock_sigma=.90, stage_megapixels="0.02",
+                      sampler_name="euler", highres_sampler_name="sa_solver",
+                      final_sampler_name="sa_solver_pece", restart_noise="independent", nag_enabled=True)
+
+        def sample(selected_model, *, coarse_lock_strength=0.0, mid_lock_strength=0.0, **extra):
+            return node.sample(selected_model, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)},
+                               42, .01, coarse_lock_strength, mid_lock_strength, **{**common, **extra})
+
+        def run(mode):
+            reports = []
+            token = spectrum.reports.set(reports)
+            try:
+                with torch.inference_mode(), patch.object(nodes, "_report_krea2_nag", capture_nag):
+                    result = sample(selected, handoff_diagnostics=mode)
+            finally:
+                spectrum.reports.reset(token)
+            return result, reports
+
+        plain, reports = run("off")
+        assert [report["stage"] for report in reports] == ["planner", "highres", "highres"], reports
+        assert reports[0]["forecast"] > 0 and reports[1]["forecast"] > 0, reports
+        assert reports[1]["nag"]["nag_forecast"] > 0, reports[1]
+        created = []
+        contexts = []
+        original_diagnostics = runtime.Krea2HandoffDiagnostics
+        sample_from_state = runtime._sample_from_exact_state
+
+        class Diagnostics(original_diagnostics):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created.append(self)
+
+        def verify_model_schedule(*args, **kwargs):
+            seen = []
+
+            def record_schedule(module, args, kwargs):
+                # Krea2.forward is entered with transformer_options; either
+                # calling convention is accepted by the native wrapper.
+                from inspect import signature
+                arguments = signature(module.forward).bind(*args, **kwargs).arguments
+                seen.append(arguments["transformer_options"]["sample_sigmas"].tolist())
+
+            hook = base.diffusion_model.register_forward_pre_hook(record_schedule, with_kwargs=True)
+            try:
+                result = sample_from_state(*args, **kwargs)
+            finally:
+                hook.remove()
+            assert seen and all(sigmas == kwargs["model_sigmas"].tolist() for sigmas in seen), seen
+            contexts.append(seen[0])
+            return result
+
+        with tempfile.TemporaryDirectory() as output_dir:
+            folder_paths.set_output_directory(output_dir)
+            try:
+                with (patch.object(runtime, "Krea2HandoffDiagnostics", Diagnostics),
+                      patch.object(runtime, "_sample_from_exact_state", verify_model_schedule)):
+                    compared, compared_reports = run("compare_first_handoff")
+                    with torch.inference_mode():
+                        sample(selected, stage_megapixels="", handoff_diagnostics="compare_first_handoff")
+            finally:
+                folder_paths.set_output_directory(previous_output)
+            assert all(torch.equal(a["samples"], b["samples"]) for a, b in zip(plain, compared))
+            assert reports == compared_reports, (reports, compared_reports)
+            assert nag_stats[0] == nag_stats[1] and len(nag_stats[0]) == 3, nag_stats
+            diagnostic = created[0]
+            assert diagnostic.handoff_experiment["production_forecast_requests"] > 0
+            assert diagnostic.handoff_experiment["reference_comparison"].startswith("descriptive")
+            assert diagnostic.extra_evaluations["stock_planner"]["spectrum_forecast"] > 0
+            assert all(cost["spectrum_forecast"] == 0 for name, cost in diagnostic.extra_evaluations.items()
+                       if name != "stock_planner")
+            assert len(contexts) == 4 and all(context == contexts[0] for context in contexts)
+            stage_records = [record for record in diagnostic.records if record.get("stage") == 0]
+            first_forecast = next(i for i, record in enumerate(stage_records)
+                                  if "spectrum_forecast" in record["prediction_provenance"])
+            assert "state_signal_vs_planner_lowband" in stage_records[first_forecast]
+            assert stage_records[first_forecast + 1:]
+            assert all("state_signal_vs_planner_lowband" not in record
+                       for record in stage_records[first_forecast + 1:])
+            provenance = set()
+            for filename in diagnostic.saved:
+                if "_eval" in filename and filename.endswith("_effective_flow_internal.latent"):
+                    with safetensors.safe_open(filename, framework="pt") as saved:
+                        provenance.add(saved.metadata()["prediction_provenance"])
+            assert {"planner_substitution", "native_denoiser", "spectrum_forecast"} <= provenance, provenance
+            assert not created[1].compare_first_handoff
+            assert "stock_planner" in created[1].extra_evaluations
+            assert not hasattr(created[1], "handoff_experiment")
+        with torch.inference_mode(), patch.object(runtime, "_run_lowres_planner", side_effect=AssertionError):
+            for coarse, mid in ((0.2, 0.0), (0.0, 0.2)):
+                try:
+                    sample(selected, handoff_diagnostics="compare_first_handoff",
+                           coarse_lock_strength=coarse, mid_lock_strength=mid)
+                except ValueError as exc:
+                    assert "compare_first_handoff requires zero coarse and mid band lock" in str(exc)
+                else:
+                    raise AssertionError("an incompatible residual lock reached the experiment")
+        summary["spectrum_nag_handoff"] = {
+            "production_forecasts": [report["forecast"] for report in reports],
+            "diagnostic_cost": diagnostic.extra_evaluations,
+            "flow_provenance": sorted(provenance),
+        }
+
     summary["first_handoff_experiment"] = experiment
     print(json.dumps({"case": "sa_handoff", "summary": summary}, default=str))
     print("krea2 SA handoff smoke: ok")

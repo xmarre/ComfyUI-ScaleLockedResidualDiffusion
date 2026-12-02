@@ -479,18 +479,12 @@ class Krea2TurboFlowAlignedRegenerate:
                                "more. Neither guarantees correct anatomy."}),
                 "handoff_diagnostics": (["off", "log", "log_and_save_latents", "compare_first_handoff"],
                                         {"default": "off",
-                    "tooltip": "Opt-in handoff diagnostics for both regeneration modes. log reports, per "
-                               "high-resolution step, how far the denoised prediction and the state's clean component "
-                               "are from the finished planner. log_and_save_latents also writes each stage's starting "
-                               "state and every denoised prediction as .latent files under "
-                               "output/scale_locked_diagnostics for LoadLatent + VAE Decode, and reruns the planner once "
-                               "through ComfyUI's stock KSampler path to log how far LOWRES_PLANNER is from it "
-                               "(one extra planner pass). compare_first_handoff saves the same files and, in a "
-                               "trajectory resolution ladder, also reruns the released part of the first stage from "
-                               "its exact release state with fresh solver history, once with the trajectory's own "
-                               "accumulated signal and once with the completed planner's, and evaluates the first "
-                               "native prediction with and without NAG (extra model evaluations; results are saved, "
-                               "not used). Sampling and the outputs are unchanged."}),
+                    "tooltip": "Opt-in handoff diagnostics. log measures predictor states and predictions. "
+                               "log_and_save_latents writes .latent files under output/scale_locked_diagnostics "
+                               "and runs a stock planner comparison when supported. compare_first_handoff adds "
+                               "two native-only continuations and a same-state NAG probe in trajectory resolution "
+                               "ladders with zero coarse and mid band lock strengths. Outside those ladders it "
+                               "saves ordinary diagnostics. The log reports extra denoiser requests."}),
                 "planner_fidelity_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05,
                     "tooltip": "DISABLED: real-checkpoint testing showed severe duplicated anatomy even when "
                                "latent lowband errors were zero. Retained only to preserve previously saved "
@@ -707,6 +701,9 @@ class Krea2TurboFlowAlignedRegenerate:
                 or not 0.0 <= highres_min_step_fraction <= 1.0):
             raise ValueError("highres_min_step_fraction must be between 0 and 1")
         progressive = regeneration_mode == "spectral_progressive"
+        if progressive and handoff_diagnostics in ("log_and_save_latents", "compare_first_handoff"):
+            raise ValueError("spectral_progressive has no planner handoff latents to save; "
+                             "use handoff_diagnostics=off or log")
         # Manual spectral transitions are dormant in every other regeneration mode.
         # Preserve the widget value so switching back restores the schedule.
         transition_sigmas = parse_transition_sigmas(progressive_transition_sigmas) if progressive else []

@@ -125,5 +125,5 @@ jobs:
         run: python tests/smoke_krea2_highres_sampler.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Completed-latent restart noise contract (real ComfyUI, CPU)
         run: python tests/smoke_krea2_restart_noise.py --comfy-root _comfy --spectrum-root _spectrum_nag
-      - name: SA-Solver handoff numerics (real ComfyUI, CPU)
-        run: python tests/smoke_krea2_sa_handoff.py --comfy-root _comfy
+      - name: Krea 2 first-handoff diagnostics (real ComfyUI, CPU)
+        run: python tests/smoke_krea2_sa_handoff.py --comfy-root _comfy --spectrum-root _spectrum_nag

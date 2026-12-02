@@ -384,6 +384,15 @@ def test_sa_full_invocation_native_control_remains_independent_of_planner(sample
 
 
 
+@pytest.mark.parametrize("mode", ["log_and_save_latents", "compare_first_handoff"])
+def test_spectral_progressive_rejects_saved_handoff_modes_before_sampling(mode):
+    node, calls, args = _node()
+    with pytest.raises(ValueError, match="spectral_progressive has no planner handoff latents"):
+        node.sample(*args,
+                    regeneration_mode="spectral_progressive", handoff_diagnostics=mode)
+    assert not calls
+
+
 def test_native_spectrum_scopes_preserve_sa_only_and_planner_all_sampler_separation(monkeypatch):
     import contextvars
     import sys
@@ -395,7 +404,7 @@ def test_native_spectrum_scopes_preserve_sa_only_and_planner_all_sampler_separat
         if isinstance(n, ast.FunctionDef)
         and n.name in ("_spectrum_runtime_modules", "_spectrum_force_native_vars", "sa_native_only_scope")
     ]
-    assert len(functions) == 2
+    assert len(functions) == 3
     env = {
         "contextvars": contextvars, "sys": sys,
         "contextmanager": contextmanager,

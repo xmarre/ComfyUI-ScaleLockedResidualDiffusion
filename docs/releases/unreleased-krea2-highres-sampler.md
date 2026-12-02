@@ -43,11 +43,9 @@ the documentation describes controlled comparisons.
 
 See [Per-stage sampler selection](../krea2-highres-sampler.md).
 
-Saved handoff diagnostics also contain the state, prediction and effective
-flow of each released prediction request (including SA-Solver PECE
-corrections), and an exact signal/noise decomposition of the visited states.
-`handoff_diagnostics=compare_first_handoff` adds a matched first-handoff
-experiment (fresh history from the exact release state, with the
-trajectory's own signal and with the completed planner's) and a NAG on/off
-control of the first native prediction; outputs are unchanged. See
-[High-resolution handoff investigation](../krea2-highres-handoff-investigation.md).
+Saved handoff diagnostics include predictor inputs, PECE corrected-state
+requests, prediction provenance and an affine native signal/noise
+decomposition. `handoff_diagnostics=compare_first_handoff` adds two matched
+native continuations from the first trajectory release and a same-state
+NAG probe. The log separates diagnostic request counts from production
+sampling. See [High-resolution handoff investigation](../krea2-highres-handoff-investigation.md).

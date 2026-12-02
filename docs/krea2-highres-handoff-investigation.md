@@ -94,8 +94,8 @@ updates. Measured against the exact decomposition below, its error reaches
 mismatch is the SNR first-sigma offset, and 4e-7 for Euler. The keys remain
 for compatibility and are documented as that approximation.
 
-Diagnostics now decompose every visited state exactly:
-`x_i = signal_i + noise_i`. The noise part `noise_i` comes from a native
+The diagnostic pairs each native predictor input with `noise_i` from the
+corresponding predictor request in a native
 noise-only replay of the same `KSAMPLER` call, with:
 - zero predictions and a zero latent;
 - the same initial noise, sigmas and solver options;
@@ -104,22 +104,27 @@ noise-only replay of the same `KSAMPLER` call, with:
 It reproduces the flow noise scaling at the unadjusted first sigma, the SNR
 first-sigma offset, the homogeneous state coefficients, every stochastic
 increment, SA-Solver corrector reuse of the previous increment and the
-ER-SDE scaler. This holds because the native solvers are affine in state,
-predictions and increments.
+ER-SDE scaler. The native solvers are affine in state, predictions and
+increments. The observer reads denoiser requests directly. DEIS and iPNDM-V
+pass the initial state to every preview callback in the pinned ComfyUI
+version, while PECE requests a second prediction at the same sigma from its
+corrected state. CPU snapshots preserve the replay's precision.
 
 The signal part `x_i - noise_i` equals an independent prediction-only
 replay. That replay feeds the recorded predictions with zero noise, zero
-increments and the same start latent. The match is within 2.2e-7 relative
-for every native call of real runs (planner, first stage and restart) with
-SA-Solver (default window, `eta=0`, stochastic), PECE, ER-SDE, ER-SDE ODE and
-Euler.
+increments and the same start latent. The maximum absolute reconstruction
+error divided by the maximum absolute state was below `3.1e-7` in the
+CPU regression, which covers all ten Krea 2 samplers and both deterministic
+and stochastic SA-Solver and ER-SDE variants.
 
 The signal part is an algebraic decomposition: it need not be independent of
 the noise, and it is not a clean image. Its `(1 - sigma)`-normalized form is
 the image-scale quantity reported as `state_signal_vs_*` and saved as
 `stageN_stepNNN_signal_normalized`. The replay runs only when diagnostics are
-enabled and makes no model evaluations. With a latent noise mask the
-sampler is not affine in the noise and no decomposition is reported.
+enabled and makes no model evaluations. Masked sampling omits the
+decomposition. Spectrum's SA adapter can change the Adams stencil after a
+forecast, so subsequent predictors in that pass omit `state_signal_vs_*`.
+The first forecast request's input still precedes that change.
 
 ## Accumulated planner geometry in the first stage
 
@@ -194,59 +199,68 @@ establish that the trained model behaves the same way.
 
 ## Matched first-stage handoff experiment
 
-`handoff_diagnostics=compare_first_handoff` saves everything
-`log_and_save_latents` saves. In a trajectory resolution ladder it then runs,
-from the first stage's exact release state `x_r`, the following without
-changing the run's outputs:
+`handoff_diagnostics=compare_first_handoff` adds a comparison to the
+saved diagnostics in trajectory resolution ladders with an intermediate
+stage. Set both coarse and mid band lock strengths to zero. Spatial and
+latent noise masks and manifold correction are incompatible. Single-stage
+and planner-final runs report the comparison as inactive and save ordinary
+diagnostics. `spectral_progressive` supports `off` and `log`.
 
-- **Reference:** the production first stage, with continuous solver history
-  (`stage0_completed`).
-- **Arm A:** `x_r` with fresh native solver history over the same released
-  sigmas. A vs reference isolates the history effect.
-- **Arm B:** `(1 - sigma_r) * enlarged completed planner + noise_r` with
-  fresh history. Here `noise_r` is the exact propagated-noise part of `x_r`.
-  B vs A isolates the effect of replacing the trajectory's accumulated
-  signal by the completed planner's resolved geometry.
-- **Guidance control:** the first native prediction at `x_r` with NAG off,
-  and, if the run enables NAG, with NAG active over the whole schedule. The
-  planner anchors and the release state are unchanged.
+- **Reference.** `stage0_completed` records the production first stage, with
+  its configured Spectrum policy and any solver history from the locked prefix.
+- **Arm A.** The actual first released predictor input `x_r` initializes a
+  fresh native solver over the released sigmas.
+- **Arm B.** `(1 - sigma_r) * enlarged completed planner + noise_r` initializes
+  the same fresh solver. `noise_r` is the propagated-noise component of `x_r`.
+  The A/B difference measures the effect of replacing the accumulated signal.
+- **Guidance probe.** A one-interval Euler call evaluates the first native
+  prediction at `x_r` with NAG off and, when configured, with the NAG window
+  widened to include the release. Both evaluations receive the production
+  model schedule, and sampler wrappers see the probe's `[sigma_r, 0]` grid.
 
-Both arms use the stage sampler and options, a fresh copy of the same
-increment stream (absolute-step keys from the release) and the run's NAG
-settings; Spectrum forecasting is suppressed in the arms. Arms enter the
-exact state through ComfyUI's flow noise scaling with a zero latent; the
-state reaching the first denoiser matched the intended tensor within
-2.4e-7. For Euler, which has no history at the release, arm A reproduced the
-production continuation within 3.2e-7. The experiment adds about
-2 × released steps + 2 model evaluations. It is implemented for trajectory
-resolution ladders, not for the single-stage pass.
+Both arms run native-only with the same solver options, released grid,
+absolute-step stochastic increment keys, conditioning inputs, CFG and NAG
+settings. The diagnostic adapter supplies the exact state at native solver
+entry after ComfyUI prepares conditioning. Prediction patches receive
+the same `sample_sigmas` as production. Sampler wrappers see the suffix,
+and production may forecast or use Spectrum's SA forecast isolation. Treat
+the logged distances to the reference as descriptive comparisons. The
+matched A/B intervention measures the starting signal under the native suffix
+contract. The NAG difference applies to the matched Euler probe context.
 
-Saved files:
+The log reports actual extra denoiser requests per diagnostic run, including
+PECE corrections, NAG probes and the stock planner pass when supported.
+Spectrum's native and forecast branch counts appear separately when available.
+The diagnostic report sinks and NAG installations are scoped to these calls.
+
+Saved files
+
 - `stage0_handoff_release_signal_normalized` and
-  `stage0_handoff_planner_signal_normalized`: the two signals compared,
-  normalized by `1 - sigma_r`;
+  `stage0_handoff_planner_signal_normalized` hold the compared signals at
+  the scale obtained by dividing by `1 - sigma_r`.
 - `stage0_handoff_arm_{a,b}_first_prediction` and
-  `stage0_handoff_arm_{a,b}_completed`;
-- `stage0_handoff_first_prediction_nag_{off,on}`.
+  `stage0_handoff_arm_{a,b}_completed` capture the first predictions and
+  final outputs.
+- `stage0_handoff_first_prediction_nag_{off,on}` capture the guidance probe.
 
-The completed planner is not guaranteed to match the native interpretation;
-arm B is a causal intervention, not an assumed fix. A completed-planner first
-refinement as a production mode is not implemented. It would change the
-first handoff from trajectory continuation to completed-latent refinement,
-and it needs this experiment to show a material effect on production images
-first.
+The completed planner can disagree with the native prediction at the target
+resolution. Assess the A/B intervention on matched production images before
+drawing conclusions about its image-quality effect.
 
 ## Effective flow of saved evaluations
 
-For each saved prediction request the capture also writes
-`..._effective_flow_internal = (input - prediction) / sigma`. It is computed
-in internal model space from that request's own input and prediction; CONST
-sampling returns `prediction = input - sigma * flow`. This is the effective
-guided flow after CFG, NAG and other model patches, not the raw transformer
-output. It is not decodable. Never pair a predictor input with a corrected
-prediction. These files make it possible to compare, at a contour, what
-the denoiser removed, retained, displaced or added relative to its input,
-without extra model evaluations.
+For each saved request, `..._effective_flow_internal` contains
+`(input - prediction) / sigma` in internal model space. Compare a predictor
+only with its own input, and use the paired corrected-state files for PECE.
+The flow represents the effective prediction after guidance and model
+interventions. VAE decoding applies to the saved prediction or state files.
+
+The `prediction_provenance` metadata in the prediction and flow files
+identifies `planner_substitution`, `native_denoiser`, `spectrum_forecast`,
+`spectrum_forecast_and_native` for mixed branches, or
+`spectrum_pece_solver_skip` for a solver-owned skip. These are denoiser
+request observations. Spectrum's SA adapter can replace an observed
+forecast with a solver-space value before integration.
 
 ## Ruled out by audit, and the limits of that audit
 
@@ -294,8 +308,8 @@ timings only from runs with diagnostics off.
      (`stage0_stepNNN_x0`) and `planner_final`;
    - the normalized release signal (`stage0_handoff_release_signal_normalized`)
      and the completed-planner signal;
-   - the first native predictions (`stage0_handoff_arm_{a,b}_first_prediction`,
-     and the `stage0_evalNN_*` predictor and correction files);
+   - the first native predictions (`stage0_handoff_arm_{a,b}_first_prediction`)
+     and the `stage0_evalNN_*` request pairs, interpreted using their provenance;
    - `stage0_completed` (reference) and `stage0_handoff_arm_{a,b}_completed`.
 
    Then classify the outcome:
@@ -303,8 +317,9 @@ timings only from runs with diagnostics off.
      planner signal locates it in the accumulated prefix.
    - A duplicate that appears first in the first native prediction points
      to the native interpretation.
-   - Arm B without the duplicate, where the reference and arm A have it,
-     implicates the trajectory's accumulated geometry.
+   - A duplicate in arm A that is absent in arm B implicates the trajectory's
+     accumulated geometry under the matched native suffix. Use the production
+     reference to check whether the same output artifact occurs in production.
 2. **Guidance.** In the same run, compare
    `stage0_handoff_first_prediction_nag_off` with `_nag_on` at the contour.
 3. **Restart noise.** Run `restart_noise=coupled` and `independent`. The

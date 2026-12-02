@@ -1240,8 +1240,8 @@ def _record_fully_locked_diagnostics(diagnostics, runtime, sigmas, completed) ->
     target = runtime.highres_latent["samples"]
     hw = tuple(target.shape[-2:])
     diagnostics.set_planner(runtime.lowres_out["samples"])
-    observe = diagnostics.wrap(
-        lambda *args: None, stage=0, stage_hw=hw, sigmas=sigmas,
+    observe = diagnostics.stage_observer(
+        stage=0, stage_hw=hw, sigmas=sigmas,
         noise=runtime.highres_noise, source=runtime.lowres_out["samples"],
         lock_sigma=None,
     )
@@ -1817,8 +1817,8 @@ def _run_resolution_ladder(
                 release_step=(0 if euler else release) if diagnostics.compare_first_handoff and index == 0 else None,
             )
         try:
-            call_start = clock.mark()
             with observer as capture:
+                call_start = clock.mark()
                 finished = guider.sample(
                     stage_noise,
                     start_latent,
@@ -1929,6 +1929,19 @@ def img2img_refinement_sigmas(sigmas: torch.Tensor, start_sigma: float) -> tuple
     return index, tail
 
 
+@contextmanager
+def _observe_prediction_requests(guider, observe):
+    previous = vars(guider).get("outer_predict_noise")
+    guider.outer_predict_noise = observe
+    try:
+        yield
+    finally:
+        if previous is None:
+            del guider.outer_predict_noise
+        else:
+            guider.outer_predict_noise = previous
+
+
 def _sample_from_exact_state(guider, sampler, sigmas, state, *, model_sigmas, stage_noise, start_latent, seed):
     """Replace the native loop's initial state after ComfyUI prepares conditioning."""
     sampler = copy.copy(sampler)
@@ -1956,15 +1969,14 @@ def _sample_from_exact_state(guider, sampler, sigmas, state, *, model_sigmas, st
             capture["prediction"] = prediction.detach().to(device="cpu", copy=True)
         return prediction
 
-    guider.outer_predict_noise = observe
-    try:
+    with _observe_prediction_requests(guider, observe):
         output = guider.sample(stage_noise, start_latent, sampler, sigmas, disable_pbar=True, seed=seed)
-    finally:
-        guider.outer_predict_noise = predict
     return output, capture
 
 
 def _spectrum_evaluation_counts(reports):
+    if not reports:
+        return {}
     return {f"spectrum_{key}": sum(report[key] for report in reports) for key in ("actual", "forecast")}
 
 
@@ -1997,6 +2009,7 @@ def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg,
         )
 
     def run(label, state, sigmas, nag_settings, sampler):
+        _LOGGER.info("Krea 2 diagnostic sampling: %s", label)
         with (_diagnostic_rng_scope(model), krea2_nag_scope(nag_settings) as diagnostic_nag,
               _diagnostic_spectrum_scope() as reports):
             guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
@@ -2008,6 +2021,8 @@ def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg,
                 for owner in diagnostic_nag.owners:
                     owner.verify()
         entry = float((capture["state"] - state).abs().max())
+        if entry != 0.0:
+            raise RuntimeError(f"Krea 2 diagnostic {label} received a changed entry state (max abs error {entry:.3g})")
         diagnostics.extra_evaluations[label] = {
             "denoiser_requests": capture["requests"], **_spectrum_evaluation_counts(reports),
         }
@@ -2051,7 +2066,8 @@ def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg,
     results.update({
         "release_sigma": sigma, "released_sigmas": released_sigmas.tolist(),
         "prediction_context_sigmas": stage_sigmas.tolist(), "sampler": sampler_name,
-        "reference_comparison": "descriptive comparison to production; sampler wrappers see the suffix in the arms",
+        "reference_comparison": ("descriptive comparison to production (configured Spectrum); "
+                                 "arms are native-only and sampler wrappers see the suffix"),
         "production_forecast_requests": production_forecasts,
         "nag_probe_sampler_sigmas": probe_sigmas.tolist(),
     })
@@ -2295,8 +2311,8 @@ class Krea2HandoffDiagnostics:
         effective_sigmas = _diagnostic_sigmas(self.model, sampler, sigmas)
         order = _PredictionOrder(effective_sigmas, sampler)
         noise_parts = _noise_only_replay(self.model, sampler, sigmas, noise, seed) if replay_noise else {}
-        observe = self.wrap(
-            lambda *args: None, stage=stage, stage_hw=stage_hw, sigmas=effective_sigmas, noise=noise, source=source,
+        observe = self.stage_observer(
+            stage=stage, stage_hw=stage_hw, sigmas=effective_sigmas, noise=noise, source=source,
             lock_sigma=lock_sigma, enlarged_source=enlarged_source, completed_source=completed_source,
         )
         spectrum_vars = {module.CURRENT for module in _spectrum_runtime_modules() if hasattr(module, "CURRENT")}
@@ -2314,6 +2330,7 @@ class Krea2HandoffDiagnostics:
                      if keep or not correction else None)
             session = next((var.get() for var in spectrum_vars if var.get() is not None), None)
             forecast_before = session.counts["forecast"] if session is not None else 0
+            skips_before = session.counts["pece_solver_skip"] if session is not None else 0
             actual_before = session.counts["actual"] if session is not None else 0
             denoised = predict(x, timestep, **kwargs)
             forecast = session is not None and session.counts["forecast"] > forecast_before
@@ -2321,7 +2338,9 @@ class Krea2HandoffDiagnostics:
             if planner:
                 provenance = "planner_substitution"
             elif forecast:
-                if session.counts["actual"] > actual_before:
+                if session.counts["pece_solver_skip"] > skips_before:
+                    provenance = "spectrum_pece_solver_skip"
+                elif session.counts["actual"] > actual_before:
                     provenance = "spectrum_forecast_and_native"
                 else:
                     provenance = "spectrum_forecast"
@@ -2351,20 +2370,19 @@ class Krea2HandoffDiagnostics:
             sequence += 1
             return denoised
 
-        guider.outer_predict_noise = request
-        try:
+        with _observe_prediction_requests(guider, request):
             yield capture
-        finally:
-            guider.outer_predict_noise = predict
+        if order.step + 1 != len(order.sigmas):
+            raise RuntimeError("Krea 2 diagnostic capture observed an incomplete native predictor schedule")
 
     @staticmethod
     def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
         return float((a - b).norm() / b.norm().clamp_min(1e-12))
 
-    def wrap(self, callback, *, stage: int, stage_hw, sigmas: torch.Tensor, noise: torch.Tensor,
-             source: Optional[torch.Tensor], lock_sigma: Optional[float],
-             enlarged_source: Optional[torch.Tensor] = None,
-             completed_source: Optional[torch.Tensor] = None):
+    def stage_observer(self, *, stage: int, stage_hw, sigmas: torch.Tensor, noise: torch.Tensor,
+                       source: Optional[torch.Tensor], lock_sigma: Optional[float],
+                       enlarged_source: Optional[torch.Tensor] = None,
+                       completed_source: Optional[torch.Tensor] = None):
         if self.reference is None:
             raise RuntimeError("handoff diagnostics need the finished planner first")
         sigma_values = [float(v) for v in sigmas.detach().cpu().tolist()]
@@ -2450,7 +2468,6 @@ class Krea2HandoffDiagnostics:
                     self._save(f"stage{stage}_step{step:03d}_x0", self.model.model.process_latent_out(pred),
                                provenance=provenance)
             state["previous_locked"] = locked
-            callback(step, x0, x, total_steps)
 
         return observe
 
@@ -2459,7 +2476,7 @@ class Krea2HandoffDiagnostics:
 def _compare_planner_with_stock_ksampler(
     *, model, positive, negative, cfg, sampler_name, scheduler, steps, denoise,
     lowres_latent: dict, planner_out: torch.Tensor, seed: int, disable_noise: bool,
-    sampler_options: Optional[dict], diagnostics: Krea2HandoffDiagnostics,
+    diagnostics: Krea2HandoffDiagnostics,
 ) -> Optional[dict]:
     """Rerun the planner canvas through ComfyUI's own KSampler path and compare.
 
@@ -2468,7 +2485,7 @@ def _compare_planner_with_stock_ksampler(
     implementation. Diagnostic only; the planner result is not altered. The
     reference is saved next to ``planner_final`` for decoding.
     """
-    if sampler_options is not None and sampler_name in SNR_SOLVER_NAMES:
+    if sampler_name in SNR_SOLVER_NAMES:
         # KSampler cannot receive the configured solver options or the same
         # stochastic increments, so no like-for-like reference exists.
         _LOGGER.info(
@@ -2500,6 +2517,7 @@ def _compare_planner_with_stock_ksampler(
         nonlocal requests
         requests += 1
 
+    _LOGGER.info("Krea 2 diagnostic sampling: stock_planner")
     with (_diagnostic_rng_scope(model), _diagnostic_spectrum_scope() as reports,
           krea2_nag_scope(settings)):
         reference_model.model_options = _with_stage_nag(
@@ -2773,8 +2791,8 @@ def _run_planner_final_img2img(
                 guider, sampler=sampler, stage=index, stage_hw=hw, sigmas=stage_sigmas,
                 noise=stage_noise, seed=seed, source=source, lock_sigma=None, enlarged_source=start_latent,
             )
-        call_start = clock.mark()
         with observer:
+            call_start = clock.mark()
             source = guider.sample(
                 stage_noise,
                 start_latent,
@@ -3350,7 +3368,7 @@ def _run_scale_locked_ksampler(
                 model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
                 scheduler=scheduler, steps=steps, denoise=denoise, lowres_latent=lowres_latent,
                 planner_out=lowres_out["samples"], seed=planner_seed, disable_noise=disable_noise,
-                sampler_options=sampler_options, diagnostics=diagnostics,
+                diagnostics=diagnostics,
             )
         if not diagnostics.compare_first_handoff:
             diagnostics.report_extra_evaluations()

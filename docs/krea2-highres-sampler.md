@@ -306,35 +306,29 @@ decision (selected sigma, retimed grid, spectral crossings) is logged as
 | `stageN_completed.latent` | completed native sampler result of stage N |
 | `stageN_source_resized.latent` | enlarged source of stage N before re-noising |
 | `final_output.latent` | completed native sampler result of the last stage (the same tensor as its `stageN_completed`) |
-| `stageN_stepNNN_x0.latent` | the denoised prediction passed to the sampler callback at step NNN |
+| `stageN_stepNNN_x0.latent` | the prediction returned for the solver’s predictor request at step NNN |
 | `stageN_evalKK_[locked_]{predictor,correction}_sigmaS_{input,prediction}.latent` | trajectory stages: the state entering prediction request KK and its prediction, including SA-Solver PECE corrected-state re-evaluations (first stage: the last locked step and every released request; restart stages: every request) |
 | `..._effective_flow_internal.latent` | `(input - prediction) / sigma` of the same request, in internal model space (not decodable) |
 | `stageN_stepNNN_signal_normalized.latent` | at step 0 and at the lock release: the state's exact signal part divided by `1 - sigma` (see below) |
 | `stage0_handoff_*.latent` | `compare_first_handoff` only: the matched first-handoff experiment ([investigation](krea2-highres-handoff-investigation.md#matched-first-stage-handoff-experiment)) |
 
-What these files are, and are not:
+`stageN_completed` and `final_output` hold the native sampler results
+before node-level post-processing. To inspect `patch_lattice_correction=final_latent`,
+save the node's output port. The `denoised_output` port still follows the
+last preview callback prediction. PECE corrected-state requests have their
+own `_eval` files.
 
-- `stageN_completed` and `final_output` are what the native sampler returned.
-  `final_output.latent` is saved before node-level post-processing:
-  `patch_lattice_correction=final_latent` is applied afterwards to the node's
-  `LATENT` outputs only. Save the node's output port (for example with
-  `SaveLatent`) to inspect the post-processed result.
-- `stageN_stepNNN_x0` files are callback predictions, one per solver step.
-  For SA-Solver PECE the callback receives the predictor-state prediction;
-  the corrected-state re-evaluation is captured only by the `_eval` files. For multistep solvers the last x0 can differ
-  from the completed sampler result; the node's `denoised_output` port is the
-  last callback prediction.
-- The release state is a noisy state, not a denoised image.
-- Signal parts come from an exact decomposition `x = signal + noise part`,
-  where the noise part is a native noise-only replay of the same sampler call
-  (zero predictions, same initial noise and increments). The signal part is
-  not a clean image and need not be independent of the noise; logged as
-  `state_signal_vs_*`. The older `state_clean_vs_*` keys subtract only the
-  initial noise and are exact only for flow-Euler-type updates.
+The release state carries noise. `state_signal_vs_*` reports its signal
+component using a native replay with zero predictions and the same
+initial noise and increments. The older `state_clean_vs_*` keys subtract
+only initial noise and are exact for flow-Euler-type updates. The signal
+metrics are omitted for masked sampling and after a forecast changes the
+SA integration contract. Prediction and effective-flow files carry
+`prediction_provenance` in their safetensors metadata.
 
-Load them with `LoadLatent` and decode with `VAE Decode`. Diagnostics add
-CPU transfers and per-step logging and also run a stock-KSampler planner
-reference, so do not use timings from diagnostic runs.
+Use `LoadLatent` and `VAE Decode` for the output-space files. Diagnostics
+add CPU transfers, per-step logging and an extra planner pass when the
+stock comparator supports the sampler. Use diagnostics-off runs for timing.
 
 ## Controlled comparisons
 
