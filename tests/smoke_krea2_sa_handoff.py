@@ -1,0 +1,352 @@
+"""SA-Solver handoff numerics against the native ComfyUI implementation (CPU).
+
+Diagnostic evidence, not a quality test:
+
+1. Stochastic Adams coefficients and effective orders of the native solver
+   on a Krea 2 schedule, including end-of-schedule order reduction.
+2. First updates of a fresh restart: deterministic SA-Solver equals the flow
+   Euler update; native ER-SDE (default and s_noise=0) coefficients.
+3. A line-for-line replica of native ``sample_sa_solver`` is checked bitwise
+   against the native function, then used only here to evaluate a history
+   boundary at the composition-lock release (Experiment B): the exact
+   predictor state is accepted, older predictions are discarded and the
+   correction spanning the previous interval is skipped. The release state
+   itself is unchanged by construction and checked.
+4. A displaced-contour fixture (Experiment E): planner-derived predictions
+   with a boundary at one position and native predictions with the boundary
+   displaced. Reports how much of each boundary the integrated state and the
+   output retain, with and without the history boundary.
+5. Planner anchor audit: locked predictor and PECE correction requests
+   receive the resized predictor and corrected-state anchors of the matching
+   step; released steps receive none.
+6. Spatial registration: bilinear anchor/source resizing preserves edge
+   positions under non-integral ratios.
+"""
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import smoke_krea2_nag as harness  # noqa: E402
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--comfy-root", type=Path, required=True)
+    args = parser.parse_args()
+    args.spectrum_root = None
+    torch, comfy, base, model, package, package_name, _ = harness.setup(args)
+    from comfy.k_diffusion import sampling as ks, sa_solver as sas
+    runtime = sys.modules[package_name + ".slrd_runtime"]
+    ms = model.get_model_object("model_sampling")
+    summary = {}
+    d64 = torch.float64
+    inner = SimpleNamespace(model_patcher=SimpleNamespace(get_model_object=lambda name: ms))
+    default_tau = sas.get_tau_interval_func(float(ms.percent_to_sigma(0.2)), float(ms.percent_to_sigma(0.35)), eta=1.0)
+    sig7 = runtime.calculate_sigmas(model, "simple", 7, 1.0).to(d64)
+    effective7 = ks.offset_first_sigma_for_snr(sig7, ms)
+    assert abs(float(effective7[5]) - 0.558266342) < 1e-8 and abs(float(effective7[0]) - 0.999968334) < 1e-8
+
+    class Scripted:
+        """Native-sampler model callable with a scripted denoiser."""
+        inner_model = inner
+
+        def __init__(self, fn):
+            self.fn, self.calls = fn, []
+
+        def __call__(self, x, sigma, **kwargs):
+            step = len(self.calls)
+            self.calls.append((float(sigma.flatten()[0]), x.clone()))
+            return self.fn(x, float(sigma.flatten()[0]), step)
+
+    # 1. Coefficients and effective orders.
+    original = sas.compute_stochastic_adams_b_coeffs
+    table = {}
+    for p, c in ((3, 4), (1, 4), (1, 0), (3, 0), (1, 1)):
+        log = []
+
+        def recording(sigma_next, curr_lambdas, lambda_s, lambda_t, tau_t, simple_order_2=False,
+                      is_corrector_step=False):
+            b = original(sigma_next, curr_lambdas, lambda_s, lambda_t, tau_t, simple_order_2, is_corrector_step)
+            log.append(("C" if is_corrector_step else "P", round(float(sigma_next), 9), len(curr_lambdas),
+                        [round(float(v), 9) for v in b]))
+            return b
+
+        sas.compute_stochastic_adams_b_coeffs = recording
+        try:
+            ks.sample_sa_solver(Scripted(lambda x, s, i: torch.zeros_like(x)), torch.zeros(1, 1, 1, 2, dtype=d64),
+                                sig7, extra_args={"seed": 0}, disable=True, tau_func=default_tau,
+                                predictor_order=p, corrector_order=c,
+                                noise_sampler=lambda a, b: torch.zeros(1, 1, 1, 2, dtype=d64))
+        finally:
+            sas.compute_stochastic_adams_b_coeffs = original
+        table[f"{p}/{c}"] = log
+    release_p = [e for e in table["3/4"] if e[0] == "P" and e[1] == 0.558266342]
+    release_c = [e for e in table["3/4"] if e[0] == "C" and e[1] == 0.558266342]
+    assert release_p[0][3] == [-0.124183947, 0.330254886], release_p
+    assert release_c[0][3] == [0.092316174, 0.113754766], release_c
+    state_factor = float(effective7[5] / effective7[4])
+    assert abs(state_factor - 0.793929061) < 1e-8
+    summary["release_coefficients_3_4"] = {"state": state_factor, "predictor": release_p[0][3],
+                                           "corrector": release_c[0][3]}
+    summary["effective_orders"] = {k: [(e[0], e[1], e[2]) for e in v] for k, v in table.items()}
+
+    # 2. First restart updates from 0.346275 to 0.180792.
+    restart = torch.tensor([0.346275, 0.180792, 0.0], dtype=d64)
+
+    def first_update(fn, **kwargs):
+        def coefficient(x0, d, n):
+            out = {}
+
+            def cb(info):
+                if info["i"] == 1:
+                    out["x"] = float(info["x"].flatten()[0])
+            fn(Scripted(lambda x, s, i: torch.full_like(x, d)), torch.full((1, 1, 1, 1), x0, dtype=d64), restart,
+               extra_args={"seed": 0}, callback=cb, disable=True,
+               noise_sampler=lambda a, b: torch.full((1, 1, 1, 1), n, dtype=d64), **kwargs)
+            return out["x"]
+        return [round(coefficient(1, 0, 0), 9), round(coefficient(0, 1, 0), 9), round(coefficient(0, 0, 1), 9)]
+
+    sa_first = first_update(ks.sample_sa_solver, tau_func=lambda s: 0.0)
+    er_first = first_update(ks.sample_er_sde)
+    er_ode = first_update(ks.sample_er_sde, s_noise=0.0)
+    euler = [round(0.180792 / 0.346275, 9), round(1 - 0.180792 / 0.346275, 9), 0.0]
+    assert sa_first == euler, (sa_first, euler)
+    assert er_first == [0.505227567, 0.488928109, 0.045596689], er_first
+    assert er_ode[:2] == er_first[:2] and er_ode[2] == 0.0
+    summary["restart_first_update"] = {"sa_solver": sa_first, "flow_euler": euler, "er_sde": er_first,
+                                       "er_sde_s_noise_0": er_ode}
+
+    # 3. Native-loop replica, bitwise against native, plus a history boundary.
+    def sa_replica(model_fn, x, sigmas, *, tau_func, predictor_order, corrector_order, use_pece, noise_sampler,
+                   history_boundary=None, trace=None):
+        """Copy of native sample_sa_solver (pinned ComfyUI). ``history_boundary``
+        (diagnostic only): at that step index accept the predictor state,
+        discard older predictions and skip the correction spanning the
+        previous interval."""
+        s_noise = 1.0 * getattr(ms, "noise_scale", 1.0)
+        sigmas = ks.offset_first_sigma_for_snr(sigmas, ms)
+        lambdas = ks.sigma_to_half_log_snr(sigmas, model_sampling=ms)
+        max_used_order = max(predictor_order, corrector_order)
+        x_pred = x
+        h = 0.0
+        tau_t = 0.0
+        noise = 0.0
+        pred_list = []
+        lower_order_to_end = sigmas[-1].item() == 0
+        s_in = x.new_ones([x.shape[0]])
+        for i in range(len(sigmas) - 1):
+            denoised = model_fn(x_pred, sigmas[i] * s_in)
+            if trace is not None:
+                trace.append(("eval", i, x_pred.clone(), denoised.clone()))
+            boundary = history_boundary is not None and i == history_boundary
+            if boundary:
+                pred_list = []
+            pred_list.append(denoised)
+            pred_list = pred_list[-max_used_order:]
+            predictor_order_used = min(predictor_order, len(pred_list))
+            if i == 0 or (sigmas[i + 1] == 0 and not use_pece) or boundary:
+                corrector_order_used = 0
+            else:
+                corrector_order_used = min(corrector_order, len(pred_list))
+            if lower_order_to_end:
+                predictor_order_used = min(predictor_order_used, len(sigmas) - 2 - i)
+                corrector_order_used = min(corrector_order_used, len(sigmas) - 1 - i)
+            if corrector_order_used == 0:
+                x = x_pred
+            else:
+                curr_lambdas = lambdas[i - corrector_order_used + 1:i + 1]
+                b_coeffs = sas.compute_stochastic_adams_b_coeffs(
+                    sigmas[i], curr_lambdas, lambdas[i - 1], lambdas[i], tau_t, False, is_corrector_step=True)
+                pred_mat = torch.stack(pred_list[-corrector_order_used:], dim=1)
+                corr_res = torch.tensordot(pred_mat, b_coeffs, dims=([1], [0]))
+                x = sigmas[i] / sigmas[i - 1] * (-(tau_t ** 2) * h).exp() * x + corr_res
+                if tau_t > 0 and s_noise > 0:
+                    x = x + noise
+                if use_pece:
+                    denoised = model_fn(x, sigmas[i] * s_in)
+                    pred_list[-1] = denoised
+                    if trace is not None:
+                        trace.append(("correct", i, x.clone(), denoised.clone()))
+            if trace is not None:
+                trace.append(("state", i, x.clone(), None))
+            if sigmas[i + 1] == 0:
+                x_pred = denoised
+            else:
+                tau_t = tau_func(sigmas[i + 1])
+                curr_lambdas = lambdas[i - predictor_order_used + 1:i + 1]
+                b_coeffs = sas.compute_stochastic_adams_b_coeffs(
+                    sigmas[i + 1], curr_lambdas, lambdas[i], lambdas[i + 1], tau_t, False, is_corrector_step=False)
+                pred_mat = torch.stack(pred_list[-predictor_order_used:], dim=1)
+                pred_res = torch.tensordot(pred_mat, b_coeffs, dims=([1], [0]))
+                h = lambdas[i + 1] - lambdas[i]
+                x_pred = sigmas[i + 1] / sigmas[i] * (-(tau_t ** 2) * h).exp() * x + pred_res
+                if tau_t > 0 and s_noise > 0:
+                    noise = noise_sampler(sigmas[i], sigmas[i + 1]) * sigmas[i + 1] * (
+                        -2 * tau_t ** 2 * h).expm1().neg().sqrt() * s_noise
+                    x_pred = x_pred + noise
+        return x_pred
+
+    gen = torch.Generator().manual_seed(5)
+    targets = torch.randn(8, 1, 2, 3, 5, generator=gen, dtype=d64)
+    increments = torch.randn(8, 1, 2, 3, 5, generator=gen, dtype=d64)
+
+    def denoiser(x, sigma, step):
+        return targets[min(step, 7)] + 0.3 * torch.tanh(x)
+
+    def stream():
+        counter = iter(range(100))
+        return lambda a, b: increments[next(counter)]
+
+    x_init = torch.randn(1, 2, 3, 5, generator=gen, dtype=d64)
+    for p, c, pece in ((3, 4, False), (1, 4, False), (1, 0, False), (3, 4, True), (1, 4, True)):
+        native_model = Scripted(denoiser)
+        native = ks.sample_sa_solver(native_model, x_init.clone(), sig7, extra_args={"seed": 0}, disable=True,
+                                     tau_func=default_tau, predictor_order=p, corrector_order=c, use_pece=pece,
+                                     noise_sampler=stream())
+        counter = [0]
+
+        def replica_model(x, sigma, _c=counter):
+            step = _c[0]
+            _c[0] += 1
+            return denoiser(x, float(sigma.flatten()[0]), step)
+        replica = sa_replica(replica_model, x_init.clone(), sig7, tau_func=default_tau, predictor_order=p,
+                             corrector_order=c, use_pece=pece, noise_sampler=stream())
+        assert torch.equal(native, replica), (p, c, pece, float((native - replica).abs().max()))
+    summary["replica"] = "bitwise equal to native sample_sa_solver for 3/4, 1/4, 1/0 and PECE 3/4, 1/4"
+
+    # 4. Displaced-contour fixture (Experiment E). 1-D boundaries on a 2-D
+    #    latent row: planner-derived predictions (locked steps) put the
+    #    boundary at p0; native predictions (released steps) at p1 = p0 + 6.
+    #    The deterministic fixture starts from zero noise, so every state is a
+    #    pure combination of predictions. A native denoiser that retains a
+    #    fraction ``w`` of the state's clean estimate stands in for a trained
+    #    model's dependence on its input; w=0 re-decides completely.
+    # Edges centered between samples, so each boundary's finite difference
+    # peaks at one index; 6 samples apart, their tails do not overlap.
+    width, p0, shift = 64, 30.5, 6.0
+    grid = torch.arange(width, dtype=d64)
+
+    def edge(position):
+        return torch.sigmoid((grid - position) / 0.4).view(1, 1, 1, width)
+
+    planner_pred, native_pred = edge(p0), edge(p0 + shift)
+    release = 5
+
+    def boundary_strength(field):
+        derivative = (field[..., 1:] - field[..., :-1]).flatten()
+        return float(derivative[int(p0)].abs()), float(derivative[int(p0 + shift)].abs())
+
+    fixture = {}
+    for p, c, pece in ((3, 4, False), (1, 4, False), (1, 0, False), (3, 4, True)):
+        for w in (0.0, 0.5):
+            for boundary in (None, release):
+                trace = []
+                calls = [0]
+
+                def fixture_model(x, sigma, _calls=calls, _w=w):
+                    _calls[0] += 1
+                    s = float(sigma.flatten()[0])
+                    if s > 0.6:
+                        return planner_pred.clone()
+                    clean = x / (1.0 - s)
+                    return _w * clean + (1.0 - _w) * native_pred
+                out = sa_replica(fixture_model, torch.zeros(1, 1, 1, width, dtype=d64), sig7, tau_func=default_tau,
+                                 predictor_order=p, corrector_order=c, use_pece=pece,
+                                 noise_sampler=lambda a, b: torch.zeros(1, 1, 1, width, dtype=d64),
+                                 history_boundary=boundary, trace=trace)
+                release_eval = [t for t in trace if t[0] == "eval" and t[1] == release][0]
+                after_release = [t for t in trace if t[0] == "state" and t[1] == release][0]
+                key = f"{p}/{c}{' pece' if pece else ''} w={w} {'boundary' if boundary is not None else 'continuous'}"
+                state_p0, state_p1 = boundary_strength(after_release[2])
+                out_p0, out_p1 = boundary_strength(out)
+                fixture[key] = {
+                    "release_predictor_state": [round(v, 6) for v in boundary_strength(release_eval[2])],
+                    "state_after_release_step": [round(state_p0, 6), round(state_p1, 6)],
+                    "output": [round(out_p0, 6), round(out_p1, 6)],
+                    "output_secondary_ratio": round(out_p0 / max(out_p1, 1e-12), 6),
+                }
+                fixture.setdefault("_release_states", {}).setdefault(f"{p}/{c}{pece}", []).append(release_eval[2])
+    # The history boundary never changes the predictor state that reaches the release.
+    for states in fixture.pop("_release_states").values():
+        assert all(torch.equal(states[0], s) for s in states), "history boundary changed the release state"
+    # The release state holds only the planner boundary; with a native
+    # denoiser that keeps part of its input, the output keeps both boundaries.
+    for key, row in fixture.items():
+        assert row["release_predictor_state"][1] < 0.2 * row["release_predictor_state"][0], (key, row)
+        if "w=0.5" in key:
+            assert row["output"][0] > 0.05 * row["output"][1], (key, row)
+        if "w=0.0" in key and "pece" not in key:
+            assert row["output_secondary_ratio"] < 1e-4, (key, row)  # only the sigmoid tail
+    summary["displaced_contour_fixture"] = fixture
+
+    # 5. Planner anchor audit on the real runtime (PECE planner and target).
+    node = package.NODE_CLASS_MAPPINGS["Krea2TurboFlowAlignedRegenerate"]()
+    g = torch.Generator().manual_seed(23)
+    positive = [[torch.randn(1, 3, 32, generator=g), {}]]
+    negative = [[torch.randn(1, 5, 32, generator=g), {}]]
+    answered = []
+    captured = {}
+    original_locked = runtime.locked_planner_prediction
+    original_planner = runtime._run_lowres_planner
+
+    def recording_locked(guider, x, timestep):
+        out = original_locked(guider, x, timestep)
+        answered.append((runtime.resolve_scale_lock_step_index(guider, timestep), None if out is None else out.clone()))
+        return out
+
+    def recording_planner(**kwargs):
+        result = original_planner(**kwargs)
+        captured["anchors"] = [a.clone() for a in result[1]]
+        captured["corrected"] = [None if a is None else a.clone() for a in (result[4] or [])]
+        return result
+    runtime.locked_planner_prediction = recording_locked
+    runtime._run_lowres_planner = recording_planner
+    try:
+        with torch.inference_mode():
+            node.sample(model, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01, 0.0, 0.0,
+                        sampler_name="sa_solver_pece", steps=8)
+    finally:
+        runtime.locked_planner_prediction = original_locked
+        runtime._run_lowres_planner = original_planner
+    seen = {}
+    released = []
+    for index, value in answered:
+        if value is None:
+            released.append(index)
+            continue
+        call = seen[index] = seen.get(index, 0) + 1
+        source = captured["anchors"][index] if call == 1 else captured["corrected"][index]
+        expected = runtime.resize_4d_tensor(source.to(value.device, torch.float32), tuple(value.shape[-2:]))
+        assert torch.allclose(value.float(), expected.float(), atol=1e-6), (index, call)
+    sig8 = runtime.calculate_sigmas(model, "simple", 8, 1.0).tolist()
+    release8 = next(i for i, v in enumerate(sig8) if v <= 0.6)
+    assert sorted(seen) == list(range(release8)), seen
+    assert all(seen[i] == (1 if i == 0 else 2) for i in seen), seen  # PECE corrections from step 1
+    assert set(released) == set(range(release8, 8)), released
+    summary["anchor_audit"] = {"locked_steps": sorted(seen), "calls_per_locked_step": seen,
+                               "released_steps": sorted(set(released))}
+
+    # 6. Spatial registration of bilinear resizing under non-integral ratios.
+    shifts = {}
+    for src, dst in ((176, 318), (318, 572), (12, 16)):
+        position = src * 0.37 + 0.5
+        field = torch.sigmoid((torch.arange(src, dtype=d64) + 0.5 - position) / 0.8).view(1, 1, 1, src)
+        resized = runtime.resize_4d_tensor(field.float(), (1, dst)).double().flatten()
+        expected = position * dst / src
+        # Sub-pixel edge location: where the resized profile crosses 0.5,
+        # in pixel-edge coordinates (pixel k covers [k, k+1)).
+        k = int(torch.nonzero(resized >= 0.5)[0])
+        crossing = k - 1 + 0.5 + float((0.5 - resized[k - 1]) / (resized[k] - resized[k - 1]))
+        shifts[f"{src}->{dst}"] = round(crossing - expected, 4)
+        assert abs(crossing - expected) < 0.25, (src, dst, crossing, expected)
+    summary["edge_registration_shift_px"] = shifts
+    print(json.dumps({"case": "sa_handoff", "summary": summary}, default=str))
+    print("krea2 SA handoff smoke: ok")
+
+
+if __name__ == "__main__":
+    main()

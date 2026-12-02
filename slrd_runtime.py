@@ -1774,6 +1774,15 @@ def _run_resolution_ladder(
         guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
         if retimed is None:
             apply_scale_lock_to_guider(guider, stage_runtime, config, skip_locked_model_calls=True)
+        if diagnostics is not None and diagnostics.save:
+            # Outermost wrapper: sees every prediction request, including
+            # composition-locked ones answered by planner predictions and
+            # SA-Solver PECE corrected-state re-evaluations.
+            diagnostics.capture_evaluations(
+                guider, stage=index,
+                lock_sigma=config.full_lock_sigma if finished is None else None,
+                last_locked_sigma=(sigma_values[release - 1] if finished is None and not euler else None),
+            )
         stage_x0: dict = {}
         callback = make_preview_callback(model, len(stage_sigmas) - 1, stage_x0)
         if diagnostics is not None:
@@ -2039,6 +2048,44 @@ class Krea2HandoffDiagnostics:
         }
         self.records.append(record)
         _LOGGER.info("Krea 2 trajectory_auto restart: %s", record)
+
+    def capture_evaluations(self, guider, *, stage: int, lock_sigma: Optional[float],
+                            last_locked_sigma: Optional[float]) -> None:
+        """Save prediction requests of one stage (``log_and_save_latents`` only).
+
+        For each saved request: the state that enters the denoiser
+        (``_input``) and the prediction it returns (``_prediction``), in
+        output latent space. The role is ``predictor`` for the first request
+        at a sigma and ``correction`` for an SA-Solver PECE re-evaluation of
+        the corrected state at the same sigma. In a first trajectory stage
+        only the last composition-locked step (whose prediction is the
+        planner's) and the released steps are saved; restart stages save
+        every request.
+        """
+        requested = guider.predict_noise
+        counts: dict = {}
+        sequence = [0]
+
+        def _capture(this, x, timestep, model_options=None, seed=None):
+            denoised = requested(x, timestep, model_options=model_options, seed=seed)
+            sigma = float(timestep.flatten()[0]) if isinstance(timestep, torch.Tensor) else float(timestep)
+            key = round(sigma, 6)
+            counts[key] = counts.get(key, 0) + 1
+            locked = lock_sigma is not None and sigma > lock_sigma
+            keep = (not locked or (last_locked_sigma is not None
+                                   and math.isclose(sigma, last_locked_sigma, rel_tol=1e-5, abs_tol=1e-6)))
+            if keep:
+                role = "predictor" if counts[key] == 1 else "correction"
+                name = (f"stage{stage}_eval{sequence[0]:02d}_{'locked_' if locked else ''}{role}"
+                        f"_sigma{sigma:.6f}")
+                with torch.no_grad():
+                    self._save(name + "_input", self.model.model.process_latent_out(x.detach().float().cpu()))
+                    self._save(name + "_prediction",
+                               self.model.model.process_latent_out(denoised.detach().float().cpu()))
+            sequence[0] += 1
+            return denoised
+
+        guider.predict_noise = types.MethodType(_capture, guider)
 
     @staticmethod
     def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
