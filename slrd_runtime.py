@@ -38,6 +38,7 @@ from .latent_upscale import (
     ensure_latent_upscaler,
 )
 
+from . import krea2_nag
 from .slrd_core import (
     TrajectoryRecorder,
     build_nested_noise,
@@ -661,12 +662,66 @@ def locked_planner_prediction(guider, x: torch.Tensor, timestep) -> Optional[tor
     return scale_lock_anchor_for(guider, idx, x).clone()
 
 
+@dataclass
+class Krea2NAGRequest:
+    """Invocation-local NAG configuration and the stage installations it made."""
+    settings: krea2_nag.NAGSettings
+    owners: list
+
+
+_NAG_REQUEST = contextvars.ContextVar("slrd_krea2_nag_request", default=None)
+
+
+@contextmanager
+def krea2_nag_scope(settings: Optional[krea2_nag.NAGSettings]):
+    """Scope NAG to the Krea 2 stage guiders created inside this invocation.
+
+    A disabled invocation also sets its own (empty) request, so a nested
+    invocation never inherits an enclosing invocation's NAG.
+    """
+    request = None if settings is None else Krea2NAGRequest(settings, [])
+    token = _NAG_REQUEST.set(request)
+    try:
+        yield request
+    finally:
+        _NAG_REQUEST.reset(token)
+
+
+def _with_stage_nag(model, model_options: dict, negative, stage: str) -> dict:
+    """Return private model options with NAG for ``stage`` when requested."""
+    request = _NAG_REQUEST.get()
+    if request is None:
+        return model_options
+    import comfy.model_patcher
+    options = comfy.model_patcher.create_model_options_clone(model_options)
+    owner = krea2_nag.install(options, model, request.settings, negative, stage)
+    if owner is None:
+        _LOGGER.info("Krea 2 NAG: stage=%s is outside nag_stage_scope=%s; native attention",
+                     stage, request.settings.stage_scope)
+        return model_options
+    request.owners.append(owner)
+    return options
+
+
 def create_cfg_guider(model, positive, negative, cfg, *, spectrum_stage=None):
     guider = comfy.samplers.CFGGuider(model)
     if spectrum_stage is not None:
         # CFGGuider initially aliases the MODEL's options. Stage metadata
         # belongs to this sampler call, including when the MODEL is reused.
         guider.model_options = {**guider.model_options, _SPECTRUM_STAGE_OPTION: spectrum_stage}
+        guider.model_options = _with_stage_nag(model, guider.model_options, negative, spectrum_stage)
+        owner = krea2_nag.installed(guider.model_options)
+        if owner is not None:
+            # Count predictions the sampler requests from this pass. Scale-lock
+            # wrappers installed later answer composition-locked steps before
+            # this point, so a fully locked pass legitimately requests none.
+            requested = guider.predict_noise
+
+            def _nag_requested(self, x, timestep, model_options=None, seed=None):
+                owner.stats.requests += 1
+                return requested(x, timestep, model_options=model_options, seed=seed)
+
+            guider.predict_noise = types.MethodType(_nag_requested, guider)
     guider.set_conds(positive, negative)
     guider.set_cfg(cfg)
     return guider
@@ -1872,6 +1927,9 @@ def _compare_planner_with_stock_ksampler(
     # Spectrum guard as the planner. Never tag the shared MODEL.
     reference_model = model.clone()
     reference_model.model_options[_SPECTRUM_STAGE_OPTION] = "planner"
+    # The reference is the stock sampler with the planner's NAG installation.
+    reference_model.model_options = _with_stage_nag(
+        reference_model, reference_model.model_options, negative, "planner")
     reference = comfy.sample.sample(
         reference_model, noise, steps, cfg, sampler_name, scheduler, positive, negative, latent_image,
         denoise=denoise, disable_noise=disable_noise, noise_mask=lowres_latent.get("noise_mask", None),

@@ -14,6 +14,7 @@ from .slrd_core import build_nested_noise, clone_latent, full_lock_prefix_length
 from .resolution import DISPLAY_NAME as RESOLUTION_DISPLAY_NAME, MAX_MEGAPIXELS, NODE_ID as RESOLUTION_NODE_ID, ResolutionSelectorUncapped
 from .diagnostic_load import SLRDLoadKrea2HandoffDiagnostics
 from .krea2_flow import patch_lattice_metrics, remove_patch_lattice
+from . import krea2_nag
 from .spectral_progressive import CALIBRATION_TYPE, build_calibration, describe_calibration, parse_transition_sigmas
 from .slrd_runtime import (
     LOCK_SCHEDULE_OPTIONS,
@@ -34,6 +35,8 @@ from .slrd_runtime import (
     krea2_er_sde_options,
     krea2_sa_solver_options,
     sa_native_only_scope,
+    krea2_nag_scope,
+    SNR_SOLVER_NAMES,
     effective_er_sde_sigmas,
     make_lowres_latent,
     prepare_noise,
@@ -221,6 +224,98 @@ class ScaleLockedResidualKSampler:
 
 
 PATCH_LATTICE_CORRECTIONS = ("off", "final_latent")
+
+
+def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name, schedule, regeneration_mode,
+                       stage_hw=(), composition_lock_sigma=None):
+    """Validate an enabled NAG configuration before any sampling work.
+
+    Only configurations that are conclusively ineffective are rejected here.
+    Refinement sigmas that are determined during sampling are checked against
+    the sigmas actually evaluated, after the run (``_report_krea2_nag``).
+    """
+    if settings is None:
+        return None
+    if settings.identity:
+        logger.info("Krea 2 NAG: nag_scale or nag_alpha is 0, an exact identity; native attention is used")
+        return None
+    if float(cfg) != 1.0:
+        raise ValueError(
+            "Krea 2 NAG requires cfg 1.0. NAG supplies the negative guidance inside attention; "
+            "classifier-free guidance on top of it is not a supported combination"
+        )
+    if regeneration_mode == "planner_final_upscale_only" and settings.stage_scope == "refinement_only":
+        raise ValueError(
+            "nag_stage_scope=refinement_only has no effect in planner_final_upscale_only, which performs "
+            "no refinement model evaluations; choose all or planner_only"
+        )
+    raw = torch.tensor(schedule, dtype=torch.float64)
+    effective = effective_er_sde_sigmas(raw, model) if sampler_name in SNR_SOLVER_NAMES else raw
+    scope = settings.stage_scope
+    # The planner (and the first spectral-progressive segment, a prefix of the
+    # same schedule) evaluates only these sigmas, so a planner-only window
+    # that contains none of them is conclusively ineffective. Refinement
+    # passes evaluate sigmas that are only known during sampling (img2img
+    # start sigmas, spectral-progressive alignment, restart retiming); they
+    # are checked against the sigmas actually evaluated after the run.
+    if scope == "planner_only":
+        knots = set(raw[:-1].tolist()) | set(effective[:-1].tolist())
+        if not any(settings.contains(float(s)) for s in knots):
+            raise ValueError(
+                "the NAG sigma window [%g, %g] contains no sigma the planner evaluates on the %d-step "
+                "schedule, so nag_stage_scope=planner_only has no effect; widen nag_sigma_start/nag_sigma_end"
+                % (settings.sigma_end, settings.sigma_start, len(schedule) - 1)
+            )
+    trajectory = regeneration_mode in ("trajectory", "trajectory_auto", "trajectory_auto_native")
+    if (scope == "refinement_only" and trajectory and not stage_hw and composition_lock_sigma is not None
+            and full_lock_prefix_length(effective.tolist(), float(composition_lock_sigma)) >= len(schedule) - 1):
+        # Every target step is fully composition-locked: its prediction is the
+        # planner's, whether the target model is skipped or (with a latent
+        # noise mask) evaluated and then discarded.
+        raise ValueError(
+            "nag_stage_scope=refinement_only has no effect: composition_lock_sigma fully locks every target "
+            "step, so the planner's predictions replace every refinement prediction (with a latent noise "
+            "mask the target model still runs, but its output is discarded); choose all or planner_only, or "
+            "raise composition_lock_sigma so that target steps below it are released to the refinement model"
+        )
+    krea2_nag.preflight(model, settings, negative, positive)
+    logger.info("Krea 2 NAG enabled: %s; attention dispatch: %s",
+                settings.describe(), krea2_nag.describe_backend(model))
+    return settings
+
+
+def _report_krea2_nag(request) -> None:
+    """Log per-stage NAG execution and reject a NAG run that guided nothing."""
+    if request is None:
+        return
+    guided = 0
+    for index, owner in enumerate(request.owners):
+        owner.verify()
+        stats = owner.stats
+        if stats.requests > 0 and stats.forwards == 0:
+            # Predictions were requested but no native forward ran. A forecaster
+            # always evaluates its warmup natively, so another wrapper replaced
+            # the native forward and NAG could not be applied.
+            raise RuntimeError(
+                "Krea 2 NAG: the %s pass requested %d predictions but ran no native Krea 2 forward; "
+                "another diffusion-model wrapper replaced the native forward" % (owner.stage, stats.requests)
+            )
+        if stats.requests == 0 and stats.forwards == 0:
+            # Fully composition-locked: the planner predictions answer every step.
+            logger.info("Krea 2 NAG pass %d (%s): no model evaluation (fully composition-locked)",
+                        index, owner.stage)
+            continue
+        logger.info("Krea 2 NAG pass %d (%s): requested_predictions=%d %s", index, owner.stage,
+                    stats.requests, owner.describe_stats())
+        if stats.active_forwards == 0:
+            logger.warning("Krea 2 NAG pass %d (%s): no evaluated sigma was inside the NAG sigma window",
+                           index, owner.stage)
+        guided += stats.active_forwards
+    if guided == 0:
+        raise RuntimeError(
+            "Krea 2 NAG was enabled but no model evaluation fell inside nag_stage_scope and the NAG "
+            "sigma window (fully composition-locked steps evaluate no model); widen the window or scope"
+        )
 
 
 def _without_patch_lattice(latent: dict, label: str) -> dict:
@@ -448,6 +543,31 @@ class Krea2TurboFlowAlignedRegenerate:
                                "returns the sampled latent unmodified. Grid texture that the denoiser already drew "
                                "into the image content is not removed.",
                 }),
+                "nag_enabled": ("BOOLEAN", {"default": False,
+                    "tooltip": "Normalized Attention Guidance: negative prompting at CFG 1.0. The connected "
+                               "negative CONDITIONING becomes a second text context inside every attention "
+                               "block; image attention is pushed away from it while one shared image stream "
+                               "continues. Requires cfg 1.0 and a single plain negative conditioning entry. "
+                               "Off (default) runs the unchanged sampler."}),
+                "nag_scale": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 30.0, "step": 0.1,
+                    "tooltip": "NAG extrapolation phi: guided = A_pos + phi * (A_pos - A_neg). Implementations "
+                               "that call their parameter nag_scale for the positive coefficient use phi + 1 "
+                               "(phi 3.0 = their 4.0). 0 is an exact identity."}),
+                "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.05,
+                    "tooltip": "Upper bound of the per-token L1 norm ratio between guided and positive attention. "
+                               "Lower values clip strong guidance sooner."}),
+                "nag_alpha": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Blend between positive attention (0, exact identity) and the normalized guided "
+                               "attention (1)."}),
+                "nag_stage_scope": (["all", "planner_only", "refinement_only"], {"default": "all",
+                    "tooltip": "Which model evaluations use NAG: all, only the low-resolution planner (the first "
+                               "spectral-progressive segment), or only higher-resolution refinement passes. "
+                               "Fully composition-locked steps reuse planner predictions and evaluate nothing."}),
+                "nag_sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Largest denoiser sigma that uses NAG (inclusive). Uses the actual flow sigma of "
+                               "each evaluation, including retimed and restarted stage schedules."}),
+                "nag_sigma_end": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Smallest denoiser sigma that uses NAG (inclusive). Must be below nag_sigma_start."}),
             },
         }
 
@@ -493,7 +613,22 @@ class Krea2TurboFlowAlignedRegenerate:
         stage_planning="manual",
         highres_min_step_fraction=0.25,
         patch_lattice_correction="off",
+        nag_enabled=False,
+        nag_scale=3.0,
+        nag_tau=2.5,
+        nag_alpha=0.25,
+        nag_stage_scope="all",
+        nag_sigma_start=1.0,
+        nag_sigma_end=0.0,
     ):
+        if type(nag_enabled) is not bool:
+            raise ValueError("nag_enabled must be a boolean")
+        nag_settings = None
+        if nag_enabled:
+            nag_settings = krea2_nag.NAGSettings(
+                scale=nag_scale, tau=nag_tau, alpha=nag_alpha, stage_scope=nag_stage_scope,
+                sigma_start=nag_sigma_start, sigma_end=nag_sigma_end,
+            )
         if latent_upscale_method not in ("interpolate", "sesqui_wan21"):
             raise ValueError("latent_upscale_method must be interpolate or sesqui_wan21")
         if patch_lattice_correction not in PATCH_LATTICE_CORRECTIONS:
@@ -715,11 +850,16 @@ class Krea2TurboFlowAlignedRegenerate:
             mid_schedule_hold=0.0,
             full_lock_sigma=composition_lock_sigma,
         )
+        nag_settings = _prepare_krea2_nag(
+            nag_settings, model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
+            schedule=schedule, regeneration_mode=regeneration_mode, stage_hw=tuple(stage_hw),
+            composition_lock_sigma=composition_lock_sigma,
+        )
         # Keep the opt-in out of ComfyUI sampler.extra_options and scope it to
         # this invocation. No numerical solver implementation is replaced.
         with sa_native_only_scope(
             sampler_name in ("sa_solver", "sa_solver_pece") and not sa_spectrum_forecasts
-        ):
+        ), krea2_nag_scope(nag_settings) as nag_request:
             result = run_scale_locked_ksampler(
                 model=model,
                 positive=positive,
@@ -752,6 +892,7 @@ class Krea2TurboFlowAlignedRegenerate:
                 spectral_tolerance=float(spectral_tolerance),
                 highres_min_step_fraction=float(highres_min_step_fraction),
             )
+        _report_krea2_nag(nag_request)
         output, denoised_output = result.output, result.denoised_output
         if patch_lattice_correction == "final_latent":
             shared = denoised_output is output

@@ -11,6 +11,7 @@ import importlib.util
 from contextlib import nullcontext
 import math
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,12 @@ _SPECTRAL_SPEC.loader.exec_module(spectral)
 _FLOW_SPEC = importlib.util.spec_from_file_location("slrd_controls_krea2_flow", ROOT / "krea2_flow.py")
 krea2_flow = importlib.util.module_from_spec(_FLOW_SPEC)
 _FLOW_SPEC.loader.exec_module(krea2_flow)
+_NAG_SPEC = importlib.util.spec_from_file_location("slrd_controls_krea2_nag", ROOT / "krea2_nag.py")
+krea2_nag = importlib.util.module_from_spec(_NAG_SPEC)
+sys.modules[_NAG_SPEC.name] = krea2_nag  # dataclasses resolve their defining module
+_NAG_SPEC.loader.exec_module(krea2_nag)
+NAG_WIDGETS = ["nag_enabled", "nag_scale", "nag_tau", "nag_alpha", "nag_stage_scope",
+               "nag_sigma_start", "nag_sigma_end"]
 REGENERATION_MODES = ("trajectory", "planner_final_img2img", "planner_final_upscale_only",
                       "planner_final_native_refine", "spectral_progressive", "trajectory_auto", "trajectory_auto_native")
 SAMPLERS = ("euler", "dpmpp_2m", "res_multistep", "deis", "ipndm", "ipndm_v", "gradient_estimation", "er_sde", "sa_solver", "sa_solver_pece")
@@ -36,11 +43,12 @@ def _node(planned=()):
     # Module-level definitions the production class reads at call time.
     support = [
         n for n in source.body
-        if (isinstance(n, ast.FunctionDef) and n.name == "_without_patch_lattice")
+        if (isinstance(n, ast.FunctionDef) and n.name in (
+            "_without_patch_lattice", "_prepare_krea2_nag", "_report_krea2_nag"))
         or (isinstance(n, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == "PATCH_LATTICE_CORRECTIONS" for t in n.targets))
     ]
-    assert len(support) == 2
+    assert len(support) == 4
 
     class Krea2:
         pass
@@ -104,6 +112,9 @@ def _node(planned=()):
         },
         "krea2_sa_solver_options": lambda model, **kwargs: kwargs,
         "sa_native_only_scope": lambda enabled: nullcontext(),
+        "krea2_nag": krea2_nag,
+        "krea2_nag_scope": lambda settings: nullcontext(None),
+        "SNR_SOLVER_NAMES": frozenset({"er_sde", "sa_solver", "sa_solver_pece"}),
         "ScaleLockConfig": SimpleNamespace,
         "run_scale_locked_ksampler": run,
         "parse_transition_sigmas": spectral.parse_transition_sigmas,
@@ -180,7 +191,13 @@ def test_existing_widget_slots_and_explicit_defaults():
         "progressive_transition_sigmas", "spectral_tolerance", "spectral_calibration",
         "stage_planning", "highres_min_step_fraction",
         "patch_lattice_correction",
+        # Appended: every earlier saved widget keeps its slot.
+        *NAG_WIDGETS,
     ]
+    assert schema["optional"]["nag_enabled"][1]["default"] is False
+    assert [schema["optional"][k][1]["default"] for k in NAG_WIDGETS[1:]] == [3.0, 2.5, 0.25, "all", 1.0, 0.0]
+    assert schema["optional"]["nag_stage_scope"][0] == ["all", "planner_only", "refinement_only"]
+    assert schema["optional"]["nag_tau"][1]["min"] == 1.0
     assert schema["optional"]["patch_lattice_correction"][0] == ["off", "final_latent"]
     assert schema["optional"]["patch_lattice_correction"][1]["default"] == "off"
     assert schema["optional"]["latent_upscale_method"][0] == ["interpolate", "sesqui_wan21"]
@@ -824,3 +841,97 @@ def test_patch_lattice_correction_rejects_unknown_values_before_sampling():
         with pytest.raises(ValueError, match="patch_lattice_correction must be one of off, final_latent"):
             node.sample(*args, patch_lattice_correction=bad)
     assert not calls
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    (dict(cfg=2.0), "requires cfg 1.0"),
+    (dict(nag_tau=0.5), "nag_tau"),
+    (dict(nag_alpha=1.5), "nag_alpha"),
+    (dict(nag_sigma_start=0.2, nag_sigma_end=0.3), "sigma window"),
+    (dict(nag_sigma_start=0.004, nag_sigma_end=0.001, nag_stage_scope="planner_only"), "planner_only has no effect"),
+    (dict(nag_stage_scope="refinement_only", regeneration_mode="planner_final_upscale_only"),
+     "refinement_only has no effect"),
+    (dict(nag_stage_scope="highres"), "nag_stage_scope"),
+    (dict(nag_enabled=1), "nag_enabled must be a boolean"),
+])
+def test_invalid_nag_configuration_fails_before_sampling(kwargs, message):
+    node, calls, args = _node()
+    kwargs = {"nag_enabled": True, **kwargs}
+    with pytest.raises(ValueError, match=message):
+        node.sample(*args, **kwargs)
+    assert calls == []
+
+
+@pytest.mark.parametrize("kwargs", [dict(nag_enabled=False, nag_scale=9.0, cfg=3.0),
+                                    dict(nag_enabled=True, nag_scale=0.0, cfg=3.0),
+                                    dict(nag_enabled=True, nag_alpha=0.0)])
+def test_disabled_or_identity_nag_keeps_the_existing_sampler_call(kwargs):
+    node, calls, args = _node()
+    node.sample(*args, **kwargs)
+    reference, reference_calls, reference_args = _node()
+    reference.sample(*reference_args, **{k: v for k, v in kwargs.items() if not k.startswith("nag_")})
+    assert len(calls) == len(reference_calls) == 1
+    assert calls[0].keys() == reference_calls[0].keys()
+
+
+@pytest.mark.parametrize("kwargs", [
+    # Refinement sigmas are determined during sampling (retiming, exact img2img
+    # starts, spectral-progressive alignment): only the run can decide.
+    dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="refinement_only"),
+    dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="all"),
+    dict(regeneration_mode="planner_final_img2img", img2img_start_sigma=0.62, nag_stage_scope="refinement_only"),
+    dict(regeneration_mode="spectral_progressive", progressive_transition_sigmas="0.7",
+         nag_stage_scope="refinement_only"),
+    dict(nag_stage_scope="refinement_only"),
+    dict(nag_stage_scope="all"),
+])
+def test_nag_window_outside_base_knots_is_not_rejected_for_refinement_scopes(kwargs, monkeypatch):
+    node, calls, args = _node()
+    checked = []
+    monkeypatch.setattr(krea2_nag, "preflight", lambda *a, **k: checked.append(True))
+    monkeypatch.setattr(krea2_nag, "describe_backend", lambda model: "stub")
+    # The 12-step linear test schedule has knots at k/12; [0.6, 0.65] holds none.
+    node.sample(*args, nag_enabled=True, nag_sigma_start=0.65, nag_sigma_end=0.6, **kwargs)
+    assert checked and len(calls) == 1
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    (dict(nag_stage_scope="planner_only", nag_sigma_start=0.65, nag_sigma_end=0.6), "planner_only has no effect"),
+    (dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="planner_only",
+          nag_sigma_start=0.65, nag_sigma_end=0.6), "planner_only has no effect"),
+    (dict(composition_lock_sigma=0.0, nag_stage_scope="refinement_only"),
+     "fully locks every target step.*raise composition_lock_sigma"),
+])
+def test_conclusively_ineffective_nag_is_rejected_before_sampling(kwargs, message):
+    node, calls, args = _node()
+    with pytest.raises(ValueError, match=message):
+        node.sample(*args, nag_enabled=True, **kwargs)
+    assert calls == []
+
+
+def test_nag_example_workflow_uses_valid_node_inputs(monkeypatch):
+    import json
+    workflow = json.loads((ROOT / "workflows" / "krea2-nag.api.json").read_text())
+    nodes = [n for n in workflow.values() if n["class_type"] == "Krea2TurboFlowAlignedRegenerate"]
+    assert len(nodes) == 1
+    inputs = nodes[0]["inputs"]
+    node, calls, args = _node()
+    schema = node.INPUT_TYPES()
+    declared = {**schema["required"], **schema["optional"]}
+    widgets = {k: v for k, v in inputs.items() if not isinstance(v, list)}
+    assert set(widgets) <= set(declared)
+    for name, value in widgets.items():
+        spec = declared[name]
+        if isinstance(spec[0], list):
+            assert value in spec[0], name
+        elif len(spec) > 1 and "min" in spec[1]:
+            assert spec[1]["min"] <= value <= spec[1]["max"], name
+    assert inputs["nag_enabled"] is True and inputs["cfg"] == 1.0
+    monkeypatch.setattr(krea2_nag, "preflight", lambda *a, **k: None)
+    monkeypatch.setattr(krea2_nag, "describe_backend", lambda model: "stub")
+    model, positive, negative, latent = args[:4]
+    widgets.pop("seed"); widgets.pop("planner_megapixels")
+    widgets.pop("coarse_lock_strength"); widgets.pop("mid_lock_strength")
+    node.sample(model, positive, negative, latent, inputs["seed"], inputs["planner_megapixels"],
+                inputs["coarse_lock_strength"], inputs["mid_lock_strength"], **widgets)
+    assert len(calls) == 1
