@@ -581,7 +581,16 @@ class Krea2TurboFlowAlignedRegenerate:
                                "evaluations: with sa_corrector_order > 0, SA-Solver PECE re-evaluates the corrected "
                                "state on every step after the first (a fresh n-step pass costs 2n-1 model "
                                "evaluations, plain sa_solver n; composition-locked steps cost none). The sa_*, er_sde_* "
-                               "widgets configure whichever pass uses that solver."}),
+                               "widgets configure whichever pass uses that solver. final_sampler_name can "
+                               "override the last diffusion stage."}),
+                "final_sampler_name": (["same_as_highres"] + krea2_sampler_names(), {"default": "same_as_highres",
+                    "tooltip": "Solver for the last high-resolution diffusion stage: the final trajectory or img2img "
+                               "stage, the single refinement pass when there is no intermediate stage, the "
+                               "planner_final_native_refine img2img pass (its output enlargement is learned only "
+                               "and runs no sampler), and the last spectral-progressive segment. "
+                               "same_as_highres (default) uses the effective highres_sampler_name, exactly as "
+                               "before. highres_sampler_name then applies only to the stages before the last. "
+                               "Inactive in planner_final_upscale_only."}),
             },
         }
 
@@ -635,6 +644,7 @@ class Krea2TurboFlowAlignedRegenerate:
         nag_sigma_start=1.0,
         nag_sigma_end=0.0,
         highres_sampler_name="same_as_planner",
+        final_sampler_name="same_as_highres",
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
@@ -709,8 +719,16 @@ class Krea2TurboFlowAlignedRegenerate:
                 f"Unsupported Krea 2 high-resolution sampler {highres_sampler_name!r}; supported: "
                 f"same_as_planner, {', '.join(krea2_sampler_names())}"
             )
+        if not isinstance(final_sampler_name, str) or (
+                final_sampler_name != "same_as_highres" and final_sampler_name not in krea2_sampler_names()):
+            raise ValueError(
+                f"Unsupported Krea 2 final sampler {final_sampler_name!r}; supported: "
+                f"same_as_highres, {', '.join(krea2_sampler_names())}"
+            )
         inherit_highres = highres_sampler_name == "same_as_planner"
         effective_highres = sampler_name if inherit_highres else highres_sampler_name
+        inherit_final = final_sampler_name == "same_as_highres"
+        effective_final = effective_highres if inherit_final else final_sampler_name
         sampler_options = None
         composition_lock_sigma = float(composition_lock_sigma)
         if not math.isfinite(composition_lock_sigma) or not 0.0 <= composition_lock_sigma <= 1.0:
@@ -755,6 +773,7 @@ class Krea2TurboFlowAlignedRegenerate:
 
         sampler_options = options_for(sampler_name)
         highres_options = sampler_options if inherit_highres else options_for(effective_highres)
+        final_options = highres_options if inherit_final else options_for(effective_final)
         if not isinstance(latent_image, dict) or not isinstance(latent_image.get("samples"), torch.Tensor):
             raise TypeError("Krea 2 requires a LATENT dictionary with tensor samples")
         # Native ComfyUI uses four-channel EmptyLatentImage placeholders for Krea 2,
@@ -889,12 +908,15 @@ class Krea2TurboFlowAlignedRegenerate:
         nag_settings = _prepare_krea2_nag(
             nag_settings, model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
             schedule=schedule, regeneration_mode=regeneration_mode, stage_hw=tuple(stage_hw),
-            composition_lock_sigma=composition_lock_sigma, refinement_sampler_name=effective_highres,
+            composition_lock_sigma=composition_lock_sigma,
+            # Without intermediate stages the single refinement pass is the final stage.
+            refinement_sampler_name=effective_highres if stage_hw else effective_final,
         )
         # Keep the opt-in out of ComfyUI sampler.extra_options and scope it to
         # this invocation. No numerical solver implementation is replaced.
         with sa_native_only_scope(
-            bool({sampler_name, effective_highres} & {"sa_solver", "sa_solver_pece"}) and not sa_spectrum_forecasts
+            bool({sampler_name, effective_highres, effective_final} & {"sa_solver", "sa_solver_pece"})
+            and not sa_spectrum_forecasts
         ), krea2_nag_scope(nag_settings) as nag_request:
             result = run_scale_locked_ksampler(
                 model=model,
@@ -930,6 +952,8 @@ class Krea2TurboFlowAlignedRegenerate:
                 # None keeps the legacy single-sampler call unchanged.
                 **({} if inherit_highres else {"highres_sampler_name": effective_highres,
                                                 "highres_sampler_options": highres_options}),
+                **({} if inherit_final else {"final_sampler_name": effective_final,
+                                              "final_sampler_options": final_options}),
             )
         _report_krea2_nag(nag_request)
         output, denoised_output = result.output, result.denoised_output

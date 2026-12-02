@@ -196,9 +196,12 @@ def test_existing_widget_slots_and_explicit_defaults():
         # Appended: every earlier saved widget keeps its slot.
         *NAG_WIDGETS,
         "highres_sampler_name",
+        "final_sampler_name",
     ]
     assert schema["optional"]["highres_sampler_name"][0] == ["same_as_planner", *SAMPLERS]
     assert schema["optional"]["highres_sampler_name"][1]["default"] == "same_as_planner"
+    assert schema["optional"]["final_sampler_name"][0] == ["same_as_highres", *SAMPLERS]
+    assert schema["optional"]["final_sampler_name"][1]["default"] == "same_as_highres"
     assert schema["optional"]["nag_enabled"][1]["default"] is False
     assert [schema["optional"][k][1]["default"] for k in NAG_WIDGETS[1:]] == [3.0, 2.5, 0.25, "all", 1.0, 0.0]
     assert schema["optional"]["nag_stage_scope"][0] == ["all", "planner_only", "refinement_only"]
@@ -994,4 +997,61 @@ def test_invalid_high_resolution_sampler_is_rejected_before_sampling(value):
     node, calls, args = _node()
     with pytest.raises(ValueError, match="high-resolution sampler"):
         node.sample(*args, highres_sampler_name=value)
+    assert calls == []
+
+
+def test_legacy_and_inherited_final_sampler_keep_the_previous_call():
+    legacy, legacy_calls, args = _node()
+    legacy.sample(*args, sampler_name="sa_solver_pece", highres_sampler_name="sa_solver")
+    inherited, inherited_calls, args2 = _node()
+    inherited.sample(*args2, sampler_name="sa_solver_pece", highres_sampler_name="sa_solver",
+                     final_sampler_name="same_as_highres")
+    for calls in (legacy_calls, inherited_calls):
+        assert len(calls) == 1
+        assert "final_sampler_name" not in calls[0] and "final_sampler_options" not in calls[0]
+        assert calls[0]["highres_sampler_name"] == "sa_solver"
+    assert legacy_calls[0].keys() == inherited_calls[0].keys()
+
+
+@pytest.mark.parametrize("highres, final", [
+    ("same_as_planner", "sa_solver"), ("sa_solver_pece", "sa_solver"), ("sa_solver", "sa_solver_pece"),
+    ("sa_solver", "sa_solver"), ("euler", "er_sde"), ("er_sde", "dpmpp_2m"),
+])
+def test_explicit_final_sampler_gets_its_own_validated_options(highres, final):
+    node, calls, args = _node()
+    node.sample(*args, sampler_name="sa_solver_pece", highres_sampler_name=highres, final_sampler_name=final)
+    call = calls[0]
+    assert call["final_sampler_name"] == final
+    if highres == "same_as_planner":
+        assert "highres_sampler_name" not in call
+    else:
+        assert call["highres_sampler_name"] == highres
+    family = lambda name: ("sa" if name.startswith("sa_solver") else "er" if name == "er_sde" else None)
+    options = call["final_sampler_options"]
+    if family(final) == "sa":
+        assert options["predictor_order"] == 3 and options["corrector_order"] == 4
+        assert options == call["sampler_options"]
+    elif family(final) == "er":
+        assert options["max_stage"] == 3 and "noise_scaler" in options
+    else:
+        assert options is None
+
+
+@pytest.mark.parametrize("planner, highres, final, forecasts, expected", [
+    ("euler", "euler", "sa_solver", False, True),   # SA-only native scope covers an SA final pass
+    ("euler", "dpmpp_2m", "er_sde", False, False),
+    ("euler", "euler", "sa_solver_pece", True, False),
+])
+def test_sa_native_only_scope_covers_the_final_sampler(planner, highres, final, forecasts, expected):
+    node, calls, args = _node()
+    node.sample(*args, sampler_name=planner, highres_sampler_name=highres, final_sampler_name=final,
+                sa_spectrum_forecasts=forecasts)
+    assert node.native_only == [expected]
+
+
+@pytest.mark.parametrize("value", ["sa_solver_pecee", "", None, 3, "same_as_planner", "same-as-highres"])
+def test_invalid_final_sampler_is_rejected_before_sampling(value):
+    node, calls, args = _node()
+    with pytest.raises(ValueError, match="final sampler"):
+        node.sample(*args, final_sampler_name=value)
     assert calls == []
