@@ -70,15 +70,18 @@ qualified as follows:
 - With a latent noise mask, composition-locked steps still evaluate the target
   model (the output is discarded where the lock applies), so locked steps are
   not free.
-- With Spectrum, forecast steps replace predictor evaluations, so actual
-  transformer forwards are fewer than the counts above. PECE corrections are
-  always evaluated natively. Spectrum reports `actual`, `forecast` and
-  `pece_corrector_calls` per pass; `sa_spectrum_forecasts=false` or
+- With Spectrum, forecasts replace predictor evaluations only; the PECE
+  correction of a released step is never forecast. Actual transformer
+  forwards per pass are the counts above minus Spectrum's `forecast`; the
+  counts above already exclude composition-locked steps, so nothing else is
+  subtracted. `sa_spectrum_forecasts=false` or
   `sa_planner_spectrum_forecasts=false` restores the native counts for the
-  affected passes.
-- Actual transformer forwards per pass = requested evaluations − Spectrum
-  forecasts − composition-locked steps answered without evaluation. The NAG
-  pass lines (`native_forwards`) and Spectrum `actual` report this number.
+  affected passes. The NAG pass lines (`native_forwards`) and Spectrum
+  `actual` report the actual forwards.
+- Spectrum's `pece_corrector_calls` counts correction requests, including
+  those at composition-locked steps of a first trajectory stage, which are
+  answered by planner predictions without a transformer forward;
+  `pece_corrector_evaluations` counts the corrections actually evaluated.
 
 At large output sizes the full-resolution evaluations dominate run time, so a
 PECE planner with a plain SA-Solver high-resolution pass removes n−1

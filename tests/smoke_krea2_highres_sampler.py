@@ -190,15 +190,14 @@ def main():
 
         # 7b. Spectrum and NAG together, with independent samplers. The two
         #     native-only switches are scoped independently:
-        #     sa_planner_spectrum_forecasts=False -> the planner only;
+        #     sa_planner_spectrum_forecasts=False -> the planner only, any sampler
+        #     (an all-sampler override despite its historical name);
         #     sa_spectrum_forecasts=False -> every SA-Solver pass, whichever stage.
         sa = {"sa_solver", "sa_solver_pece"}
         cases = []
         for planner, highres in (("sa_solver_pece", "euler"), ("euler", "sa_solver"),
                                  ("sa_solver_pece", "sa_solver"), ("euler", "dpmpp_2m")):
             for switches in ({}, {"sa_planner_spectrum_forecasts": False}, {"sa_spectrum_forecasts": False}):
-                if "sa_planner_spectrum_forecasts" in switches and planner not in sa:
-                    continue  # SA-Solver option; a non-SA planner has no SA options
                 if "sa_spectrum_forecasts" in switches and not ({planner, highres} & sa):
                     continue
                 cases.append((planner, highres, switches))
@@ -239,11 +238,57 @@ def main():
                 assert r["actual"] == o.stats.forwards == o.stats.active_forwards == r["nag"]["nag_actual"], (
                     label, r, o.stats.forwards, o.stats.active_forwards)
                 assert r["nag"]["nag_forecast"] == r["forecast"], (label, r)
-                assert r["actual"] >= r["pece_corrector_calls"], (label, r)
+                # Correction requests at composition-locked steps are answered by
+                # planner predictions without a transformer forward.
+                assert r["pece_corrector_evaluations"] <= r["pece_corrector_calls"], (label, r)
+                assert r["actual"] >= r["pece_corrector_evaluations"], (label, r)
             assert reports[0]["forecast"] > 0 or expected_native[0], (label, reports[0])
             combined[label] = [{k: r[k] for k in ("stage", "actual", "forecast", "pece_corrector_calls",
                                                   "native_only")} for r in reports]
         summary["spectrum_nag_independent"] = combined
+
+        # 7c. Planner forced native while high-resolution passes forecast. A
+        #     long released suffix (lock 0.9) gives the high-resolution passes
+        #     enough steps for Spectrum forecasts.
+        forecasting = {}
+        for planner, highres in (("euler", "sa_solver"), ("sa_solver", "sa_solver_pece")):
+            reports, requests = [], []
+            token = spectrum.reports.set(reports)
+            nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+            try:
+                run(selected, count=False, steps=12, composition_lock_sigma=0.9, stage_megapixels="0.02",
+                    sampler_name=planner, highres_sampler_name=highres, nag_enabled=True,
+                    sa_planner_spectrum_forecasts=False)
+            finally:
+                nodes_module._report_krea2_nag = original
+                spectrum.reports.reset(token)
+            label = f"{planner}->{highres}"
+            assert [r["stage"] for r in reports] == ["planner", "highres", "highres"], (label, reports)
+            assert all(r["fallback"] is None for r in reports), (label, reports)
+            assert reports[0]["native_only"] and reports[0]["forecast"] == 0, (label, reports[0])
+            for r, o in zip(reports, requests[-1].owners):
+                assert r["actual"] == o.stats.forwards == o.stats.active_forwards, (label, r)
+                assert r["nag"]["nag_forecast"] == r["forecast"], (label, r)
+            for r in reports[1:]:
+                assert not r["native_only"] and r["forecast"] > 0, (label, r)
+            if highres == "sa_solver_pece":
+                first, restart = reports[1], reports[2]
+                # First stage: corrections requested on every step after the
+                # first, locked ones answered by planner predictions.
+                assert first["pece_corrector_calls"] == first["outer_steps"] - 1, (label, first)
+                assert 0 < first["pece_corrector_evaluations"] < first["pece_corrector_calls"], (label, first)
+                # Every released step carries a native correction: 2r requests.
+                assert first["actual"] + first["forecast"] == 2 * first["pece_corrector_evaluations"], (label, first)
+                # Fresh restart: 2n-1 requests, n-1 native corrections; forecasts
+                # replace predictor evaluations only.
+                n = restart["outer_steps"]
+                assert restart["pece_corrector_calls"] == restart["pece_corrector_evaluations"] == n - 1, (
+                    label, restart)
+                assert restart["actual"] + restart["forecast"] == 2 * n - 1, (label, restart)
+            forecasting[label] = [{k: r[k] for k in ("stage", "actual", "forecast", "outer_steps",
+                                                     "pece_corrector_calls", "pece_corrector_evaluations",
+                                                     "native_only")} for r in reports]
+        summary["spectrum_highres_forecasts_planner_native"] = forecasting
 
     # 8. Invalid selections fail before any model call.
     for value in ("sa_solver_pecee", "", None):
