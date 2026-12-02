@@ -197,11 +197,13 @@ def test_existing_widget_slots_and_explicit_defaults():
         *NAG_WIDGETS,
         "highres_sampler_name",
         "final_sampler_name",
+        "restart_stage_steps",
     ]
     assert schema["optional"]["highres_sampler_name"][0] == ["same_as_planner", *SAMPLERS]
     assert schema["optional"]["highres_sampler_name"][1]["default"] == "same_as_planner"
     assert schema["optional"]["final_sampler_name"][0] == ["same_as_highres", *SAMPLERS]
     assert schema["optional"]["final_sampler_name"][1]["default"] == "same_as_highres"
+    assert schema["optional"]["restart_stage_steps"][1]["default"] == 0
     assert schema["optional"]["nag_enabled"][1]["default"] is False
     assert [schema["optional"][k][1]["default"] for k in NAG_WIDGETS[1:]] == [3.0, 2.5, 0.25, "all", 1.0, 0.0]
     assert schema["optional"]["nag_stage_scope"][0] == ["all", "planner_only", "refinement_only"]
@@ -1054,4 +1056,21 @@ def test_invalid_final_sampler_is_rejected_before_sampling(value):
     node, calls, args = _node()
     with pytest.raises(ValueError, match="final sampler"):
         node.sample(*args, final_sampler_name=value)
+    assert calls == []
+
+
+def test_restart_stage_steps_is_forwarded_only_when_enabled():
+    node, calls, args = _node()
+    node.sample(*args, restart_stage_steps=0)
+    assert "restart_stage_steps" not in calls[0]
+    node, calls, args = _node()
+    node.sample(*args, restart_stage_steps=3)
+    assert calls[0]["restart_stage_steps"] == 3
+
+
+@pytest.mark.parametrize("value", [-1, 65, 2.0, True, None])
+def test_invalid_restart_stage_steps_is_rejected_before_sampling(value):
+    node, calls, args = _node()
+    with pytest.raises(ValueError, match="restart_stage_steps"):
+        node.sample(*args, restart_stage_steps=value)
     assert calls == []

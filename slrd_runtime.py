@@ -1326,6 +1326,46 @@ def sample_with_runtime(
     )
 
 
+def restart_stage_sigmas(model, start_sigma: float, steps: int, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """``steps`` intervals from ``start_sigma`` to 0, uniform in the model's flow time.
+
+    For flow models the ``simple`` scheduler is uniform in flow time, so this
+    is the spacing a ``simple`` schedule ending at zero would use over the
+    same range. The first knot is ``start_sigma`` exactly (no extra noise);
+    every knot lies at or below it.
+    """
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+        raise ValueError("restart stage steps must be a positive integer")
+    start_sigma = float(start_sigma)
+    if not 0.0 < start_sigma < 1.0:
+        raise ValueError("restart stage sigma must lie strictly between 0 and 1")
+    model_sampling = _model_sampling_obj(model)
+    if not isinstance(model_sampling, comfy.model_sampling.CONST):
+        raise ValueError("restart stage steps require flow (CONST) model sampling")
+
+    def sigma_at(time: float) -> float:
+        # percent_to_sigma(p) maps flow time 1 - p through the model's shift.
+        return float(model_sampling.percent_to_sigma(1.0 - time))
+
+    low, high = 0.0, 1.0
+    for _ in range(80):
+        middle = 0.5 * (low + high)
+        if sigma_at(middle) < start_sigma:
+            low = middle
+        else:
+            high = middle
+    start_time = 0.5 * (low + high)
+    values = [start_sigma] + [sigma_at(start_time * (1.0 - k / steps)) for k in range(1, steps)] + [0.0]
+    sigmas = torch.tensor(values, dtype=dtype)
+    positive = sigmas[:-1]
+    if bool((positive[1:] >= positive[:-1]).any()):
+        raise ValueError("restart stage steps are too many for this restart sigma (knots collapse)")
+    sigma_min = float(getattr(model_sampling, "sigma_min", 0.0))
+    if steps > 1 and float(positive[-1]) < sigma_min:
+        raise ValueError("restart stage steps place a knot below the model's minimum sigma")
+    return sigmas
+
+
 def _enlarge_stage_source(model, source: torch.Tensor, hw, stage_samples: torch.Tensor, method: str) -> torch.Tensor:
     """Clean start latent for the next stage from a completed output-space latent.
 
@@ -1374,8 +1414,16 @@ def _run_resolution_ladder(
     highres_min_step_fraction: float = 0.25,
     final_sampler_name: Optional[str] = None,
     final_sampler_options: Optional[dict] = None,
+    restart_stage_steps: int = 0,
 ) -> ScaleLockedSampleResult:
     """Refine through increasing resolutions, each stage finishing its image.
+
+    ``restart_stage_steps > 0`` gives every completed-latent restart stage
+    (every stage after the first) that many intervals from its selected
+    restart sigma to zero (``restart_stage_sigmas``). The restart sigma, the
+    stage noise and the restart policy are unchanged; only the knots below
+    the restart sigma are placed independently of the planner schedule.
+    The first stage keeps the planner-aligned schedule.
 
     ``sampler_name`` runs every stage before the last; ``final_sampler_name``
     (default: ``sampler_name``) runs the last stage. The composition-lock
@@ -1401,6 +1449,10 @@ def _run_resolution_ladder(
     """
     if config.full_lock_sigma is None:
         raise ValueError("resolution stages require the composition lock")
+    if restart_stage_steps and (config.lock_strength != 0.0 or config.mid_strength != 0.0):
+        # Band locks read planner predictions at planner sigmas; an independent
+        # restart grid has no planner prediction at its off-grid knots.
+        raise ValueError("restart_stage_steps requires coarse_lock_strength and mid_lock_strength of 0")
     model_sampling = _model_sampling_obj(model)
     if not isinstance(model_sampling, comfy.model_sampling.CONST):
         raise ValueError("resolution stages require flow model sampling")
@@ -1551,6 +1603,19 @@ def _run_resolution_ladder(
                         sigma_values[release], selected_sigma,
                         total_steps - release, len(stage_sigmas) - 1, decision.reason, retimed,
                     )
+            if restart_stage_steps:
+                # Same restart sigma and noise; independent knots below it.
+                restart_sigma = float(stage_sigmas[0])
+                planned = stage_sigmas
+                retimed = restart_stage_sigmas(model, restart_sigma, int(restart_stage_steps),
+                                               dtype=sigmas.dtype).tolist()
+                stage_sigmas = sigmas.new_tensor(retimed)
+                _LOGGER.info(
+                    "Krea 2 restart stage %d: independent schedule steps=%d sigmas=%s "
+                    "(schedule-derived: steps=%d sigmas=%s)",
+                    index, int(restart_stage_steps), [round(v, 6) for v in retimed],
+                    len(planned) - 1, [round(float(v), 6) for v in planned],
+                )
 
         if stage_sampler_name in SNR_SOLVER_NAMES:
             sampler = _krea2_sampler_object(
@@ -2491,6 +2556,7 @@ def run_scale_locked_ksampler(
     highres_sampler_options: Optional[dict] = None,
     final_sampler_name: Optional[str] = None,
     final_sampler_options: Optional[dict] = None,
+    restart_stage_steps: int = 0,
 ) -> ScaleLockedSampleResult:
     if steps < 1:
         raise ValueError("steps must be >= 1")
@@ -2576,6 +2642,14 @@ def run_scale_locked_ksampler(
     # high-resolution diffusion; native_refine's one img2img stage is the final
     # diffusion stage (its output enlargement is learned only).
     intermediate_active = bool(stage_hw) and not upscale_only and not native_refine
+    if isinstance(restart_stage_steps, bool) or not isinstance(restart_stage_steps, int) or restart_stage_steps < 0:
+        raise ValueError("restart_stage_steps must be a non-negative integer")
+    if restart_stage_steps and not (trajectory and stage_hw):
+        _LOGGER.info("Scale-Locked restart_stage_steps=%d is inactive: %s has no completed-latent "
+                     "trajectory restart stage", restart_stage_steps, regeneration_mode)
+        restart_stage_steps = 0
+    if restart_stage_steps and (config.lock_strength != 0.0 or config.mid_strength != 0.0):
+        raise ValueError("restart_stage_steps requires coarse_lock_strength and mid_lock_strength of 0")
     _LOGGER.info(
         "Scale-Locked samplers: planner_sampler=%s intermediate_sampler=%s final_sampler=%s",
         sampler_name,
@@ -2765,6 +2839,7 @@ def run_scale_locked_ksampler(
             retime_short_restarts=regeneration_mode == "trajectory_auto_native",
             highres_min_step_fraction=highres_min_step_fraction,
             final_sampler_name=final_sampler_name, final_sampler_options=final_sampler_options,
+            restart_stage_steps=restart_stage_steps,
         )
 
     runtime = ScaleLockedRuntimeContext(

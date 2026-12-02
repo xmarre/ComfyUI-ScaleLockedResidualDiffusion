@@ -472,6 +472,107 @@ def main():
                                                        "pece_corrector_evaluations")} for r in reports]
         final_summary["spectrum_nag"] = spectrum_arms
     summary["final_sampler"] = final_summary
+
+    # 9j. Saved handoff diagnostics with independent per-stage samplers.
+    import tempfile
+    import folder_paths
+    previous_output = folder_paths.get_output_directory()
+    with tempfile.TemporaryDirectory() as output_dir:
+        folder_paths.set_output_directory(output_dir)
+        try:
+            arm("sa_solver_pece", "sa_solver", handoff_diagnostics="log_and_save_latents", **ladder)
+        finally:
+            folder_paths.set_output_directory(previous_output)
+        saved = sorted(p.name for p in Path(output_dir).rglob("*.latent"))
+    sigma8 = runtime.calculate_sigmas(model, "simple", 8, 1.0).tolist()
+    full_release = next(i for i, v in enumerate(sigma8) if v <= 0.6)
+    for required in ("planner_final.latent", f"stage0_step{full_release:03d}_state.latent",
+                     "stage0_completed.latent", "stage1_source_resized.latent", "stage1_completed.latent",
+                     "final_output.latent"):
+        assert required in saved, (required, saved)
+    summary["diagnostics_files"] = [n for n in saved if "_x0" not in n]
+
+    # 10. Independent restart-stage schedule (restart_stage_steps).
+    restart = {}
+    starts, budgets = [], []
+    original_restart_sigmas = runtime.restart_stage_sigmas
+    original_budget = runtime.apply_refinement_step_budget
+
+    def recording_restart(model_, start_sigma, steps_, **k):
+        starts.append(float(start_sigma))
+        return original_restart_sigmas(model_, start_sigma, steps_, **k)
+
+    def recording_budget(*a, **k):
+        decision = original_budget(*a, **k)
+        budgets.append(decision)
+        return decision
+
+    def restart_arm(highres, final, n, **extra):
+        starts.clear()
+        budgets.clear()
+        runtime.restart_stage_sigmas = recording_restart
+        runtime.apply_refinement_step_budget = recording_budget
+        try:
+            return arm(highres, final, restart_stage_steps=n, **extra)
+        finally:
+            runtime.restart_stage_sigmas = original_restart_sigmas
+            runtime.apply_refinement_step_budget = original_budget
+
+    # 10a. Equal evaluations: 2-step PECE (3 evaluations) vs 3-step SA (3
+    #      evaluations) from the same restart sigma, on the same intermediate.
+    _, pece2, pece2_sources = restart_arm("sa_solver_pece", "sa_solver_pece", 2, **ladder)
+    pece2_start = list(starts)
+    _, sa3, sa3_sources = restart_arm("sa_solver_pece", "sa_solver", 3, **ladder)
+    assert pece2["24x28"] == sa3["24x28"] == 3, (pece2, sa3)
+    assert pece2["16x20"] == sa3["16x20"] == 4
+    assert torch.equal(pece2_sources[0], sa3_sources[0])
+    release_sigma = sigma8[full_release]
+    assert pece2_start == starts == [release_sigma], (pece2_start, starts, release_sigma)
+    restart["equal_evaluations"] = {"pece_2": pece2, "sa_3": sa3, "restart_sigma": release_sigma}
+    # The schedule-derived grid and a 2-interval independent grid agree to the
+    # resolution of ComfyUI's discretized sigma table.
+    independent = original_restart_sigmas(model, release_sigma, 2).tolist()
+    assert max(abs(a - b) for a, b in zip(independent, sigma8[full_release:])) < 5e-4, independent
+    # 10b. Adaptive restart: the selected restart sigma is preserved.
+    _, auto_counts, _ = restart_arm("sa_solver_pece", "sa_solver", 3, **retimed_extra)
+    decision = budgets[-1]
+    sigma4 = runtime.calculate_sigmas(model, "simple", 4, 1.0).tolist()
+    chosen = decision.retimed_sigmas[0] if decision.retimed_sigmas is not None else sigma4[decision.index]
+    assert starts == [chosen] and auto_counts["24x28"] == 3, (starts, chosen, auto_counts)
+    restart["adaptive"] = {"selected_sigma": chosen, "counts": auto_counts, "reason": decision.reason}
+    # 10c. Inactive without a restart stage, and rejected with band locks
+    #      before any model call.
+    plain, _ = run(sampler_name="sa_solver_pece", steps=8)
+    inactive, _ = run(sampler_name="sa_solver_pece", steps=8, restart_stage_steps=3)
+    assert same(plain, inactive)
+    calls.clear()
+    hook = base.diffusion_model.register_forward_pre_hook(lambda module, a: calls.append(1))
+    try:
+        with torch.inference_mode():
+            node.sample(model, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01, 0.0, 0.1,
+                        sampler_name="sa_solver_pece", restart_stage_steps=3, **ladder)
+    except ValueError as exc:
+        assert "restart_stage_steps requires" in str(exc), exc
+    else:
+        raise AssertionError("band locks accepted with restart_stage_steps")
+    finally:
+        hook.remove()
+    assert calls == []
+    # 10d. Spectrum forecasting on an independent grid.
+    if spectrum is not None:
+        reports = []
+        token = spectrum.reports.set(reports)
+        try:
+            run(selected, count=False, steps=12,
+                composition_lock_sigma=0.9, stage_megapixels="0.02", sampler_name="sa_solver_pece",
+                highres_sampler_name="sa_solver_pece", final_sampler_name="sa_solver", restart_stage_steps=8,
+                nag_enabled=True)
+        finally:
+            spectrum.reports.reset(token)
+        assert all(r["fallback"] is None for r in reports), reports
+        assert reports[-1]["outer_steps"] == 8 and reports[-1]["forecast"] > 0, reports[-1]
+        restart["spectrum_final"] = {k: reports[-1][k] for k in ("actual", "forecast", "outer_steps")}
+    summary["restart_stage_steps"] = restart
     print(json.dumps({"case": "highres_sampler", "summary": summary}, default=str))
     print("krea2 high-resolution sampler smoke: ok")
 

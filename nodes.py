@@ -591,6 +591,15 @@ class Krea2TurboFlowAlignedRegenerate:
                                "same_as_highres (default) uses the effective highres_sampler_name, exactly as "
                                "before. highres_sampler_name then applies only to the stages before the last. "
                                "Inactive in planner_final_upscale_only."}),
+                "restart_stage_steps": ("INT", {"default": 0, "min": 0, "max": 64,
+                    "tooltip": "0 (default): completed-latent restart stages (every trajectory stage after the "
+                               "first) use the planner schedule's sigmas below their restart sigma, exactly as "
+                               "before. N > 0: those stages take N intervals from the same restart sigma to 0, "
+                               "uniform in flow time (the simple scheduler's spacing), without raising the "
+                               "restart noise. The restart sigma, its noise and the adaptive restart policy are "
+                               "unchanged; the first trajectory stage keeps the planner-aligned schedule. "
+                               "Requires coarse_lock_strength and mid_lock_strength of 0. Inactive in other "
+                               "regeneration modes and without intermediate stages."}),
             },
         }
 
@@ -645,6 +654,7 @@ class Krea2TurboFlowAlignedRegenerate:
         nag_sigma_end=0.0,
         highres_sampler_name="same_as_planner",
         final_sampler_name="same_as_highres",
+        restart_stage_steps=0,
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
@@ -725,6 +735,9 @@ class Krea2TurboFlowAlignedRegenerate:
                 f"Unsupported Krea 2 final sampler {final_sampler_name!r}; supported: "
                 f"same_as_highres, {', '.join(krea2_sampler_names())}"
             )
+        if (isinstance(restart_stage_steps, bool) or not isinstance(restart_stage_steps, int)
+                or not 0 <= restart_stage_steps <= 64):
+            raise ValueError("restart_stage_steps must be an integer between 0 and 64")
         inherit_highres = highres_sampler_name == "same_as_planner"
         effective_highres = sampler_name if inherit_highres else highres_sampler_name
         inherit_final = final_sampler_name == "same_as_highres"
@@ -954,6 +967,7 @@ class Krea2TurboFlowAlignedRegenerate:
                                                 "highres_sampler_options": highres_options}),
                 **({} if inherit_final else {"final_sampler_name": effective_final,
                                               "final_sampler_options": final_options}),
+                **({"restart_stage_steps": int(restart_stage_steps)} if restart_stage_steps else {}),
             )
         _report_krea2_nag(nag_request)
         output, denoised_output = result.output, result.denoised_output
