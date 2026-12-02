@@ -2453,7 +2453,7 @@ def run_scale_locked_ksampler(
     inherited = highres_sampler_name is None
     if inherited:
         highres_sampler_name, highres_sampler_options = sampler_name, sampler_options
-    _LOGGER.info("Krea 2 samplers: planner=%s high_resolution=%s (%s)", sampler_name,
+    _LOGGER.info("Scale-Locked samplers: planner=%s high_resolution=%s (%s)", sampler_name,
                  highres_sampler_name, "inherited from planner" if inherited else "explicit")
     if latent_upscale_method not in LATENT_UPSCALE_METHODS:
         raise ValueError(f"latent_upscale_method must be one of {', '.join(LATENT_UPSCALE_METHODS)}")
@@ -2723,7 +2723,7 @@ def run_scale_locked_ksampler(
         stage_shapes=(tuple(runtime.highres_noise.shape),), stage_index=0,
         seed=planner_seed, start_step=0, sigmas=sigmas, noise_like=runtime.highres_noise,
     )
-    _LOGGER.info("Krea 2 high-resolution pass %sx%s: sampler=%s steps=%d",
+    _LOGGER.info("Scale-Locked high-resolution pass %sx%s: sampler=%s steps=%d",
                  highres_latent["samples"].shape[-1] * 8, highres_latent["samples"].shape[-2] * 8,
                  highres_sampler_name, len(sigmas) - 1)
     # The closed-form lock handoff is exact only for the flow-matching Euler update.

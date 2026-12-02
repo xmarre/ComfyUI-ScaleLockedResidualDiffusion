@@ -340,7 +340,9 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     nag_keys = ["nag_enabled", "nag_scale", "nag_tau", "nag_alpha", "nag_stage_scope",
                 "nag_sigma_start", "nag_sigma_end"]
     # Appended after every pre-existing widget: saved widget order is unchanged.
-    assert optional[-len(nag_keys):] == nag_keys and optional[-len(nag_keys) - 1] == "patch_lattice_correction"
+    # Appended after every earlier widget; later additions follow them.
+    start = optional.index("patch_lattice_correction") + 1
+    assert optional[start:start + len(nag_keys)] == nag_keys, optional
     assert node.INPUT_TYPES()["optional"]["nag_enabled"][1]["default"] is False
     g = torch.Generator().manual_seed(11)
     positive = [[torch.randn(1, 3, 32, generator=g), {}]]

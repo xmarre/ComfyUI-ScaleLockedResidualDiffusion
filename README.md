@@ -117,7 +117,10 @@ runtime and does not load weights independently.
   history. SA-Solver and ER-SDE can inject stochastic noise; SA-Solver PECE
   additionally evaluates the corrected state at the same sigma after the
   predictor callback (except steps without a native correction).
-  The same selected solver runs the planner and target passes.
+  `sampler_name` runs the planner. `highres_sampler_name` (appended last,
+  default `same_as_planner`) selects the solver for every higher-resolution
+  pass independently; the default keeps the previous single-solver behavior
+  exactly. See [Independent high-resolution sampler](docs/krea2-highres-sampler.md).
   - **Locked steps cost no target-resolution model evaluations with any
     solver.** Euler reaches the composition-lock release in closed form.
     The other solvers integrate the locked steps with their own native

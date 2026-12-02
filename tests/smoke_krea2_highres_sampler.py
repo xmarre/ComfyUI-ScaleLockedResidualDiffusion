@@ -1,0 +1,174 @@
+"""Independent planner / high-resolution sampler selection with real ComfyUI (CPU).
+
+Uses a tiny random native Krea 2 model. Checks inheritance parity, per-pass
+model-evaluation counts, planner isolation, retimed and other regeneration
+modes, Spectrum and NAG. These are execution checks; they do not establish
+image quality or production GPU timing.
+"""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import smoke_krea2_nag as harness  # noqa: E402  (shared tiny-model setup)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--comfy-root", type=Path, required=True)
+    parser.add_argument("--spectrum-root", type=Path)
+    args = parser.parse_args()
+    torch, comfy, base, model, package, package_name, spectrum = harness.setup(args)
+    node = package.NODE_CLASS_MAPPINGS["Krea2TurboFlowAlignedRegenerate"]()
+    g = torch.Generator().manual_seed(23)
+    positive = [[torch.randn(1, 3, 32, generator=g), {}]]
+    negative = [[torch.randn(1, 5, 32, generator=g), {}]]
+    calls = []
+
+    def run(selected=model, latent=(1, 4, 24, 28), count=True, **kwargs):
+        calls.clear()
+        hook = base.diffusion_model.register_forward_pre_hook(
+            lambda module, a: calls.append(tuple(a[0].shape[-2:]))) if count else None
+        try:
+            with torch.inference_mode():
+                result = node.sample(selected, positive, negative, {"samples": torch.zeros(*latent)},
+                                     42, .01, 0.0, 0.0, **kwargs)
+        finally:
+            if hook is not None:
+                hook.remove()
+        counts = {f"{h}x{w}": calls.count((h, w)) for h, w in dict.fromkeys(calls)}
+        return result, counts
+
+    def same(a, b):
+        return all(torch.equal(x["samples"], y["samples"]) for x, y in zip(a, b))
+
+    summary = {}
+    ladder = dict(steps=8, stage_megapixels="0.02")
+
+    # 1. Inheritance: no widget, same_as_planner and the identical explicit
+    #    sampler run the same computation.
+    for name in ("euler", "sa_solver_pece", "er_sde", "dpmpp_2m"):
+        for extra in (ladder, dict(steps=8)):
+            legacy, legacy_counts = run(sampler_name=name, **extra)
+            inherited, inherited_counts = run(sampler_name=name, highres_sampler_name="same_as_planner", **extra)
+            explicit, explicit_counts = run(sampler_name=name, highres_sampler_name=name, **extra)
+            assert same(legacy, inherited) and same(legacy, explicit), name
+            assert legacy_counts == inherited_counts == explicit_counts, name
+    summary["inheritance_parity"] = "bitwise for euler, sa_solver_pece, er_sde, dpmpp_2m (ladder and single stage)"
+
+    # 2. PECE planner with plain SA-Solver high-resolution passes.
+    pece, pece_counts = run(sampler_name="sa_solver_pece", **ladder)
+    plain, plain_counts = run(sampler_name="sa_solver", **ladder)
+    mixed, mixed_counts = run(sampler_name="sa_solver_pece", highres_sampler_name="sa_solver", **ladder)
+    # The planner keeps its PECE evaluations and its exact result.
+    assert mixed_counts["12x14"] == pece_counts["12x14"] > plain_counts["12x14"], (pece_counts, mixed_counts)
+    assert torch.equal(mixed[1]["samples"], pece[1]["samples"])
+    # Every high-resolution pass evaluates the model as plain SA-Solver does.
+    for shape in ("16x20", "24x28"):
+        assert mixed_counts[shape] == plain_counts[shape] < pece_counts[shape], (shape, pece_counts, mixed_counts)
+    assert not same(mixed, pece)
+    summary["pece_planner_sa_highres"] = {"pece": pece_counts, "sa_solver": plain_counts, "mixed": mixed_counts}
+
+    # 3. The two-step restart stage: plain SA-Solver 2 evaluations, PECE 3.
+    assert pece_counts["24x28"] == 3 and mixed_counts["24x28"] == 2, (pece_counts, mixed_counts)
+    # One-step suffix (only one interval after release): one evaluation either way.
+    one_pece, one_pece_counts = run(sampler_name="sa_solver_pece", steps=6, composition_lock_sigma=0.6,
+                                    stage_megapixels="0.02")
+    one_mixed, one_mixed_counts = run(sampler_name="sa_solver_pece", highres_sampler_name="sa_solver", steps=6,
+                                      composition_lock_sigma=0.6, stage_megapixels="0.02")
+    assert one_pece_counts["24x28"] == one_mixed_counts["24x28"] == 1, (one_pece_counts, one_mixed_counts)
+    summary["one_step_suffix"] = {"pece": one_pece_counts, "mixed": one_mixed_counts}
+
+    # 4. Other combinations, single and multi-stage, are deterministic and
+    #    never change the planner result.
+    planners = {}
+    for planner, highres in (("sa_solver", "sa_solver_pece"), ("euler", "er_sde"), ("er_sde", "sa_solver"),
+                             ("sa_solver_pece", "euler"), ("euler", "dpmpp_2m"), ("dpmpp_2m", "sa_solver")):
+        for extra in (ladder, dict(steps=8)):
+            first, counts = run(sampler_name=planner, highres_sampler_name=highres, **extra)
+            again, _ = run(sampler_name=planner, highres_sampler_name=highres, **extra)
+            assert same(first, again), (planner, highres)
+            assert all(torch.isfinite(x["samples"]).all() for x in first)
+            reference = planners.setdefault((planner, tuple(extra)), run(sampler_name=planner, **extra)[0][1])
+            assert torch.equal(first[1]["samples"], reference["samples"]), (planner, highres)
+    summary["combinations"] = "deterministic; planner output independent of the high-resolution sampler"
+
+    # 5. Regeneration modes: retimed restarts, img2img, native refine, progressive.
+    retimed_pece, retimed_pece_counts = run(sampler_name="sa_solver_pece", steps=4, composition_lock_sigma=0.8,
+                                            regeneration_mode="trajectory_auto_native",
+                                            stage_planning="auto_two_passes")
+    retimed_mixed, retimed_mixed_counts = run(sampler_name="sa_solver_pece", highres_sampler_name="sa_solver",
+                                              steps=4, composition_lock_sigma=0.8,
+                                              regeneration_mode="trajectory_auto_native",
+                                              stage_planning="auto_two_passes")
+    assert retimed_mixed_counts["24x28"] == 2 and retimed_pece_counts["24x28"] == 3, (
+        retimed_pece_counts, retimed_mixed_counts)
+    summary["retimed"] = {"pece": retimed_pece_counts, "mixed": retimed_mixed_counts}
+    for label, extra in (
+            ("img2img", dict(steps=8, regeneration_mode="planner_final_img2img", img2img_start_sigma=0.6,
+                             stage_megapixels="0.02")),
+            ("native_refine", dict(steps=8, regeneration_mode="planner_final_native_refine",
+                                   img2img_start_sigma=0.6, latent_upscale_method="sesqui_wan21")),
+            ("progressive", dict(steps=8, regeneration_mode="spectral_progressive",
+                                 progressive_transition_sigmas="0.8, 0.6", stage_megapixels="0.02")),
+    ):
+        pece_mode, pece_mode_counts = run(sampler_name="sa_solver_pece", **extra)
+        mixed_mode, mixed_mode_counts = run(sampler_name="sa_solver_pece", highres_sampler_name="sa_solver", **extra)
+        assert mixed_mode_counts["12x14"] == pece_mode_counts["12x14"], label
+        assert sum(mixed_mode_counts.values()) < sum(pece_mode_counts.values()), (label, mixed_mode_counts)
+        assert torch.equal(mixed_mode[1]["samples"], pece_mode[1]["samples"]), label
+        summary[label] = {"pece": pece_mode_counts, "mixed": mixed_mode_counts}
+
+    # 6. NAG: every pass guided, with the selected sampler's evaluation count.
+    nodes_module = sys.modules[package_name + ".nodes"]
+    requests = []
+    original = nodes_module._report_krea2_nag
+    nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+    try:
+        _, nag_counts = run(sampler_name="sa_solver_pece", highres_sampler_name="sa_solver", nag_enabled=True, **ladder)
+    finally:
+        nodes_module._report_krea2_nag = original
+    stages = [(o.stage, o.stats.forwards, o.stats.active_forwards) for o in requests[-1].owners]
+    assert [s[1] for s in stages] == [nag_counts[k] for k in ("12x14", "16x20", "24x28")], (stages, nag_counts)
+    assert nag_counts == mixed_counts and all(s[1] == s[2] for s in stages)
+    summary["nag"] = stages
+
+    # 7. Spectrum: PECE corrections only in the planner, forecasts still served.
+    if spectrum is not None:
+        selected = spectrum.apply().apply(model, preset="turbo")[0]
+        for label, kwargs in (("pece_planner_sa_highres", dict(sampler_name="sa_solver_pece",
+                                                               highres_sampler_name="sa_solver")),
+                              ("sa_planner_pece_highres", dict(sampler_name="sa_solver",
+                                                               highres_sampler_name="sa_solver_pece"))):
+            reports = []
+            token = spectrum.reports.set(reports)
+            try:
+                run(selected, count=False, steps=12, stage_megapixels="0.02", **kwargs)
+            finally:
+                spectrum.reports.reset(token)
+            assert [r["stage"] for r in reports] == ["planner", "highres", "highres"], reports
+            assert all(r["fallback"] is None for r in reports), reports
+            corrections = [r["pece_corrector_calls"] for r in reports]
+            planner_pece = kwargs["sampler_name"] == "sa_solver_pece"
+            assert (corrections[0] > 0) == planner_pece and all((c > 0) != planner_pece for c in corrections[1:]), (
+                label, corrections)
+            assert reports[0]["forecast"] > 0, reports[0]
+            summary["spectrum_" + label] = [{k: r[k] for k in ("stage", "actual", "forecast", "pece_corrector_calls")}
+                                            for r in reports]
+
+    # 8. Invalid selections fail before any model call.
+    for value in ("sa_solver_pecee", "", None):
+        try:
+            run(highres_sampler_name=value, **ladder)
+        except ValueError as exc:
+            assert "high-resolution sampler" in str(exc)
+        else:
+            raise AssertionError(f"accepted {value!r}")
+        assert calls == []
+    print(json.dumps({"case": "highres_sampler", "summary": summary}, default=str))
+    print("krea2 high-resolution sampler smoke: ok")
+
+
+if __name__ == "__main__":
+    main()
