@@ -134,6 +134,37 @@ def main():
     assert nag_counts == mixed_counts and all(s[1] == s[2] for s in stages)
     summary["nag"] = stages
 
+    # 6b. NAG refinement-only full-lock preflight uses the refinement sampler's
+    #     effective sigmas. One step: Euler evaluates sigma 1.0, SNR solvers
+    #     their offset first sigma. A lock threshold between the two locks the
+    #     Euler refinement step and releases the SA-Solver one.
+    runtime = sys.modules[package_name + ".slrd_runtime"]
+    raw = runtime.calculate_sigmas(model, "simple", 1, 1.0).double()
+    snr_first = float(runtime.effective_er_sde_sigmas(raw, model)[0])
+    assert snr_first < float(raw[0]), (snr_first, raw)
+    boundary = 0.5 * (snr_first + float(raw[0]))
+    one_step = dict(steps=1, composition_lock_sigma=boundary, nag_enabled=True, nag_stage_scope="refinement_only")
+    requests.clear()
+    nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+    try:
+        # Euler planner -> SA-Solver refinement: released, guided.
+        _, boundary_counts = run(sampler_name="euler", highres_sampler_name="sa_solver", **one_step)
+    finally:
+        nodes_module._report_krea2_nag = original
+    highres = [o for o in requests[-1].owners if o.stage == "highres"]
+    assert boundary_counts.get("24x28") == 1 and highres and highres[0].stats.active_forwards == 1, (
+        boundary_counts, [(o.stage, o.stats.forwards, o.stats.active_forwards) for o in requests[-1].owners])
+    # SA-Solver planner -> Euler refinement: fully locked, rejected before sampling.
+    try:
+        run(sampler_name="sa_solver", highres_sampler_name="euler", **one_step)
+    except ValueError as exc:
+        assert "fully locks every target step" in str(exc), exc
+    else:
+        raise AssertionError("fully locked Euler refinement accepted")
+    assert calls == []
+    summary["nag_full_lock_boundary"] = {"snr_first_sigma": snr_first, "lock": boundary,
+                                         "euler_to_sa": boundary_counts, "sa_to_euler": "rejected"}
+
     # 7. Spectrum: PECE corrections only in the planner, forecasts still served.
     if spectrum is not None:
         selected = spectrum.apply().apply(model, preset="turbo")[0]
@@ -156,6 +187,63 @@ def main():
             assert reports[0]["forecast"] > 0, reports[0]
             summary["spectrum_" + label] = [{k: r[k] for k in ("stage", "actual", "forecast", "pece_corrector_calls")}
                                             for r in reports]
+
+        # 7b. Spectrum and NAG together, with independent samplers. The two
+        #     native-only switches are scoped independently:
+        #     sa_planner_spectrum_forecasts=False -> the planner only;
+        #     sa_spectrum_forecasts=False -> every SA-Solver pass, whichever stage.
+        sa = {"sa_solver", "sa_solver_pece"}
+        cases = []
+        for planner, highres in (("sa_solver_pece", "euler"), ("euler", "sa_solver"),
+                                 ("sa_solver_pece", "sa_solver"), ("euler", "dpmpp_2m")):
+            for switches in ({}, {"sa_planner_spectrum_forecasts": False}, {"sa_spectrum_forecasts": False}):
+                if "sa_planner_spectrum_forecasts" in switches and planner not in sa:
+                    continue  # SA-Solver option; a non-SA planner has no SA options
+                if "sa_spectrum_forecasts" in switches and not ({planner, highres} & sa):
+                    continue
+                cases.append((planner, highres, switches))
+        combined = {}
+        for planner, highres, switches in cases:
+            reports, requests = [], []
+            token = spectrum.reports.set(reports)
+            nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+            try:
+                # Uncounted: a forward hook on the transformer fails Spectrum's
+                # native model contract check.
+                run(selected, count=False, steps=12, stage_megapixels="0.02", sampler_name=planner,
+                    highres_sampler_name=highres, nag_enabled=True, **switches)
+            finally:
+                nodes_module._report_krea2_nag = original
+                spectrum.reports.reset(token)
+            label = f"{planner}->{highres}" + "".join(f" {k}=0" for k in switches)
+            assert [r["stage"] for r in reports] == ["planner", "highres", "highres"], (label, reports)
+            assert all(r["fallback"] is None for r in reports), (label, reports)
+            names = [planner, highres, highres]
+            expected_native = [
+                (name in sa and switches.get("sa_spectrum_forecasts") is False)
+                or (i == 0 and switches.get("sa_planner_spectrum_forecasts") is False)
+                for i, name in enumerate(names)
+            ]
+            assert [bool(r["native_only"]) for r in reports] == expected_native, (label, reports)
+            for r, name, native in zip(reports, names, expected_native):
+                assert (r["pece_corrector_calls"] > 0) == (name == "sa_solver_pece"), (label, r)
+                if native:
+                    assert r["forecast"] == 0, (label, r)
+            assert all(r["nag"]["qualified"] for r in reports), (label, reports)
+            # Per-stage accounting: Spectrum's actual transformer forwards are the
+            # NAG owner's guided forwards; NAG-conditioned forecasts replace the
+            # rest; PECE corrections are always actual forwards.
+            owners = requests[-1].owners
+            assert [o.stage for o in owners] == ["planner", "highres", "highres"], label
+            for r, o in zip(reports, owners):
+                assert r["actual"] == o.stats.forwards == o.stats.active_forwards == r["nag"]["nag_actual"], (
+                    label, r, o.stats.forwards, o.stats.active_forwards)
+                assert r["nag"]["nag_forecast"] == r["forecast"], (label, r)
+                assert r["actual"] >= r["pece_corrector_calls"], (label, r)
+            assert reports[0]["forecast"] > 0 or expected_native[0], (label, reports[0])
+            combined[label] = [{k: r[k] for k in ("stage", "actual", "forecast", "pece_corrector_calls",
+                                                  "native_only")} for r in reports]
+        summary["spectrum_nag_independent"] = combined
 
     # 8. Invalid selections fail before any model call.
     for value in ("sa_solver_pecee", "", None):

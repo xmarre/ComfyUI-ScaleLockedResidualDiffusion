@@ -227,7 +227,7 @@ PATCH_LATTICE_CORRECTIONS = ("off", "final_latent")
 
 
 def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name, schedule, regeneration_mode,
-                       stage_hw=(), composition_lock_sigma=None):
+                       stage_hw=(), composition_lock_sigma=None, refinement_sampler_name=None):
     """Validate an enabled NAG configuration before any sampling work.
 
     Only configurations that are conclusively ineffective are rejected here.
@@ -250,7 +250,11 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
             "no refinement model evaluations; choose all or planner_only"
         )
     raw = torch.tensor(schedule, dtype=torch.float64)
+    # Planner sigmas follow the planner solver; the refinement pass evaluates
+    # the sigmas of its own solver (SNR solvers offset the first flow sigma).
     effective = effective_er_sde_sigmas(raw, model) if sampler_name in SNR_SOLVER_NAMES else raw
+    refinement_sampler = sampler_name if refinement_sampler_name is None else refinement_sampler_name
+    refinement = effective_er_sde_sigmas(raw, model) if refinement_sampler in SNR_SOLVER_NAMES else raw
     scope = settings.stage_scope
     # The planner (and the first spectral-progressive segment, a prefix of the
     # same schedule) evaluates only these sigmas, so a planner-only window
@@ -268,7 +272,7 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
             )
     trajectory = regeneration_mode in ("trajectory", "trajectory_auto", "trajectory_auto_native")
     if (scope == "refinement_only" and trajectory and not stage_hw and composition_lock_sigma is not None
-            and full_lock_prefix_length(effective.tolist(), float(composition_lock_sigma)) >= len(schedule) - 1):
+            and full_lock_prefix_length(refinement.tolist(), float(composition_lock_sigma)) >= len(schedule) - 1):
         # Every target step is fully composition-locked: its prediction is the
         # planner's, whether the target model is skipped or (with a latent
         # noise mask) evaluated and then discarded.
@@ -574,8 +578,9 @@ class Krea2TurboFlowAlignedRegenerate:
                                "refinements, and spectral-progressive segments after the first). same_as_planner "
                                "(default) uses sampler_name, exactly as before. Each pass starts a fresh native "
                                "solver; no solver history crosses resolutions. Solver steps are not model "
-                               "evaluations: SA-Solver PECE re-evaluates the corrected state after the first step "
-                               "(a 2-step pass costs 3 model evaluations, plain sa_solver 2). The sa_*, er_sde_* "
+                               "evaluations: with sa_corrector_order > 0, SA-Solver PECE re-evaluates the corrected "
+                               "state on every step after the first (a fresh n-step pass costs 2n-1 model "
+                               "evaluations, plain sa_solver n; composition-locked steps cost none). The sa_*, er_sde_* "
                                "widgets configure whichever pass uses that solver."}),
             },
         }
@@ -884,7 +889,7 @@ class Krea2TurboFlowAlignedRegenerate:
         nag_settings = _prepare_krea2_nag(
             nag_settings, model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
             schedule=schedule, regeneration_mode=regeneration_mode, stage_hw=tuple(stage_hw),
-            composition_lock_sigma=composition_lock_sigma,
+            composition_lock_sigma=composition_lock_sigma, refinement_sampler_name=effective_highres,
         )
         # Keep the opt-in out of ComfyUI sampler.extra_options and scope it to
         # this invocation. No numerical solver implementation is replaced.
