@@ -393,7 +393,7 @@ def test_native_spectrum_scopes_preserve_sa_only_and_planner_all_sampler_separat
     functions = [
         n for n in source.body
         if isinstance(n, ast.FunctionDef)
-        and n.name in ("_spectrum_force_native_vars", "sa_native_only_scope")
+        and n.name in ("_spectrum_runtime_modules", "_spectrum_force_native_vars", "sa_native_only_scope")
     ]
     assert len(functions) == 2
     env = {
@@ -433,7 +433,7 @@ def test_planner_native_scope_rejects_stale_spectrum_runtime(monkeypatch):
     source = ast.parse((ROOT / "slrd_runtime.py").read_text())
     functions = [
         n for n in source.body if isinstance(n, ast.FunctionDef)
-        and n.name in ("_spectrum_force_native_vars", "sa_native_only_scope")
+        and n.name in ("_spectrum_runtime_modules", "_spectrum_force_native_vars", "sa_native_only_scope")
     ]
     env = {
         "contextvars": contextvars, "sys": sys,

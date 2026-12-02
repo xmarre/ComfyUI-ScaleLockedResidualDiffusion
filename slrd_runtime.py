@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import contextvars
 import copy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import logging
 import math
 import sys
 import time
 import types
 from dataclasses import asdict, dataclass
+from functools import wraps
 from typing import Any, Optional
 
 import torch
@@ -71,27 +72,44 @@ _SPECTRUM_RUNTIME = "comfyui_spectrum_krea2.runtime"
 _SPECTRUM_STAGE_OPTION = "spectrum_krea2_stage"
 
 
-def _spectrum_force_native_vars(*, all_samplers: bool = False) -> list:
-    """Locate the actual loaded Spectrum runtime's selected native-only flag.
+def _spectrum_runtime_modules():
+    # ComfyUI imports custom nodes under path-derived module names.
+    return [module for name, module in list(sys.modules.items()) if module is not None
+            and (name == _SPECTRUM_RUNTIME or name.endswith("." + _SPECTRUM_RUNTIME))]
 
-    ComfyUI loads custom nodes under path-derived module names. Importing the
-    bare package may create a second runtime whose flag the sampler never reads.
-    SA-only and planner-all-sampler overrides must remain independent.
-    """
+
+def _spectrum_force_native_vars(*, all_samplers: bool = False) -> list:
+    """Locate the selected flag on the actual loaded Spectrum runtime."""
     selected = "FORCE_NATIVE_ALL_SAMPLERS" if all_samplers else "FORCE_NATIVE"
     found = []
-    for name, module in list(sys.modules.items()):
-        if module is None or not (name == _SPECTRUM_RUNTIME or name.endswith("." + _SPECTRUM_RUNTIME)):
-            continue
+    for module in _spectrum_runtime_modules():
         var = getattr(module, selected, None)
         if all_samplers and not isinstance(var, contextvars.ContextVar):
             raise RuntimeError(
                 "Planner-native Spectrum control requires a Spectrum Krea 2 "
                 "runtime with FORCE_NATIVE_ALL_SAMPLERS support (v0.2.0 or later)"
             )
-        if isinstance(var, contextvars.ContextVar) and all(var is not v for v in found):
+        if isinstance(var, contextvars.ContextVar) and var not in found:
             found.append(var)
     return found
+
+
+@contextmanager
+def _diagnostic_spectrum_scope():
+    """Give extra sampling calls their own sessions and report sink."""
+    reports = []
+    values = {}
+    for module in _spectrum_runtime_modules():
+        for name, value in (("CURRENT", None), ("REPORTS", reports)):
+            var = getattr(module, name, None)
+            if isinstance(var, contextvars.ContextVar):
+                values[var] = value
+    tokens = [(var, var.set(value)) for var, value in values.items()]
+    try:
+        yield reports
+    finally:
+        for var, token in reversed(tokens):
+            var.reset(token)
 
 
 @contextmanager
@@ -1235,7 +1253,7 @@ def _record_fully_locked_diagnostics(diagnostics, runtime, sigmas, completed) ->
         noise_scale = float(getattr(_model_sampling_obj(runtime.model), "noise_scale", 1.0))
         x = sigma0 * noise_scale * runtime.highres_noise.to(initial) + (1.0 - sigma0) * initial
         x0 = resize_4d_tensor(runtime.anchors_x0[0].to(device=initial.device, dtype=torch.float32), hw)
-    observe(0, x0, x, len(sigmas) - 1)
+    observe(0, x0, x, len(sigmas) - 1, provenance="planner_substitution")
     diagnostics.save_completed(0, completed, final=True)
 
 
@@ -1279,31 +1297,30 @@ def sample_with_runtime(
 
     x0_output = {}
     callback = make_preview_callback(runtime.model, len(sigmas) - 1, x0_output)
+    observer = nullcontext()
     if diagnostics is not None:
         diagnostics.set_planner(runtime.lowres_out["samples"])
-        noise_mask = runtime.highres_latent.get("noise_mask", None)
-        callback = diagnostics.wrap(
-            callback, stage=0, stage_hw=tuple(latent_samples.shape[-2:]), sigmas=sigmas,
-            noise=runtime.highres_noise, source=runtime.lowres_out["samples"], lock_sigma=config.full_lock_sigma,
-            # A latent noise mask makes the sampler non-affine in the noise; no decomposition.
-            noise_parts=(None if isinstance(noise_mask, torch.Tensor)
-                         else _noise_only_replay(runtime.model, sampler, sigmas, runtime.highres_noise,
-                                                 runtime.noise_seed)),
+        masked = isinstance(runtime.highres_latent.get("noise_mask"), torch.Tensor)
+        observer = diagnostics.capture_evaluations(
+            guider, sampler=sampler, stage=0, stage_hw=tuple(latent_samples.shape[-2:]), sigmas=sigmas,
+            noise=runtime.highres_noise, seed=runtime.noise_seed, source=runtime.lowres_out["samples"],
+            lock_sigma=config.full_lock_sigma, replay_noise=not masked,
         )
     noise_mask = runtime.highres_latent.get("noise_mask", None)
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
 
     try:
-        samples = guider.sample(
-            runtime.highres_noise,
-            latent_samples,
-            sampler,
-            sigmas,
-            denoise_mask=noise_mask,
-            callback=callback,
-            disable_pbar=disable_pbar,
-            seed=runtime.noise_seed,
-        )
+        with observer:
+            samples = guider.sample(
+                runtime.highres_noise,
+                latent_samples,
+                sampler,
+                sigmas,
+                denoise_mask=noise_mask,
+                callback=callback,
+                disable_pbar=disable_pbar,
+                seed=runtime.noise_seed,
+            )
     finally:
         if restore_after:
             restore_original_predict_noise(guider)
@@ -1787,70 +1804,50 @@ def _run_resolution_ladder(
         guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
         if retimed is None:
             apply_scale_lock_to_guider(guider, stage_runtime, config, skip_locked_model_calls=True)
-        if diagnostics is not None and diagnostics.save:
-            # Outermost wrapper: sees every prediction request, including
-            # composition-locked ones answered by planner predictions and
-            # SA-Solver PECE corrected-state re-evaluations.
-            diagnostics.capture_evaluations(
-                guider, stage=index,
-                lock_sigma=config.full_lock_sigma if finished is None else None,
-                last_locked_sigma=(sigma_values[release - 1] if finished is None and not euler else None),
-            )
         stage_x0: dict = {}
         callback = make_preview_callback(model, len(stage_sigmas) - 1, stage_x0)
-        release_capture: dict = {}
+        observer = nullcontext()
         if diagnostics is not None:
-            stage_noise_parts = _noise_only_replay(model, sampler, stage_sigmas, stage_noise, seed)
-            callback = diagnostics.wrap(
-                callback, stage=index, stage_hw=hw,
-                sigmas=(effective_er_sde_sigmas(stage_sigmas, model) if stage_sampler_name in SNR_SOLVER_NAMES
-                        else stage_sigmas),
-                noise=stage_noise, source=lowres_out["samples"] if finished is None else finished,
-                lock_sigma=config.full_lock_sigma,
-                enlarged_source=None if finished is None else start_latent,
-                completed_source=finished,
-                noise_parts=stage_noise_parts,
+            observer = diagnostics.capture_evaluations(
+                guider, sampler=sampler, stage=index, stage_hw=hw, sigmas=stage_sigmas,
+                noise=stage_noise, seed=seed, source=lowres_out["samples"] if finished is None else finished,
+                lock_sigma=config.full_lock_sigma if finished is None else None,
+                last_locked_step=release - 1 if finished is None and not euler else None,
+                enlarged_source=None if finished is None else start_latent, completed_source=finished,
+                release_step=(0 if euler else release) if diagnostics.compare_first_handoff and index == 0 else None,
             )
-            if diagnostics.compare_first_handoff and finished is None and stage_noise_parts is not None:
-                # The release step of the first stage: Euler reaches it in
-                # closed form and starts there; other solvers integrate to it.
-                release_step = 0 if euler else release
-                observed = callback
-
-                def callback(step, x0, x, total_steps, _observed=observed, _step=release_step):
-                    if step == _step:
-                        release_capture["state"] = x.detach().clone()
-                        release_capture["step"] = _step
-                    return _observed(step, x0, x, total_steps)
-                release_capture["noise_part"] = stage_noise_parts.get(release_step)
         try:
             call_start = clock.mark()
-            finished = guider.sample(
-                stage_noise,
-                start_latent,
-                sampler,
-                stage_sigmas,
-                denoise_mask=None,
-                callback=callback,
-                disable_pbar=disable_pbar,
-                seed=seed,
-            )
+            with observer as capture:
+                finished = guider.sample(
+                    stage_noise,
+                    start_latent,
+                    sampler,
+                    stage_sigmas,
+                    denoise_mask=None,
+                    callback=callback,
+                    disable_pbar=disable_pbar,
+                    seed=seed,
+                )
             call_end = clock.mark()
         finally:
             restore_original_predict_noise(guider)
         if diagnostics is not None:
             diagnostics.save_completed(index, finished, final=final)
-            if "state" in release_capture and release_capture.get("noise_part") is not None:
+            if diagnostics.compare_first_handoff and index == 0:
+                release_step = 0 if euler else release
+                if "state" not in capture:
+                    raise RuntimeError("First-handoff diagnostics did not capture the release predictor state")
                 run_first_handoff_experiment(
                     diagnostics, model=model, positive=positive, negative=negative, cfg=cfg,
                     sampler_name=stage_sampler_name, sampler_options=stage_sampler_options,
-                    released_sigmas=stage_sigmas[release_capture["step"]:],
-                    release_state=release_capture["state"], noise_part=release_capture["noise_part"],
+                    stage_sigmas=stage_sigmas, release_step=release_step,
+                    release_state=capture["state"], noise_part=capture["noise_part"],
                     planner=lowres_out["samples"], hw=hw, reference=finished,
                     low_shape=tuple(lowres_noise.shape), stage_shapes=shapes, stochastic_seed=stochastic_seed,
-                    start_step=release, seed=seed, noise_like=stage_noise,
+                    start_step=release, seed=seed, noise_like=stage_noise, start_latent=start_latent,
+                    production_forecasts=capture["forecast_requests"],
                 )
-            release_capture.clear()
         clock.report(f"stage {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} "
                      f"({'final' if final else 'intermediate'}) sampler={stage_sampler_name}",
                      stage_start_time, call_start, call_end)
@@ -1932,60 +1929,60 @@ def img2img_refinement_sigmas(sigmas: torch.Tensor, start_sigma: float) -> tuple
     return index, tail
 
 
-def _sample_from_exact_state(guider, sampler, sigmas: torch.Tensor, state: torch.Tensor, noise_scale: float,
-                             seed, capture: Optional[dict] = None) -> torch.Tensor:
-    """Run a native sampler call whose first state is ``state`` (internal space).
+def _sample_from_exact_state(guider, sampler, sigmas, state, *, model_sigmas, stage_noise, start_latent, seed):
+    """Replace the native loop's initial state after ComfyUI prepares conditioning."""
+    sampler = copy.copy(sampler)
+    integrate = sampler.sampler_function
 
-    With a zero latent, ComfyUI's flow noise scaling turns the noise argument
-    into ``sigma_0 * noise_scale * noise``; passing ``state / (sigma_0 *
-    noise_scale)`` reproduces ``state`` up to rounding. No other noise is
-    added and no interval is repeated. ``capture`` receives the state and
-    prediction of the first step.
-    """
-    sigma0 = float(sigmas[0])
-    noise = state.to(torch.float32) / (sigma0 * noise_scale)
+    @wraps(integrate)
+    def integrate_from_state(model, x, sigmas, *, extra_args, **kwargs):
+        options = extra_args["model_options"]
+        transformer_options = {**options["transformer_options"], "sample_sigmas": model_sigmas.to(sigmas.device)}
+        return integrate(model, state.to(x, copy=True), sigmas, **kwargs, extra_args={
+            **extra_args, "model_options": {**options, "transformer_options": transformer_options},
+        })
 
-    def callback(step, x0, x, total_steps):
-        if capture is not None and step == 0:
-            capture["state"] = x.detach().clone()
-            capture["prediction"] = x0.detach().clone()
-    return guider.sample(noise, torch.zeros_like(noise), sampler, sigmas, denoise_mask=None, callback=callback,
-                         disable_pbar=True, seed=seed)
+    sampler.sampler_function = integrate_from_state
+    capture = {"requests": 0}
+    predict = guider.outer_predict_noise
+
+    def observe(x, timestep, **kwargs):
+        first = capture["requests"] == 0
+        if first:
+            capture["state"] = x.detach().to(device="cpu", copy=True)
+        capture["requests"] += 1
+        prediction = predict(x, timestep, **kwargs)
+        if first:
+            capture["prediction"] = prediction.detach().to(device="cpu", copy=True)
+        return prediction
+
+    guider.outer_predict_noise = observe
+    try:
+        output = guider.sample(stage_noise, start_latent, sampler, sigmas, disable_pbar=True, seed=seed)
+    finally:
+        guider.outer_predict_noise = predict
+    return output, capture
+
+
+def _spectrum_evaluation_counts(reports):
+    return {f"spectrum_{key}": sum(report[key] for report in reports) for key in ("actual", "forecast")}
+
+
+def _diagnostic_rng_scope(model):
+    device = torch.device(_resolve_sampler_device(model, torch.device("cpu")))
+    return torch.random.fork_rng(devices=[device] if device.type == "cuda" else [])
 
 
 def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg, sampler_name, sampler_options,
-                                 released_sigmas: torch.Tensor, release_state: torch.Tensor,
-                                 noise_part: torch.Tensor, planner: torch.Tensor, hw, reference: torch.Tensor,
-                                 low_shape, stage_shapes, stochastic_seed: int, start_step: int, seed,
-                                 noise_like: torch.Tensor) -> None:
-    """Matched first-stage handoff experiment (``handoff_diagnostics=compare_first_handoff``).
-
-    From the first trajectory stage's exact release state ``x_r`` at release
-    sigma ``s`` with propagated-noise part ``n_r`` (native noise-only
-    replay), three continuations of the released schedule are compared:
-
-    * reference: the production stage (continuous solver history);
-    * arm A: ``x_r`` with fresh native solver history (history effect);
-    * arm B: ``(1 - s) * enlarged completed planner + n_r`` with fresh
-      history (effect of replacing the trajectory's accumulated signal by
-      the completed planner's).
-
-    Both arms use the same released sigmas, the same stage sampler and
-    options, a fresh copy of the same stochastic increment stream and the
-    run's NAG settings; Spectrum forecasting is suppressed in the arms. The
-    first native prediction at ``x_r`` is also evaluated with NAG off and,
-    when the run enables NAG, with NAG active over the whole schedule. All
-    results are saved; nothing is fed back into the run. Extra model
-    evaluations: about twice the released steps plus two.
-    """
-    model_sampling = _model_sampling_obj(model)
-    noise_scale = float(getattr(model_sampling, "noise_scale", 1.0))
+                                 stage_sigmas, release_step, release_state, noise_part, planner, hw, reference,
+                                 low_shape, stage_shapes, stochastic_seed, start_step, seed, noise_like,
+                                 start_latent, production_forecasts) -> None:
+    """Compare two native suffix runs that differ only in their starting signal."""
+    released_sigmas = stage_sigmas[release_step:]
     sigma = float(released_sigmas[0])
-    device = release_state.device
-    state_a = release_state.to(torch.float32)
-    noise_part = noise_part.to(device=device, dtype=torch.float32)
+    state_a = release_state
     planner_in = model.model.process_latent_in(
-        resize_4d_tensor(planner.to(device=device, dtype=torch.float32), tuple(hw)))
+        resize_4d_tensor(planner.to(device="cpu", dtype=torch.float32), tuple(hw)))
     signal_a = state_a - noise_part
     signal_b = (1.0 - sigma) * planner_in
     state_b = signal_b + noise_part
@@ -1994,115 +1991,142 @@ def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg,
     results = {}
 
     def fresh_sampler():
-        if sampler_name in SNR_SOLVER_NAMES:
-            return _krea2_sampler_object(
-                sampler_name, sampler_options, model=model, low_shape=low_shape, stage_shapes=stage_shapes,
-                stage_index=0, seed=stochastic_seed, start_step=start_step, sigmas=released_sigmas,
-                noise_like=noise_like)
-        return comfy.samplers.sampler_object(sampler_name)
+        return _krea2_sampler_object(
+            sampler_name, sampler_options, model=model, low_shape=low_shape, stage_shapes=stage_shapes,
+            stage_index=0, seed=stochastic_seed, start_step=start_step, sigmas=released_sigmas, noise_like=noise_like,
+        )
 
     def run(label, state, sigmas, nag_settings, sampler):
-        capture: dict = {}
-        with krea2_nag_scope(nag_settings), sa_native_only_scope(True, all_samplers=True):
+        with (_diagnostic_rng_scope(model), krea2_nag_scope(nag_settings) as diagnostic_nag,
+              _diagnostic_spectrum_scope() as reports):
             guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
-            out = _sample_from_exact_state(guider, sampler, sigmas, state, noise_scale, seed, capture)
-        entry = float((capture["state"].float() - state.to(capture["state"].device)).abs().max())
+            out, capture = _sample_from_exact_state(
+                guider, sampler, sigmas, state, model_sigmas=stage_sigmas,
+                stage_noise=noise_like, start_latent=start_latent, seed=seed,
+            )
+            if diagnostic_nag is not None:
+                for owner in diagnostic_nag.owners:
+                    owner.verify()
+        entry = float((capture["state"] - state).abs().max())
+        diagnostics.extra_evaluations[label] = {
+            "denoiser_requests": capture["requests"], **_spectrum_evaluation_counts(reports),
+        }
         results[label] = {"entry_state_max_abs_error": entry}
-        return out, capture
+        return out.detach().cpu(), capture["prediction"]
 
-    with torch.no_grad():
-        out_a, cap_a = run("arm_a_trajectory_signal_fresh_history", state_a, released_sigmas, settings,
-                           fresh_sampler())
-        out_b, cap_b = run("arm_b_completed_planner_signal_fresh_history", state_b, released_sigmas, settings,
-                           fresh_sampler())
-        one_step = released_sigmas.new_tensor([sigma, 0.0])
-        _, nag_off = run("first_prediction_nag_off", state_a, one_step, None,
+    with torch.no_grad(), sa_native_only_scope(True, all_samplers=True):
+        out_a, pred_a = run("arm_a_trajectory_signal_fresh_history", state_a, released_sigmas, settings,
+                            fresh_sampler())
+        out_b, pred_b = run("arm_b_completed_planner_signal_fresh_history", state_b, released_sigmas, settings,
+                            fresh_sampler())
+        probe_sigmas = released_sigmas.new_tensor([sigma, 0.0])
+        _, nag_off = run("first_prediction_nag_off", state_a, probe_sigmas, None,
                          comfy.samplers.sampler_object("euler"))
         nag_on = None
         if settings is not None:
             widened = krea2_nag.NAGSettings(scale=settings.scale, tau=settings.tau, alpha=settings.alpha,
                                             stage_scope="all", sigma_start=1.0, sigma_end=0.0)
-            _, nag_on = run("first_prediction_nag_on", state_a, one_step, widened,
+            _, nag_on = run("first_prediction_nag_on", state_a, probe_sigmas, widened,
                             comfy.samplers.sampler_object("euler"))
-        reference = reference.to(device=device, dtype=torch.float32)
-        rel = lambda a, b: float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12))
-        results["arm_a_vs_reference"] = rel(out_a, reference)
-        results["arm_b_vs_reference"] = rel(out_b, reference)
-        results["arm_b_vs_arm_a"] = rel(out_b, out_a)
-        results["signal_b_vs_signal_a"] = rel(signal_b, signal_a)
-        results["first_prediction_b_vs_a"] = rel(cap_b["prediction"], cap_a["prediction"])
+        reference = reference.detach().cpu()
+        results.update({
+            "arm_a_vs_reference": diagnostics._rel(out_a, reference),
+            "arm_b_vs_reference": diagnostics._rel(out_b, reference),
+            "arm_b_vs_arm_a": diagnostics._rel(out_b, out_a),
+            "signal_b_vs_signal_a": diagnostics._rel(signal_b, signal_a),
+            "first_prediction_b_vs_a": diagnostics._rel(pred_b, pred_a),
+        })
         if nag_on is not None:
-            results["first_prediction_nag_on_vs_off"] = rel(nag_on["prediction"], nag_off["prediction"])
+            results["first_prediction_nag_on_vs_off"] = diagnostics._rel(nag_on, nag_off)
         out_space = model.model.process_latent_out
-        diagnostics._save("stage0_handoff_release_signal_normalized", out_space((signal_a / (1.0 - sigma)).cpu()))
-        diagnostics._save("stage0_handoff_planner_signal_normalized", out_space(planner_in.cpu()))
-        diagnostics._save("stage0_handoff_arm_a_first_prediction", out_space(cap_a["prediction"].float().cpu()))
-        diagnostics._save("stage0_handoff_arm_b_first_prediction", out_space(cap_b["prediction"].float().cpu()))
-        diagnostics._save("stage0_handoff_arm_a_completed", out_a.float().cpu())
-        diagnostics._save("stage0_handoff_arm_b_completed", out_b.float().cpu())
-        diagnostics._save("stage0_handoff_first_prediction_nag_off", out_space(nag_off["prediction"].float().cpu()))
+        diagnostics._save("stage0_handoff_release_signal_normalized", out_space(signal_a / (1.0 - sigma)))
+        diagnostics._save("stage0_handoff_planner_signal_normalized", out_space(planner_in))
+        diagnostics._save("stage0_handoff_arm_a_first_prediction", out_space(pred_a))
+        diagnostics._save("stage0_handoff_arm_b_first_prediction", out_space(pred_b))
+        diagnostics._save("stage0_handoff_arm_a_completed", out_a)
+        diagnostics._save("stage0_handoff_arm_b_completed", out_b)
+        diagnostics._save("stage0_handoff_first_prediction_nag_off", out_space(nag_off))
         if nag_on is not None:
-            diagnostics._save("stage0_handoff_first_prediction_nag_on", out_space(nag_on["prediction"].float().cpu()))
-    results.update({"release_sigma": sigma, "released_sigmas": [float(v) for v in released_sigmas.tolist()],
-                    "sampler": sampler_name})
+            diagnostics._save("stage0_handoff_first_prediction_nag_on", out_space(nag_on))
+    results.update({
+        "release_sigma": sigma, "released_sigmas": released_sigmas.tolist(),
+        "prediction_context_sigmas": stage_sigmas.tolist(), "sampler": sampler_name,
+        "reference_comparison": "descriptive comparison to production; sampler wrappers see the suffix in the arms",
+        "production_forecast_requests": production_forecasts,
+        "nag_probe_sampler_sigmas": probe_sigmas.tolist(),
+    })
     diagnostics.handoff_experiment = results
     _LOGGER.info("Krea 2 first handoff experiment: %s", results)
+    diagnostics.report_extra_evaluations()
+
+
+def _diagnostic_sigmas(model, sampler, sigmas):
+    if sampler.sampler_function.__name__ in {f"sample_{name}" for name in SNR_SOLVER_NAMES}:
+        return effective_er_sde_sigmas(sigmas, model)
+    return sigmas
+
+
+class _PredictionOrder:
+    """Index the predictor followed by an optional PECE request at the same sigma."""
+
+    def __init__(self, sigmas, sampler):
+        self.sigmas = sigmas.detach().to(device="cpu", dtype=torch.float32).tolist()[:-1]
+        self.step = -1
+        self.correction = False
+        self.pece = (sampler.sampler_function.__name__ == "sample_sa_solver_pece"
+                     or sampler.extra_options.get("use_pece", False))
+
+    def advance(self, sigma):
+        next_step = self.step + 1
+        if next_step < len(self.sigmas) and sigma == self.sigmas[next_step]:
+            self.step = next_step
+            self.correction = False
+        elif self.pece and self.step > 0 and not self.correction and sigma == self.sigmas[self.step]:
+            self.correction = True
+        else:
+            raise RuntimeError(f"Unexpected Krea 2 diagnostic request at sigma {sigma:.9g} after step {self.step}")
+        return self.step, self.correction
 
 
 class _NoiseOnlyModel:
-    """Model stand-in for a native noise-only replay: every prediction is zero."""
+    """Record authoritative predictor inputs while returning zero predictions."""
 
-    def __init__(self, model):
+    def __init__(self, model, order):
         self.model_patcher = model
         self.inner_model = model.model
         self.cfg = 1.0
+        self.order = order
+        self.states = {}
 
     def __call__(self, x, sigma, model_options=None, seed=None, **kwargs):
+        step, correction = self.order.advance(float(sigma.flatten()[0]))
+        if not correction:
+            self.states[step] = x.detach().to(device="cpu", copy=True)
         return torch.zeros_like(x)
 
 
-def _noise_only_replay(model, sampler, sigmas: torch.Tensor, noise: torch.Tensor, seed) -> Optional[dict]:
-    """Propagated-noise part of every state a native sampler call visits.
-
-    Diagnostics only. The native samplers used here are affine in their
-    initial state, their denoised predictions and their stochastic
-    increments, with coefficients that depend only on the sigmas. Replaying
-    the same native ``KSAMPLER`` with zero predictions, a zero latent, the
-    same initial noise and a fresh copy of the same increment stream
-    therefore yields the exact noise contribution ``n_i`` of each state
-    ``x_i`` (the state entering the step ``i`` evaluation), and
-    ``x_i - n_i`` is the exact contribution of the predictions and of the
-    start latent. That signal part is an algebraic decomposition: it need
-    not be independent of the noise, and it is not a clean image; its
-    ``(1 - sigma)``-normalized form is the comparable image-scale quantity.
-    Returns ``None`` when the sampler is not a native ``KSAMPLER``.
-    """
-    if not isinstance(sampler, comfy.samplers.KSAMPLER):
-        return None
-    options = {}
-    for key, value in sampler.extra_options.items():
-        # Stateful increment samplers must start from their initial state.
-        options[key] = copy.deepcopy(value) if key == "noise_sampler" else value
+def _noise_only_replay(model, sampler, sigmas: torch.Tensor, noise: torch.Tensor, seed) -> dict:
+    """Propagate only initial noise and increments through the affine native solver."""
+    order = _PredictionOrder(_diagnostic_sigmas(model, sampler, sigmas), sampler)
+    options = dict(sampler.extra_options)
+    if "noise_sampler" in options:
+        options["noise_sampler"] = copy.deepcopy(options["noise_sampler"])
     replay = comfy.samplers.KSAMPLER(sampler.sampler_function, extra_options=options,
                                      inpaint_options=sampler.inpaint_options)
     device = getattr(model, "load_device", noise.device)
     noise = noise.to(device=device, dtype=torch.float32)
-    states: dict = {}
-
-    def record(step, x0, x, total_steps):
-        states[int(step)] = x.detach().clone()
-
+    recorder = _NoiseOnlyModel(model, order)
     with torch.no_grad():
-        replay.sample(_NoiseOnlyModel(model), sigmas.to(device), {"model_options": {}, "seed": seed}, record,
+        replay.sample(recorder, sigmas.to(device), {"model_options": {}, "seed": seed}, None,
                       noise, latent_image=torch.zeros_like(noise), denoise_mask=None, disable_pbar=True)
-    return states
+    return recorder.states
 
 
 class Krea2HandoffDiagnostics:
     """Opt-in observer for the planner-to-target handoff.
 
-    It reads the preview callback's denoised prediction and state, never the
-    sampler inputs, so sampling is bitwise unchanged. Metrics compare against
+    It observes the predictor's actual input and prediction. PECE corrections
+    are exported separately. The preview callback is unchanged. Metrics compare against
     the finished planner latent in the model's internal space:
 
     * ``x0_vs_planner_lowband``: the prediction area-reduced to the planner
@@ -2150,6 +2174,12 @@ class Krea2HandoffDiagnostics:
         self.lattice_records: list[dict] = []
         self.planner_lattice: Optional[torch.Tensor] = None
         self.planner_check: Optional[dict] = None
+        self.extra_evaluations: dict = {}
+
+    def report_extra_evaluations(self):
+        requests = sum(entry["denoiser_requests"] for entry in self.extra_evaluations.values())
+        _LOGGER.info("Krea 2 diagnostic sampling cost: extra_denoiser_requests=%d breakdown=%s",
+                     requests, self.extra_evaluations)
 
     @staticmethod
     def _signature(internal: torch.Tensor) -> torch.Tensor:
@@ -2215,7 +2245,7 @@ class Krea2HandoffDiagnostics:
             os.makedirs(self.directory, exist_ok=True)
         return self.directory
 
-    def _save(self, name: str, output_space: torch.Tensor) -> None:
+    def _save(self, name: str, output_space: torch.Tensor, *, provenance: Optional[str] = None) -> None:
         import os
         import safetensors.torch
         path = os.path.join(self._output_dir(), name + ".latent")
@@ -2225,7 +2255,7 @@ class Krea2HandoffDiagnostics:
         safetensors.torch.save_file({
             "latent_tensor": output_space.detach().to(device="cpu", dtype=torch.float32).contiguous(),
             "latent_format_version_0": torch.tensor([]),
-        }, partial)
+        }, partial, metadata={"prediction_provenance": provenance} if provenance is not None else None)
         os.replace(partial, path)
         self.saved.append(path)
 
@@ -2257,49 +2287,75 @@ class Krea2HandoffDiagnostics:
         self.records.append(record)
         _LOGGER.info("Krea 2 trajectory_auto restart: %s", record)
 
-    def capture_evaluations(self, guider, *, stage: int, lock_sigma: Optional[float],
-                            last_locked_sigma: Optional[float]) -> None:
-        """Save prediction requests of one stage (``log_and_save_latents`` only).
+    @contextmanager
+    def capture_evaluations(self, guider, *, sampler, stage, stage_hw, sigmas, noise, seed, source,
+                            lock_sigma, last_locked_step=None, enlarged_source=None, completed_source=None,
+                            replay_noise=True, release_step=None):
+        """Observe outer denoiser requests before Spectrum or scale-lock wrappers."""
+        effective_sigmas = _diagnostic_sigmas(self.model, sampler, sigmas)
+        order = _PredictionOrder(effective_sigmas, sampler)
+        noise_parts = _noise_only_replay(self.model, sampler, sigmas, noise, seed) if replay_noise else {}
+        observe = self.wrap(
+            lambda *args: None, stage=stage, stage_hw=stage_hw, sigmas=effective_sigmas, noise=noise, source=source,
+            lock_sigma=lock_sigma, enlarged_source=enlarged_source, completed_source=completed_source,
+        )
+        spectrum_vars = {module.CURRENT for module in _spectrum_runtime_modules() if hasattr(module, "CURRENT")}
+        predict = guider.outer_predict_noise
+        capture = {"forecast_requests": 0}
+        sequence = 0
 
-        For each saved request: the state that enters the denoiser
-        (``_input``) and the prediction it returns (``_prediction``), in
-        output latent space. The role is ``predictor`` for the first request
-        at a sigma and ``correction`` for an SA-Solver PECE re-evaluation of
-        the corrected state at the same sigma. In a first trajectory stage
-        only the last composition-locked step (whose prediction is the
-        planner's) and the released steps are saved; restart stages save
-        every request.
-        """
-        requested = guider.predict_noise
-        counts: dict = {}
-        sequence = [0]
-
-        def _capture(this, x, timestep, model_options=None, seed=None):
-            denoised = requested(x, timestep, model_options=model_options, seed=seed)
-            sigma = float(timestep.flatten()[0]) if isinstance(timestep, torch.Tensor) else float(timestep)
-            key = round(sigma, 6)
-            counts[key] = counts.get(key, 0) + 1
+        def request(x, timestep, **kwargs):
+            nonlocal sequence
+            sigma = float(timestep.flatten()[0])
+            step, correction = order.advance(sigma)
             locked = lock_sigma is not None and sigma > lock_sigma
-            keep = (not locked or (last_locked_sigma is not None
-                                   and math.isclose(sigma, last_locked_sigma, rel_tol=1e-5, abs_tol=1e-6)))
+            keep = self.save and (not locked or step == last_locked_step)
+            state = (x.detach().to(device="cpu", dtype=torch.float32, copy=True)
+                     if keep or not correction else None)
+            session = next((var.get() for var in spectrum_vars if var.get() is not None), None)
+            forecast_before = session.counts["forecast"] if session is not None else 0
+            actual_before = session.counts["actual"] if session is not None else 0
+            denoised = predict(x, timestep, **kwargs)
+            forecast = session is not None and session.counts["forecast"] > forecast_before
+            planner = locked and getattr(guider, "_slrd_spatial_mask", None) is None
+            if planner:
+                provenance = "planner_substitution"
+            elif forecast:
+                if session.counts["actual"] > actual_before:
+                    provenance = "spectrum_forecast_and_native"
+                else:
+                    provenance = "spectrum_forecast"
+            else:
+                provenance = "native_denoiser"
+            if not correction:
+                noise_part = noise_parts.pop(step, None)
+                observe(step, denoised, state, len(order.sigmas), provenance=provenance, noise_part=noise_part)
+                if step == release_step and noise_part is not None:
+                    capture.update(state=state, noise_part=noise_part)
+            if forecast:
+                capture["forecast_requests"] += 1
+                if sampler.sampler_function.__name__ in ("sample_sa_solver", "sample_sa_solver_pece"):
+                    # Spectrum can switch to a different Adams stencil after a
+                    # forecast. The native replay is no longer a matched path.
+                    noise_parts.clear()
             if keep:
-                role = "predictor" if counts[key] == 1 else "correction"
-                name = (f"stage{stage}_eval{sequence[0]:02d}_{'locked_' if locked else ''}{role}"
-                        f"_sigma{sigma:.6f}")
-                with torch.no_grad():
-                    self._save(name + "_input", self.model.model.process_latent_out(x.detach().float().cpu()))
-                    self._save(name + "_prediction",
-                               self.model.model.process_latent_out(denoised.detach().float().cpu()))
-                    if sigma > 0.0:
-                        # Effective guided flow of this request, from its own
-                        # input and prediction (CONST: prediction = input -
-                        # sigma * flow). Internal model space; not decodable.
-                        self._save(name + "_effective_flow_internal",
-                                   ((x.detach().float() - denoised.detach().float()) / sigma).cpu())
-            sequence[0] += 1
+                phase = "correction" if correction else "predictor"
+                name = f"stage{stage}_eval{sequence:02d}_{'locked_' if locked else ''}{phase}_sigma{sigma:.6f}"
+                prediction = denoised.detach().float().cpu()
+                out_space = self.model.model.process_latent_out
+                self._save(name + "_input", out_space(state))
+                self._save(name + "_prediction", out_space(prediction), provenance=provenance)
+                if sigma > 0.0:
+                    self._save(name + "_effective_flow_internal", (state - prediction) / sigma,
+                               provenance=provenance)
+            sequence += 1
             return denoised
 
-        guider.predict_noise = types.MethodType(_capture, guider)
+        guider.outer_predict_noise = request
+        try:
+            yield capture
+        finally:
+            guider.outer_predict_noise = predict
 
     @staticmethod
     def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -2308,8 +2364,7 @@ class Krea2HandoffDiagnostics:
     def wrap(self, callback, *, stage: int, stage_hw, sigmas: torch.Tensor, noise: torch.Tensor,
              source: Optional[torch.Tensor], lock_sigma: Optional[float],
              enlarged_source: Optional[torch.Tensor] = None,
-             completed_source: Optional[torch.Tensor] = None,
-             noise_parts: Optional[dict] = None):
+             completed_source: Optional[torch.Tensor] = None):
         if self.reference is None:
             raise RuntimeError("handoff diagnostics need the finished planner first")
         sigma_values = [float(v) for v in sigmas.detach().cpu().tolist()]
@@ -2336,9 +2391,10 @@ class Krea2HandoffDiagnostics:
                 completed_source.detach().to(device="cpu", dtype=torch.float32)
             )
             completed_source_hw = tuple(completed_source_in.shape[-2:])
+        noise_cpu = noise.detach().to(device="cpu", dtype=torch.float32)
         state = {"previous_locked": None}
 
-        def observe(step, x0, x, total_steps):
+        def observe(step, x0, x, total_steps, *, provenance=None, noise_part=None):
             sigma = sigma_values[step] if 0 <= step < len(sigma_values) else float("nan")
             locked = lock_sigma is not None and sigma > lock_sigma
             with torch.no_grad():
@@ -2349,11 +2405,12 @@ class Krea2HandoffDiagnostics:
                     "sigma": sigma, "locked": bool(locked),
                     "x0_vs_planner_lowband": self._rel(resize_4d_tensor(pred, planner_hw), self.reference),
                 }
-                if noise_parts is not None and step in noise_parts and 0.0 < sigma < 1.0:
+                if provenance is not None:
+                    record["prediction_provenance"] = provenance
+                if noise_part is not None and 0.0 < sigma < 1.0:
                     # Exact, solver-consistent decomposition x = signal + noise
                     # part (see _noise_only_replay); normalized by (1 - sigma).
-                    signal = (x.detach().to(device="cpu", dtype=torch.float32)
-                              - noise_parts[step].to(device="cpu", dtype=torch.float32))
+                    signal = x.detach().to(device="cpu", dtype=torch.float32) - noise_part
                     normalized = signal / (1.0 - sigma)
                     record["state_signal_vs_planner_lowband"] = self._rel(
                         resize_4d_tensor(normalized, planner_hw), self.reference)
@@ -2368,7 +2425,7 @@ class Krea2HandoffDiagnostics:
                     # sigma * noise_scale * initial_noise (deterministic
                     # flow-Euler-type updates); see state_signal_*.
                     clean = (x.detach().to(device="cpu", dtype=torch.float32)
-                             - sigma * noise_scale * noise.detach().to(device="cpu", dtype=torch.float32)
+                             - sigma * noise_scale * noise_cpu
                              ) / (1.0 - sigma)
                     record["state_clean_vs_planner_lowband"] = self._rel(
                         resize_4d_tensor(clean, planner_hw), self.reference)
@@ -2390,7 +2447,8 @@ class Krea2HandoffDiagnostics:
                     if step == 0 or released:
                         self._save(f"stage{stage}_step{step:03d}_state",
                                    self.model.model.process_latent_out(x.detach().float().cpu()))
-                    self._save(f"stage{stage}_step{step:03d}_x0", self.model.model.process_latent_out(pred))
+                    self._save(f"stage{stage}_step{step:03d}_x0", self.model.model.process_latent_out(pred),
+                               provenance=provenance)
             state["previous_locked"] = locked
             callback(step, x0, x, total_steps)
 
@@ -2424,19 +2482,36 @@ def _compare_planner_with_stock_ksampler(
     if disable_noise:
         noise = torch.zeros(latent_image.size(), dtype=latent_image.dtype, layout=latent_image.layout, device="cpu")
     else:
-        noise = comfy.sample.prepare_noise(latent_image, seed, lowres_latent.get("batch_index", None))
+        # Match stock CPU noise without reseeding production RNGs.
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        noise = comfy.sample.prepare_noise_inner(latent_image, generator, lowres_latent.get("batch_index", None))
     # Keep the reference on the stock sampling entry point with the same
     # Spectrum guard as the planner. Never tag the shared MODEL.
     reference_model = model.clone()
     reference_model.model_options[_SPECTRUM_STAGE_OPTION] = "planner"
     # The reference is the stock sampler with the planner's NAG installation.
-    reference_model.model_options = _with_stage_nag(
-        reference_model, reference_model.model_options, negative, "planner")
-    reference = comfy.sample.sample(
-        reference_model, noise, steps, cfg, sampler_name, scheduler, positive, negative, latent_image,
-        denoise=denoise, disable_noise=disable_noise, noise_mask=lowres_latent.get("noise_mask", None),
-        disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=seed,
-    )
+    request = _NAG_REQUEST.get()
+    settings = None if request is None else request.settings
+    # All stock comparators here use one request per outer step. Configured
+    # SNR solvers, including multi-request PECE, are skipped above.
+    requests = 0
+
+    def count_step(*args):
+        nonlocal requests
+        requests += 1
+
+    with (_diagnostic_rng_scope(model), _diagnostic_spectrum_scope() as reports,
+          krea2_nag_scope(settings)):
+        reference_model.model_options = _with_stage_nag(
+            reference_model, reference_model.model_options, negative, "planner")
+        reference = comfy.sample.sample(
+            reference_model, noise, steps, cfg, sampler_name, scheduler, positive, negative, latent_image,
+            denoise=denoise, disable_noise=disable_noise, noise_mask=lowres_latent.get("noise_mask", None),
+            callback=count_step, disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=seed,
+        )
+    diagnostics.extra_evaluations["stock_planner"] = {
+        "denoiser_requests": requests, **_spectrum_evaluation_counts(reports),
+    }
     reference = reference.detach().to(device="cpu", dtype=torch.float32)
     planner = planner_out.detach().to(device="cpu", dtype=torch.float32)
     if planner.shape != reference.shape:
@@ -2692,23 +2767,24 @@ def _run_planner_final_img2img(
                      len(stage_sigmas) - 1, float(stage_sigmas[0]), float(stage_sigmas[-1]))
         stage_x0: dict = {}
         callback = make_preview_callback(model, len(stage_sigmas) - 1, stage_x0)
+        observer = nullcontext()
         if diagnostics is not None:
-            callback = diagnostics.wrap(
-                callback, stage=index, stage_hw=hw, sigmas=stage_sigmas, noise=stage_noise,
-                source=source, lock_sigma=None, enlarged_source=start_latent,
-                noise_parts=_noise_only_replay(model, sampler, stage_sigmas, stage_noise, seed),
+            observer = diagnostics.capture_evaluations(
+                guider, sampler=sampler, stage=index, stage_hw=hw, sigmas=stage_sigmas,
+                noise=stage_noise, seed=seed, source=source, lock_sigma=None, enlarged_source=start_latent,
             )
         call_start = clock.mark()
-        source = guider.sample(
-            stage_noise,
-            start_latent,
-            sampler,
-            stage_sigmas,
-            denoise_mask=None,
-            callback=callback,
-            disable_pbar=disable_pbar,
-            seed=seed,
-        )
+        with observer:
+            source = guider.sample(
+                stage_noise,
+                start_latent,
+                sampler,
+                stage_sigmas,
+                denoise_mask=None,
+                callback=callback,
+                disable_pbar=disable_pbar,
+                seed=seed,
+            )
         call_end = clock.mark()
         if diagnostics is not None:
             diagnostics.save_completed(index, source, final=final and diagnostics_final_stage)
@@ -3020,12 +3096,14 @@ def _run_scale_locked_ksampler(
     if (isinstance(spectral_tolerance, bool) or not isinstance(spectral_tolerance, (int, float))
             or not math.isfinite(spectral_tolerance) or not 0.0 < spectral_tolerance < 1.0):
         raise ValueError("spectral_tolerance must lie strictly between 0 and 1")
+    if handoff_diagnostics not in HANDOFF_DIAGNOSTIC_MODES:
+        raise ValueError(f"handoff_diagnostics must be one of {', '.join(HANDOFF_DIAGNOSTIC_MODES)}")
     if progressive:
         # Spectral progressive expands a noisy state and never passes completed
         # latents between stages. Keep the user's learned-upscaler selection
         # dormant, so switching from trajectory requires no widget cleanup.
         latent_upscale_method = "interpolate"
-        if handoff_diagnostics == "log_and_save_latents":
+        if handoff_diagnostics in ("log_and_save_latents", "compare_first_handoff"):
             raise ValueError("spectral_progressive has no planner handoff latents to save; "
                              "use handoff_diagnostics=off or log")
         if (config.lock_strength != 0.0 or config.mid_strength != 0.0 or config.spatial_mask is not None
@@ -3049,6 +3127,19 @@ def _run_scale_locked_ksampler(
     # or forcing an extra diffusion stage. The selected method is explicitly
     # reported as inactive for this invocation.
     trajectory = regeneration_mode == "trajectory" or auto_refinement
+    if handoff_diagnostics == "compare_first_handoff":
+        if denoise <= 0.0:
+            _LOGGER.info("Krea 2 compare_first_handoff is inactive with denoise=0")
+        elif not (trajectory and stage_hw):
+            _LOGGER.info("Krea 2 compare_first_handoff is inactive: %s requires a trajectory resolution ladder "
+                         "with an intermediate stage for comparison; saving ordinary diagnostics", regeneration_mode)
+            handoff_diagnostics = "log_and_save_latents"
+        elif (config.lock_strength != 0.0 or config.mid_strength != 0.0 or config.manifold_enabled
+              or config.spatial_mask is not None or isinstance(latent_image.get("noise_mask"), torch.Tensor)):
+            raise ValueError("compare_first_handoff requires zero coarse and mid band lock strengths, "
+                             "no spatial or latent noise mask, and no manifold correction")
+        elif highres_sampler_name in SNR_SOLVER_NAMES and highres_sampler_options is None:
+            raise ValueError("compare_first_handoff requires configured stage-local sampler options for SNR solvers")
     learned_handoff_unused = (
         trajectory
         and not stage_hw
@@ -3068,8 +3159,6 @@ def _run_scale_locked_ksampler(
     elif latent_upscale_method != "interpolate":
         # Only load and verify weights when an actual learned handoff exists.
         ensure_latent_upscaler(latent_upscale_method)
-    if handoff_diagnostics not in HANDOFF_DIAGNOSTIC_MODES:
-        raise ValueError(f"handoff_diagnostics must be one of {', '.join(HANDOFF_DIAGNOSTIC_MODES)}")
     img2img = regeneration_mode in ("planner_final_img2img", "planner_final_native_refine")
     upscale_only = regeneration_mode == "planner_final_upscale_only"
     native_refine = regeneration_mode == "planner_final_native_refine"
@@ -3142,6 +3231,11 @@ def _run_scale_locked_ksampler(
     # inactive selections never construct a sampler.
     active_roles = (([(highres_sampler_name, highres_sampler_options)] if intermediate_active else [])
                     + ([(final_sampler_name, final_sampler_options)] if not upscale_only else []))
+    if handoff_diagnostics != "off" and not progressive:
+        diagnostic_samplers = {sampler_name, *(stage_name for stage_name, _ in active_roles)}
+        unsupported = diagnostic_samplers.difference(KREA2_SAMPLERS)
+        if unsupported:
+            raise ValueError(f"Krea 2 handoff diagnostics require native Krea 2 samplers: {', '.join(sorted(unsupported))}")
     for stage_name, stage_options in active_roles:
         if (stage_name != sampler_name
                 and not (stage_name in SNR_SOLVER_NAMES and stage_options is not None)):
@@ -3258,6 +3352,8 @@ def _run_scale_locked_ksampler(
                 planner_out=lowres_out["samples"], seed=planner_seed, disable_noise=disable_noise,
                 sampler_options=sampler_options, diagnostics=diagnostics,
             )
+        if not diagnostics.compare_first_handoff:
+            diagnostics.report_extra_evaluations()
     if upscale_only:
         return _run_planner_final_upscale_only(
             model=model, highres_latent=highres_latent, lowres_out=lowres_out,

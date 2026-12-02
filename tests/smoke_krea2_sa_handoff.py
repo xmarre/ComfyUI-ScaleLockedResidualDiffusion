@@ -37,9 +37,9 @@ import smoke_krea2_nag as harness  # noqa: E402
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comfy-root", type=Path, required=True)
+    parser.add_argument("--spectrum-root", type=Path)
     args = parser.parse_args()
-    args.spectrum_root = None
-    torch, comfy, base, model, package, package_name, _ = harness.setup(args)
+    torch, comfy, base, model, package, package_name, spectrum = harness.setup(args)
     from comfy.k_diffusion import sampling as ks, sa_solver as sas
     runtime = sys.modules[package_name + ".slrd_runtime"]
     ms = model.get_model_object("model_sampling")
@@ -521,10 +521,11 @@ def main():
     calls_recorded = []
 
     class Recording:
-        def __init__(self, wrapped, predictions):
-            self._wrapped, self._predictions = wrapped, predictions
+        def __init__(self, wrapped, predictions, states):
+            self._wrapped, self._predictions, self._states = wrapped, predictions, states
 
         def __call__(self, x, sigma, **kwargs):
+            self._states.append((float(sigma.flatten()[0]), x.detach().clone()))
             out = self._wrapped(x, sigma, **kwargs)
             self._predictions.append(out.detach().clone())
             return out
@@ -541,13 +542,13 @@ def main():
                  "latent": None if latent_image is None else latent_image.clone(), "seed": extra_args.get("seed"),
                  "options": {k: (copy.deepcopy(v) if k == "noise_sampler" else v)
                              for k, v in self.extra_options.items()},
-                 "predictions": [], "states": {}}
+                 "predictions": [], "states": [], "callback_states": {}}
 
         def cb(step, x0, x, total):
-            entry["states"][int(step)] = x.detach().clone()
+            entry["callback_states"][int(step)] = x.detach().clone()
             if callback is not None:
                 callback(step, x0, x, total)
-        out = real_sample(self, Recording(model_wrap, entry["predictions"]), sigmas, extra_args, cb, noise,
+        out = real_sample(self, Recording(model_wrap, entry["predictions"], entry["states"]), sigmas, extra_args, cb, noise,
                           latent_image, denoise_mask, disable_pbar)
         calls_recorded.append(entry)
         return out
@@ -555,12 +556,19 @@ def main():
     class PredictionReplay:
         _replay = True
 
-        def __init__(self, predictions):
+        def __init__(self, predictions, states):
+            self.states = states
             self.model_patcher, self.inner_model, self.cfg = model, model.model, 1.0
             self._iter = iter(predictions)
 
         def __call__(self, x, sigma, **kwargs):
+            self.states.append((float(sigma.flatten()[0]), x.detach().clone()))
             return next(self._iter).to(x.dtype)
+
+    def predictors(requests):
+        # The real native PECE loop requests the corrected state immediately
+        # after its predictor at the same sigma. Keep the first of each group.
+        return list(dict(requests[::-1]).values())[::-1]
 
     decomposition = {}
     cases = (("sa_solver default SDE window", dict(sampler_name="sa_solver")),
@@ -570,7 +578,9 @@ def main():
                                                 sa_sde_end_percent=1.0)),
              ("er_sde", dict(sampler_name="er_sde")),
              ("er_sde ODE", dict(sampler_name="er_sde", er_sde_solver_type="ODE")),
-             ("euler ODE reference", dict(sampler_name="euler")))
+             ("euler ODE reference", dict(sampler_name="euler")),
+             *((name, dict(sampler_name=name)) for name in
+               ("deis", "dpmpp_2m", "res_multistep", "gradient_estimation", "ipndm", "ipndm_v")))
     for label, extra in cases:
         calls_recorded.clear()
         cs.KSAMPLER.sample = recording_sample
@@ -590,18 +600,21 @@ def main():
             options = dict(entry["options"])
             if "noise_sampler" in inspect.signature(entry["sampler"].sampler_function).parameters:
                 options["noise_sampler"] = lambda a, b, _n=entry["noise"]: torch.zeros_like(_n, dtype=torch.float32)
-            signals = {}
+            signals = []
             with torch.inference_mode():
                 cs.KSAMPLER(entry["sampler"].sampler_function, extra_options=options,
                             inpaint_options=entry["sampler"].inpaint_options).sample(
-                    PredictionReplay(entry["predictions"]), entry["sigmas"], {"model_options": {}, "seed": entry["seed"]},
-                    lambda step, x0, x, total: signals.__setitem__(int(step), x.detach().clone()),
+                    PredictionReplay(entry["predictions"], signals), entry["sigmas"],
+                    {"model_options": {}, "seed": entry["seed"]}, None,
                     torch.zeros_like(entry["noise"], dtype=torch.float32),
                     latent_image=(torch.zeros_like(entry["noise"], dtype=torch.float32) if entry["latent"] is None
                                   else entry["latent"].float()),
                     denoise_mask=None, disable_pbar=True)
-            assert set(parts) == set(entry["states"]) == set(signals), label
-            for step, state in entry["states"].items():
+            states = predictors(entry["states"])
+            signals = predictors(signals)
+            assert len(parts) == len(states) == len(signals), label
+            assert all(part.device.type == "cpu" for part in parts.values())
+            for step, state in enumerate(states):
                 error = float((state.float() - parts[step] - signals[step]).abs().max())
                 scale = float(state.float().abs().max())
                 worst = max(worst, error / max(scale, 1e-12))
@@ -648,6 +661,7 @@ def main():
     experiment = {}
     previous_output = folder_paths.get_output_directory()
     for label, extra in (("euler", dict(sampler_name="euler")),
+                         ("deis", dict(sampler_name="deis")),
                          ("sa_solver_pece", dict(sampler_name="sa_solver_pece")),
                          ("er_sde", dict(sampler_name="er_sde")),
                          ("sa_solver nag", dict(sampler_name="sa_solver", nag_enabled=True, nag_sigma_start=1.0,
@@ -664,7 +678,12 @@ def main():
             def recording_experiment(diagnostics, **kwargs):
                 original_experiment(diagnostics, **kwargs)
                 captured["results"] = diagnostics.handoff_experiment
+                captured["extra_evaluations"] = diagnostics.extra_evaluations
+                captured.update(kwargs)
             runtime.run_first_handoff_experiment = recording_experiment
+            calls_recorded.clear()
+            if label == "deis":
+                cs.KSAMPLER.sample = recording_sample
             try:
                 with torch.inference_mode():
                     compared = node.sample(model, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01,
@@ -672,6 +691,7 @@ def main():
             finally:
                 folder_paths.set_output_directory(previous_output)
                 runtime.run_first_handoff_experiment = original_experiment
+                cs.KSAMPLER.sample = real_sample
             files = {p.name[:-len(".latent")]: p for p in Path(output_dir).rglob("*.latent")}
             load = lambda name: safetensors.torch.load_file(str(files[name]))["latent_tensor"]
             # Sampling and outputs are unchanged by the experiment.
@@ -690,6 +710,29 @@ def main():
                 # Euler starts the stage at the release with no history: arm A
                 # repeats the production continuation from the same state.
                 assert torch.allclose(arm_a, reference, atol=1e-5), float((arm_a - reference).abs().max())
+            costs = captured["extra_evaluations"]
+            released_steps = len(results["released_sigmas"]) - 1
+            arm_a_cost = costs["arm_a_trajectory_signal_fresh_history"]["denoiser_requests"]
+            expected = 2 * released_steps - 1 if label == "sa_solver_pece" else released_steps
+            assert arm_a_cost == expected, costs
+            assert costs["arm_b_completed_planner_signal_fresh_history"]["denoiser_requests"] == expected, costs
+            if label in ("euler", "deis"):
+                assert costs["stock_planner"]["denoiser_requests"] == common["steps"]
+            if label == "deis":
+                first_stage = next(call for call in calls_recorded if tuple(call["noise"].shape[-2:]) == (16, 20))
+                release = captured["release_step"]
+                state = predictors(first_stage["states"])[release]
+                assert torch.equal(state, captured["release_state"])
+                # Pinned DEIS gives its callback the original input at every step.
+                assert not torch.equal(state, first_stage["callback_states"][release])
+                assert torch.allclose(model.model.process_latent_in(load(f"stage0_step{release:03d}_state")), state)
+                saved_signal = model.model.process_latent_in(load("stage0_handoff_release_signal_normalized"))
+                assert torch.allclose(state - saved_signal * (1.0 - results["release_sigma"]),
+                                      captured["noise_part"], atol=1e-6)
+                assert results["arm_a_trajectory_signal_fresh_history"]["entry_state_max_abs_error"] == 0.0
+                suffix = next(call for call in calls_recorded if call["sampler"].sampler_function.__name__ == "sample_deis"
+                              and len(call["sigmas"]) == len(results["released_sigmas"]))
+                assert torch.equal(predictors(suffix["states"])[0], state)
             if "nag" in label:
                 assert "stage0_handoff_first_prediction_nag_on" in files
                 assert results["first_prediction_nag_on_vs_off"] > 0.0, results
