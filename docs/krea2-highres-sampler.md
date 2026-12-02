@@ -28,7 +28,9 @@ including the last one.
 | `spectral_progressive` | every segment between the first and the last | the last segment |
 
 Selections that are inactive in a mode change nothing and never add a
-sampling stage. The run log states the effective selection, for example:
+sampling stage. Their sampler names are validated, but their solver-specific
+options (`sa_*`, `er_sde_*`) are neither built nor validated, so settings that
+only an unused sampler would read cannot reject the workflow. The run log states the effective selection, for example:
 
 ```text
 Scale-Locked samplers: planner_sampler=sa_solver_pece intermediate_sampler=sa_solver_pece (explicit) final_sampler=sa_solver (explicit)
@@ -208,13 +210,36 @@ the resolution of the discretized sigma table (about 1e-4).
 
 - The restart sigma is unchanged: the release sigma in `trajectory`, the
   selected (possibly retimed) restart in the adaptive modes. Only knots below
-  it are added, so the injected noise is unchanged; more intervals do not mean
-  more noise.
-- The stage noise and the restart policy are unchanged. Stochastic SA-Solver
-  and ER-SDE increments keep their absolute-step keys from the restart index.
+  it are added, so the noise injected at the restart is unchanged; more
+  intervals do not mean more restart noise.
+- **Precedence.** The restart policy, including `highres_min_step_fraction`
+  (which can move the restart to an earlier, higher schedule sigma), still
+  chooses the restart sigma. An explicit `restart_stage_steps` then replaces
+  only the interval count and knots below it: the schedule-derived suffix,
+  or the policy's retimed two-step grid. The `Krea 2 trajectory_auto
+  restart` and step-budget lines report the policy's decision; the
+  `executed independent grid` line reports the grid that actually runs.
+- **Stochastic steps.** Only the initial restart noise is preserved. With
+  stochastic SA-Solver or ER-SDE steps inside the restart interval, the
+  per-interval increments are still keyed by absolute step from the restart
+  index (step k of the stage uses key `restart index + k`), but each key now
+  belongs to a different interval and the solver scales the increment by
+  that interval's own coefficients. Different grids therefore follow
+  different stochastic paths; a grid is repeatable with itself. With the
+  node's default `sa_sde_*` window (stochastic only for predictor steps that
+  land in sigma ≈ [0.854, 0.927]) typical restart stages are deterministic.
 - The grid runs like a retimed restart: no planner prediction is looked up at
   its off-grid knots. Band locks (`coarse_lock_strength`, `mid_lock_strength`)
   read planner predictions and are rejected with this option before sampling.
+- **Validation before sampling.** The grid needs strictly decreasing knots and
+  a last positive knot at or above the model's minimum sigma. In `trajectory`
+  the restart sigma is known before sampling and the grid is checked before
+  any model evaluation. In the adaptive modes the restart sigma is at or below
+  the release sigma and a lower restart lowers every knot, so a grid that is
+  infeasible at the release sigma is rejected before any model evaluation; a
+  grid that becomes infeasible only for the selected restart is rejected as
+  soon as the restart decision is made, before that stage samples. The
+  restart sigma and the requested count are never changed silently.
 - The first trajectory stage keeps the planner-aligned schedule.
 - Inactive without intermediate stages and in non-trajectory modes. Spectrum
   forecasting and NAG sigma windows apply to the knots actually evaluated.
@@ -225,21 +250,25 @@ Example, restart at sigma 0.346275: 2 intervals `0.346275, 0.196371, 0`;
 ## Diagnostics
 
 The run log reports the effective per-stage selection (above), each stage's
-sampler, steps, locked prefix and sigma range, and each stage's wall-clock
-time:
+sampler, steps, locked prefix and sigma range, and each stage's timing:
 
 ```text
 Krea 2 high-resolution stage 1/2 2544x2544 (intermediate): sampler=sa_solver_pece steps=7 (5 composition-locked, answered by planner predictions) sigma 1.000000 -> 0.000000
 Krea 2 high-resolution stage 2/2 4576x4576 (final): sampler=sa_solver steps=2 sigma 0.346275 -> 0.000000
-Scale-Locked stage timing: stage 2/2 4576x4576 (final) sampler=sa_solver seconds=...
+Scale-Locked stage timing: stage 2/2 4576x4576 (final) sampler=sa_solver sampling_call_seconds=... stage_seconds=... clock=host
 ```
 
-Stage time includes everything ComfyUI does inside that stage's sampling
-call, including model loading or offloading. The first run after a model
-change is cold; compare warmed runs. With `handoff_diagnostics` enabled the
-timing line also reports the CUDA peak allocation of the stage
-(`peak_allocated_gib`); measuring it resets the process-wide CUDA peak
-statistics. Model-evaluation counts are reported by the NAG pass lines
+`sampling_call_seconds` covers the native sampler call, including any model
+loading or offloading ComfyUI performs inside it; `stage_seconds` also covers
+the stage's setup (noise, enlargement, restart policy, sampler construction)
+and diagnostics. By default (`clock=host`) only the host clock is read: no
+device synchronization or CUDA statistics are involved, so GPU work still
+queued when a call returns is attributed to a later measurement.
+`stage_profiling=true` synchronizes the CUDA device at every timing mark
+(`clock=cuda_synchronized`) and reports each stage's peak allocation
+(`peak_allocated_gib`), resetting the process-wide CUDA peak statistics per
+stage. Use it only for measurements; it adds synchronization points. The
+first run after a model change is cold; compare warmed runs. Model-evaluation counts are reported by the NAG pass lines
 (`native_forwards`) and Spectrum summaries (`actual`, `forecast`,
 `pece_corrector_calls`, `pece_corrector_evaluations`). The adaptive restart
 decision (selected sigma, retimed grid, spectral crossings) is logged as
@@ -254,10 +283,25 @@ decision (selected sigma, retimed grid, spectral crossings) is logged as
 |---|---|
 | `planner_final.latent` | completed planner |
 | `stage0_stepNNN_state.latent` | first-stage noisy state at the lock release (NNN is the first released step); decodes as a noisy image |
-| `stageN_completed.latent` | completed stage N |
+| `stageN_completed.latent` | completed native sampler result of stage N |
 | `stageN_source_resized.latent` | enlarged source of stage N before re-noising |
-| `final_output.latent` | final result |
-| `stageN_stepNNN_x0.latent` | every denoised prediction |
+| `final_output.latent` | completed native sampler result of the last stage (the same tensor as its `stageN_completed`) |
+| `stageN_stepNNN_x0.latent` | the denoised prediction passed to the sampler callback at step NNN |
+
+What these files are, and are not:
+
+- `stageN_completed` and `final_output` are what the native sampler returned.
+  `final_output.latent` is saved before node-level post-processing:
+  `patch_lattice_correction=final_latent` is applied afterwards to the node's
+  `LATENT` outputs only. Save the node's output port (for example with
+  `SaveLatent`) to inspect the post-processed result.
+- `stageN_stepNNN_x0` files are callback predictions, one per solver step.
+  For SA-Solver PECE the callback receives the predictor-state prediction;
+  the corrected-state re-evaluation of that step is not passed to the
+  callback and is not saved. For multistep solvers the last x0 can differ
+  from the completed sampler result; the node's `denoised_output` port is the
+  last callback prediction.
+- The release state is a noisy state, not a denoised image.
 
 Load them with `LoadLatent` and decode with `VAE Decode`. Diagnostics add
 CPU transfers and per-step logging and also run a stock-KSampler planner
@@ -291,7 +335,11 @@ noise settings.
 3. **Equal evaluations:** intermediate `sa_solver_pece` in both arms, final
    `sa_solver_pece` with `restart_stage_steps=2` versus final `sa_solver`
    with `restart_stage_steps=3` (3 evaluations each, same restart sigma,
-   same restart noise, same intermediate latent).
+   same restart noise, same intermediate latent). With the default `sa_sde_*`
+   window both restart stages are deterministic, so the comparison isolates
+   the allocation of evaluations. If the SDE window is widened into the
+   restart interval, the two grids also draw different stochastic
+   increments, and differences include that.
 
 Compare spatially corresponding crops at the same display scale, not global
 thumbnails or sharpness and high-frequency energy, which can increase while
@@ -306,6 +354,10 @@ modes), per-stage evaluation counts for all four arms, unchanged planner
 results, bitwise-identical intermediate latents for arms sharing the
 intermediate sampler, the stage semantics of every mode, NAG preflight and
 Spectrum/NAG accounting with forecasting stages, recovery after an exception
-inside the final stage, and the independent restart schedule. Image quality,
+inside the final stage, the independent restart schedule (endpoints,
+minimum-sigma boundary, rejection before any model evaluation, stochastic
+increment ordering and stage-local noise state), opt-in profiling (no
+synchronization or CUDA statistics by default) and dormant option handling.
+Image quality,
 material coherence and GPU timing of any configuration are not established
 by these tests.

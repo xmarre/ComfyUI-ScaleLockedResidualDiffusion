@@ -1,6 +1,6 @@
 # Per-stage sampler selection
 
-`Krea 2 Turbo Flow-Aligned Regenerate` adds three inputs, appended after all
+`Krea 2 Turbo Flow-Aligned Regenerate` adds four inputs, appended after all
 existing inputs. Their defaults keep the previous behavior exactly.
 
 - `highres_sampler_name` (default `same_as_planner`): the solver for the
@@ -17,9 +17,16 @@ existing inputs. Their defaults keep the previous behavior exactly.
   schedule's knots. The restart noise, restart policy and the first stage's
   planner-aligned schedule are unchanged. Requires zero band-lock strengths.
 
+- `stage_profiling` (default off): synchronizes CUDA at each stage timing
+  mark and reports each stage's peak allocation. By default stage timings
+  use the host clock only, without synchronization or CUDA statistics.
+
 Each stage starts a fresh native solver. Logs report the effective
 planner, intermediate and final samplers, each stage's sampler and sigma
-range, and each stage's wall-clock time.
+range, and each stage's sampling-call and stage time. Solver-specific
+options of inactive selections are not built or validated. An infeasible
+`restart_stage_steps` grid is rejected before sampling where the restart
+sigma bounds it.
 
 SA-Solver PECE costs 2n−1 model evaluations on a fresh n-step pass and 2r on
 a first trajectory stage with r released steps; plain SA-Solver costs n and r

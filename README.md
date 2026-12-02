@@ -121,7 +121,8 @@ runtime and does not load weights independently.
   `same_as_planner`) selects the solver for the high-resolution diffusion
   stages and `final_sampler_name` (default `same_as_highres`) for the last
   one; `restart_stage_steps` (default 0) optionally sets the step count of
-  completed-latent restart stages independently of the planner schedule.
+  completed-latent restart stages independently of the planner schedule,
+  and `stage_profiling` (default off) enables synchronized per-stage timing.
   The defaults keep the previous single-solver behavior exactly. See
   [Per-stage sampler selection](docs/krea2-highres-sampler.md).
   - **Locked steps cost no target-resolution model evaluations with any

@@ -531,7 +531,8 @@ def main():
     assert pece2["16x20"] == sa3["16x20"] == 4
     assert torch.equal(pece2_sources[0], sa3_sources[0])
     release_sigma = sigma8[full_release]
-    assert pece2_start == starts == [release_sigma], (pece2_start, starts, release_sigma)
+    # The grid is built twice: validated before any model call, then executed.
+    assert pece2_start == starts == [release_sigma, release_sigma], (pece2_start, starts, release_sigma)
     restart["equal_evaluations"] = {"pece_2": pece2, "sa_3": sa3, "restart_sigma": release_sigma}
     # The schedule-derived grid and a 2-interval independent grid agree to the
     # resolution of ComfyUI's discretized sigma table.
@@ -542,7 +543,9 @@ def main():
     decision = budgets[-1]
     sigma4 = runtime.calculate_sigmas(model, "simple", 4, 1.0).tolist()
     chosen = decision.retimed_sigmas[0] if decision.retimed_sigmas is not None else sigma4[decision.index]
-    assert starts == [chosen] and auto_counts["24x28"] == 3, (starts, chosen, auto_counts)
+    # Pre-sampling check at the largest possible restart (the release), then the selected restart.
+    release4 = sigma4[next(i for i, v in enumerate(sigma4) if v <= 0.8)]
+    assert starts == [release4, chosen] and auto_counts["24x28"] == 3, (starts, release4, chosen, auto_counts)
     restart["adaptive"] = {"selected_sigma": chosen, "counts": auto_counts, "reason": decision.reason}
     # 10c. Inactive without a restart stage, and rejected with band locks
     #      before any model call.
@@ -577,6 +580,178 @@ def main():
         assert reports[-1]["outer_steps"] == 8 and reports[-1]["forecast"] > 0, reports[-1]
         restart["spectrum_final"] = {k: reports[-1][k] for k in ("actual", "forecast", "outer_steps")}
     summary["restart_stage_steps"] = restart
+
+    # 11. Corrective checks.
+    import logging
+    corrective = {}
+
+    class Capture(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.INFO)
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(record.getMessage())
+
+    runtime_logger = logging.getLogger(runtime.__name__)
+
+    def logged(fn):
+        handler = Capture()
+        level = runtime_logger.level
+        runtime_logger.addHandler(handler)
+        runtime_logger.setLevel(logging.INFO)
+        try:
+            fn()
+        finally:
+            runtime_logger.removeHandler(handler)
+            runtime_logger.setLevel(level)
+        return handler.lines
+
+    # 11a. Stage profiling is opt-in: the default path never asks for a
+    #      profiling device, synchronizes, or touches CUDA peak statistics.
+    hooks = {"device": 0, "sync": 0, "reset": 0, "peak": 0}
+    saved_hooks = {name: getattr(runtime, name) for name in
+                   ("_profiling_device", "_cuda_synchronize", "_cuda_reset_peak", "_cuda_peak_gib")}
+    fake_cuda = object()
+    runtime._profiling_device = lambda: (hooks.__setitem__("device", hooks["device"] + 1), fake_cuda)[1]
+    runtime._cuda_synchronize = lambda device: (hooks.__setitem__("sync", hooks["sync"] + 1), None)[1]
+    runtime._cuda_reset_peak = lambda device: (hooks.__setitem__("reset", hooks["reset"] + 1), None)[1]
+    runtime._cuda_peak_gib = lambda device: (hooks.__setitem__("peak", hooks["peak"] + 1), 1.25)[1]
+    try:
+        default_lines = logged(lambda: arm("sa_solver_pece", "sa_solver", **ladder))
+        default_hooks = dict(hooks)
+        assert default_hooks == {"device": 0, "sync": 0, "reset": 0, "peak": 0}, default_hooks
+        profiled_lines = logged(lambda: arm("sa_solver_pece", "sa_solver", stage_profiling=True, **ladder))
+    finally:
+        for name, value in saved_hooks.items():
+            setattr(runtime, name, value)
+    timing = [line for line in default_lines if line.startswith("Scale-Locked stage timing")]
+    profiled = [line for line in profiled_lines if line.startswith("Scale-Locked stage timing")]
+    assert len(timing) == len(profiled) == 3, (timing, profiled)  # planner, intermediate, final
+    assert all("clock=host" in line and "sampling_call_seconds=" in line and "stage_seconds=" in line
+               for line in timing), timing
+    assert all("clock=cuda_synchronized peak_allocated_gib=1.25" in line for line in profiled), profiled
+    # One device lookup per run; each stage resets/reads the peak once and
+    # synchronizes at stage start, call start, call end and stage end
+    # (the planner's stage and call start coincide).
+    assert hooks == {"device": 1, "sync": 3 + 4 * 2, "reset": 3, "peak": 3}, hooks
+    corrective["profiling"] = {"default": default_hooks, "profiled": dict(hooks), "lines": timing}
+
+    # 11b. An infeasible independent restart grid is rejected before any model
+    #      evaluation: normal scheduler, 7 steps, lock 0.01, 4 restart steps.
+    sigma_min = float(model.get_model_object("model_sampling").sigma_min)
+    normal7 = runtime.calculate_sigmas(model, "normal", 7, 1.0).tolist()
+    late_release = next(i for i, v in enumerate(normal7) if v <= 0.01)
+    late_sigma = normal7[late_release]
+    ms = model.get_model_object("model_sampling")
+    low, high = 0.0, 1.0
+    for _ in range(80):
+        middle = 0.5 * (low + high)
+        low, high = (middle, high) if float(ms.percent_to_sigma(1.0 - middle)) < late_sigma else (low, middle)
+    late_knots = [float(ms.percent_to_sigma(1.0 - 0.5 * (low + high) * (1 - k / 4))) for k in range(1, 4)]
+    assert late_knots[-1] < sigma_min < late_sigma, (late_knots, sigma_min, late_sigma)
+    for mode_extra in (dict(), dict(regeneration_mode="trajectory_auto_native")):
+        try:
+            run(sampler_name="euler", scheduler="normal", steps=7, composition_lock_sigma=0.01,
+                stage_megapixels="0.02", restart_stage_steps=4, **mode_extra)
+        except ValueError as exc:
+            assert "below the model's minimum sigma" in str(exc) and "checked before sampling" in str(exc), exc
+        else:
+            raise AssertionError("infeasible restart grid accepted")
+        assert calls == [], mode_extra
+    corrective["early_rejection"] = {"restart_sigma": late_sigma, "last_knot": late_knots[-1],
+                                     "sigma_min": sigma_min}
+
+    # 11c. Exact endpoints and the minimum-sigma boundary.
+    for n in (1, 2, 3, 5):
+        grid = original_restart_sigmas(model, release_sigma, n)
+        assert float(grid[0]) == float(torch.tensor(release_sigma, dtype=torch.float32)) and float(grid[-1]) == 0.0
+        assert len(grid) == n + 1 and bool((grid[1:] < grid[:-1]).all())
+    low, high = 0.0, 1.0
+    for _ in range(80):
+        middle = 0.5 * (low + high)
+        low, high = (middle, high) if float(ms.percent_to_sigma(1.0 - middle)) < sigma_min else (low, middle)
+    t_min = 0.5 * (low + high)
+    for n in (2, 4):
+        edge = float(ms.percent_to_sigma(1.0 - n * t_min))
+        grid = original_restart_sigmas(model, edge, n, dtype=torch.float64)
+        assert abs(float(grid[-2]) - sigma_min) <= 1e-6 * sigma_min, (n, grid, sigma_min)
+        try:
+            original_restart_sigmas(model, edge * (1 - 1e-3), n, dtype=torch.float64)
+        except ValueError as exc:
+            assert "below the model's minimum sigma" in str(exc)
+        else:
+            raise AssertionError("knot below sigma_min accepted")
+    # One interval has no positive interior knot to check.
+    assert original_restart_sigmas(model, sigma_min * 0.5, 1).tolist()[-1] == 0.0
+
+    # 11d. Independent grids with stochastic increments enabled.
+    noise_requests = []
+    sa_noise = runtime.Krea2PatchCoupledSANoise
+    original_call = sa_noise.__call__
+
+    def recording_call(self, sigma, sigma_next):
+        result = original_call(self, sigma, sigma_next)
+        # The matched interval index is the cursor before the base call advanced it.
+        noise_requests.append((id(self), self.stage_index, self.start_step + self.cursor - 1,
+                               round(float(sigma), 6), round(float(sigma_next), 6), tuple(self.sigmas),
+                               float(result.float().abs().mean())))
+        return result
+
+    def stochastic_run(n, **extra):
+        noise_requests.clear()
+        sa_noise.__call__ = recording_call
+        try:
+            result, counts, handoffs = arm("sa_solver", "sa_solver", restart_stage_steps=n, sa_eta=1.0,
+                                           sa_sde_start_percent=0.0, sa_sde_end_percent=1.0, **ladder, **extra)
+        finally:
+            sa_noise.__call__ = original_call
+        return result, counts, handoffs, list(noise_requests)
+
+    first, _, _, first_requests = stochastic_run(3)
+    second, _, _, second_requests = stochastic_run(3)
+    assert same(first, second)
+    strip = lambda requests: [r[1:] for r in requests]
+    assert strip(first_requests) == strip(second_requests)
+    final_requests = [r for r in first_requests if r[1] == 1]
+    assert len({r[0] for r in final_requests}) == 1 and final_requests[0][0] not in {
+        r[0] for r in first_requests if r[1] != 1}  # a fresh, stage-local noise sampler
+    executed = original_restart_sigmas(model, release_sigma, 3).tolist()
+    pairs = [(round(a, 6), round(b, 6)) for a, b in zip(executed, executed[1:]) if b > 0.0]
+    assert [(r[3], r[4]) for r in final_requests] == pairs, (final_requests, pairs)
+    assert [r[2] for r in final_requests] == [full_release + k for k in range(len(pairs))], final_requests
+    assert all(r[6] > 0.0 for r in final_requests)
+    # Different grids share the restart index's keys but not their intervals.
+    _, _, _, schedule_requests = stochastic_run(0)
+    schedule_final = [r for r in schedule_requests if r[1] == 1]
+    assert [r[2] for r in schedule_final] == [full_release]
+    assert (schedule_final[0][3], schedule_final[0][4]) != (final_requests[0][3], final_requests[0][4])
+    # With the default SDE window the equal-evaluation restart stages are deterministic.
+    noise_requests.clear()
+    sa_noise.__call__ = recording_call
+    try:
+        arm("sa_solver_pece", "sa_solver_pece", restart_stage_steps=2, **ladder)
+        arm("sa_solver_pece", "sa_solver", restart_stage_steps=3, **ladder)
+    finally:
+        sa_noise.__call__ = original_call
+    assert not [r for r in noise_requests if r[1] == 1], noise_requests
+    corrective["stochastic_restart"] = {"final_requests": [r[2:5] for r in final_requests],
+                                        "schedule_final": [r[2:5] for r in schedule_final]}
+
+    # 11e. A dormant intermediate selection builds no solver options natively.
+    single_dormant, _ = run(sampler_name="euler", highres_sampler_name="sa_solver", final_sampler_name="euler",
+                            steps=8, sa_sde_start_percent=0.9, sa_sde_end_percent=0.1)
+    single_euler, _ = run(sampler_name="euler", steps=8)
+    assert same(single_dormant, single_euler)
+    try:
+        run(sampler_name="euler", highres_sampler_name="sa_solver", final_sampler_name="euler",
+            sa_sde_start_percent=0.9, sa_sde_end_percent=0.1, **ladder)
+    except ValueError as exc:
+        assert "SA-Solver" in str(exc), exc
+    else:
+        raise AssertionError("invalid options of an active intermediate sampler accepted")
+    assert calls == []
+    summary["corrective"] = corrective
     print(json.dumps({"case": "highres_sampler", "summary": summary}, default=str))
     print("krea2 high-resolution sampler smoke: ok")
 
