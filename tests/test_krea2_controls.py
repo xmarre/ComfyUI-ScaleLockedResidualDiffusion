@@ -199,6 +199,7 @@ def test_existing_widget_slots_and_explicit_defaults():
         "final_sampler_name",
         "restart_stage_steps",
         "stage_profiling",
+        "restart_noise",
     ]
     assert schema["optional"]["highres_sampler_name"][0] == ["same_as_planner", *SAMPLERS]
     assert schema["optional"]["highres_sampler_name"][1]["default"] == "same_as_planner"
@@ -206,6 +207,8 @@ def test_existing_widget_slots_and_explicit_defaults():
     assert schema["optional"]["final_sampler_name"][1]["default"] == "same_as_highres"
     assert schema["optional"]["restart_stage_steps"][1]["default"] == 0
     assert schema["optional"]["stage_profiling"][1]["default"] is False
+    assert schema["optional"]["restart_noise"][0] == ["coupled", "independent"]
+    assert schema["optional"]["restart_noise"][1]["default"] == "coupled"
     assert schema["optional"]["nag_enabled"][1]["default"] is False
     assert [schema["optional"][k][1]["default"] for k in NAG_WIDGETS[1:]] == [3.0, 2.5, 0.25, "all", 1.0, 0.0]
     assert schema["optional"]["nag_stage_scope"][0] == ["all", "planner_only", "refinement_only"]
@@ -1138,3 +1141,17 @@ def test_learned_upscale_only_builds_no_high_resolution_solver_options():
     with pytest.raises(ValueError, match="invalid ER-SDE options"):
         node.sample(*args, sampler_name="er_sde", regeneration_mode="planner_final_upscale_only")
     assert calls == []
+
+
+def test_restart_noise_defaults_to_coupled_and_is_forwarded_only_when_independent():
+    node, calls, args = _node()
+    node.sample(*args)
+    assert "restart_noise" not in calls[0]
+    node, calls, args = _node()
+    node.sample(*args, restart_noise="independent")
+    assert calls[0]["restart_noise"] == "independent"
+    for value in ("Independent", "", None, True):
+        node, calls, args = _node()
+        with pytest.raises(ValueError, match="restart_noise"):
+            node.sample(*args, restart_noise=value)
+        assert calls == []

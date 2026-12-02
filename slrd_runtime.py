@@ -1487,8 +1487,19 @@ def _run_resolution_ladder(
     final_sampler_name: Optional[str] = None,
     final_sampler_options: Optional[dict] = None,
     restart_stage_steps: int = 0,
+    restart_noise: str = "coupled",
 ) -> ScaleLockedSampleResult:
     """Refine through increasing resolutions, each stage finishing its image.
+
+    ``restart_noise`` selects the forward noise of completed-latent restarts
+    (every stage after the first). ``coupled`` (legacy) lifts the previous
+    stage's noise, so the restart noise is statistically dependent on the
+    noise that generated the completed source, and stochastic increments are
+    regenerated from the run's stream at the same absolute steps.
+    ``independent`` draws a fresh deterministic root per restart stage and a
+    stage-local increment stream, so the restart is an ordinary forward
+    corruption of the completed source. The first stage always keeps its
+    planner-coupled noise.
 
     ``restart_stage_steps > 0`` gives every completed-latent restart stage
     (every stage after the first) that many intervals from its selected
@@ -1579,13 +1590,46 @@ def _run_resolution_ladder(
         stage_latent = highres_latent if final else resize_latent_dict(highres_latent, hw)
         stage_samples = stage_latent["samples"]
         seed = detail_seed if final else _stage_seed(detail_seed, index)
-        stage_noise = _build_highres_noise(
-            highres_latent=stage_latent,
-            lowres_noise=stage_noise,
-            seed=seed,
-            hf_strength=nested_noise_strength,
-            mode=noise_mode,
-        )
+        independent_restart = (finished is not None and restart_noise == "independent"
+                               and torch.count_nonzero(lowres_noise).item() > 0)
+        if independent_restart:
+            # A completed-latent restart is a new forward corruption
+            # q(x_sigma | completed source). Its noise must not be lifted from
+            # the field that generated that source, so draw a fresh
+            # deterministic low-resolution root in the img2img restart seed
+            # domain and lift it with the stage's own patch-coupled spatial
+            # construction (the same construction planner_final_img2img uses).
+            restart_root = prepare_noise(
+                lowres_latent["samples"],
+                seed=_img2img_root_seed(stochastic_seed, index),
+                batch_inds=lowres_latent.get("batch_index"),
+                disable_noise=False,
+            ).to(device=stage_samples.device, dtype=stage_samples.dtype, non_blocking=True)
+            stage_noise = _build_highres_noise(
+                highres_latent=stage_latent,
+                lowres_noise=restart_root,
+                seed=seed,
+                hf_strength=nested_noise_strength,
+                mode=noise_mode,
+            )
+            del restart_root
+        else:
+            # First stage: the planner-coupled trajectory noise. Legacy
+            # ("coupled") restarts lift the previous stage's noise.
+            stage_noise = _build_highres_noise(
+                highres_latent=stage_latent,
+                lowres_noise=stage_noise,
+                seed=seed,
+                hf_strength=nested_noise_strength,
+                mode=noise_mode,
+            )
+        if finished is not None:
+            _LOGGER.info(
+                "Krea 2 restart stage %d noise: %s", index,
+                (f"independent forward noise (root seed domain img2img_root[{index}], stochastic increments "
+                 f"img2img_sde[{index}])") if independent_restart else
+                "coupled (lifted from the previous stage's noise; stochastic increments share the run's stream)",
+            )
 
         stage_start = release
         stage_sigmas = sigmas[stage_start:]
@@ -1694,7 +1738,10 @@ def _run_resolution_ladder(
         if stage_sampler_name in SNR_SOLVER_NAMES:
             sampler = _krea2_sampler_object(
                 stage_sampler_name, stage_sampler_options, model=model, low_shape=tuple(lowres_noise.shape),
-                stage_shapes=shapes, stage_index=index, seed=stochastic_seed,
+                stage_shapes=shapes, stage_index=index,
+                # Independent restarts draw stage-local increments; they must
+                # not regenerate increments consumed at the same absolute steps.
+                seed=_img2img_sde_seed(stochastic_seed, index) if independent_restart else stochastic_seed,
                 start_step=0 if finished is None else stage_start,
                 sigmas=stage_sigmas, noise_like=stage_noise,
             )
@@ -1776,6 +1823,8 @@ def _run_resolution_ladder(
         denoised = out
     return ScaleLockedSampleResult(output=out, lowres_planner=clean_latent(lowres_out), denoised_output=denoised)
 
+
+RESTART_NOISE_MODES = ("coupled", "independent")
 
 REGENERATION_MODES = ("trajectory", "planner_final_img2img", "planner_final_upscale_only", "planner_final_native_refine",
                       "spectral_progressive", "trajectory_auto", "trajectory_auto_native")
@@ -2662,6 +2711,7 @@ def _run_scale_locked_ksampler(
     final_sampler_name: Optional[str] = None,
     final_sampler_options: Optional[dict] = None,
     restart_stage_steps: int = 0,
+    restart_noise: str = "coupled",
 ) -> ScaleLockedSampleResult:
     if steps < 1:
         raise ValueError("steps must be >= 1")
@@ -2755,6 +2805,12 @@ def _run_scale_locked_ksampler(
         restart_stage_steps = 0
     if restart_stage_steps and (config.lock_strength != 0.0 or config.mid_strength != 0.0):
         raise ValueError("restart_stage_steps requires coarse_lock_strength and mid_lock_strength of 0")
+    if restart_noise not in RESTART_NOISE_MODES:
+        raise ValueError(f"restart_noise must be one of {', '.join(RESTART_NOISE_MODES)}")
+    if restart_noise != "coupled" and not (trajectory and stage_hw):
+        _LOGGER.info("Scale-Locked restart_noise=%s is inactive: %s has no completed-latent trajectory "
+                     "restart stage", restart_noise, regeneration_mode)
+        restart_noise = "coupled"
     _LOGGER.info(
         "Scale-Locked samplers: planner_sampler=%s intermediate_sampler=%s final_sampler=%s",
         sampler_name,
@@ -2970,6 +3026,7 @@ def _run_scale_locked_ksampler(
             highres_min_step_fraction=highres_min_step_fraction,
             final_sampler_name=final_sampler_name, final_sampler_options=final_sampler_options,
             restart_stage_steps=restart_stage_steps,
+            restart_noise=restart_noise,
         )
 
     single_stage_start = clock.begin_stage()

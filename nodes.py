@@ -610,6 +610,15 @@ class Krea2TurboFlowAlignedRegenerate:
                                "On: synchronize the CUDA device at every stage timing mark and report each "
                                "stage's CUDA peak allocation (resets the process-wide CUDA peak statistics). "
                                "Profiling adds synchronization points; use it only for measurements."}),
+                "restart_noise": (["coupled", "independent"], {"default": "coupled",
+                    "tooltip": "Forward noise of completed-latent restart stages (every trajectory stage after the "
+                               "first). coupled (default, previous behavior): the restart noise is lifted from the "
+                               "previous stage's noise, which generated the completed source, and stochastic "
+                               "increments reuse the run's stream at the same steps. independent: each restart "
+                               "draws its own deterministic noise and stochastic increments, so it re-noises the "
+                               "completed source as an ordinary forward corruption. The first trajectory stage "
+                               "keeps its planner-coupled noise either way; the completed source and the restart "
+                               "sigma are unchanged. Inactive in other modes and without intermediate stages."}),
             },
         }
 
@@ -666,6 +675,7 @@ class Krea2TurboFlowAlignedRegenerate:
         final_sampler_name="same_as_highres",
         restart_stage_steps=0,
         stage_profiling=False,
+        restart_noise="coupled",
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
@@ -751,6 +761,8 @@ class Krea2TurboFlowAlignedRegenerate:
             raise ValueError("restart_stage_steps must be an integer between 0 and 64")
         if type(stage_profiling) is not bool:
             raise ValueError("stage_profiling must be a boolean")
+        if restart_noise not in ("coupled", "independent"):
+            raise ValueError(f"restart_noise must be coupled or independent, not {restart_noise!r}")
         inherit_highres = highres_sampler_name == "same_as_planner"
         effective_highres = sampler_name if inherit_highres else highres_sampler_name
         inherit_final = final_sampler_name == "same_as_highres"
@@ -996,6 +1008,7 @@ class Krea2TurboFlowAlignedRegenerate:
                                               "final_sampler_options": final_options}),
                 **({"restart_stage_steps": int(restart_stage_steps)} if restart_stage_steps else {}),
                 **({"stage_profiling": True} if stage_profiling else {}),
+                **({"restart_noise": restart_noise} if restart_noise != "coupled" else {}),
             )
         _report_krea2_nag(nag_request)
         output, denoised_output = result.output, result.denoised_output
