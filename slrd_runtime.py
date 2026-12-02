@@ -1281,9 +1281,14 @@ def sample_with_runtime(
     callback = make_preview_callback(runtime.model, len(sigmas) - 1, x0_output)
     if diagnostics is not None:
         diagnostics.set_planner(runtime.lowres_out["samples"])
+        noise_mask = runtime.highres_latent.get("noise_mask", None)
         callback = diagnostics.wrap(
             callback, stage=0, stage_hw=tuple(latent_samples.shape[-2:]), sigmas=sigmas,
             noise=runtime.highres_noise, source=runtime.lowres_out["samples"], lock_sigma=config.full_lock_sigma,
+            # A latent noise mask makes the sampler non-affine in the noise; no decomposition.
+            noise_parts=(None if isinstance(noise_mask, torch.Tensor)
+                         else _noise_only_replay(runtime.model, sampler, sigmas, runtime.highres_noise,
+                                                 runtime.noise_seed)),
         )
     noise_mask = runtime.highres_latent.get("noise_mask", None)
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
@@ -1794,6 +1799,7 @@ def _run_resolution_ladder(
                 lock_sigma=config.full_lock_sigma,
                 enlarged_source=None if finished is None else start_latent,
                 completed_source=finished,
+                noise_parts=_noise_only_replay(model, sampler, stage_sigmas, stage_noise, seed),
             )
         try:
             call_start = clock.mark()
@@ -1891,6 +1897,55 @@ def img2img_refinement_sigmas(sigmas: torch.Tensor, start_sigma: float) -> tuple
     if not bool(tail[0] > tail[1]):
         raise ValueError("img2img_start_sigma must exceed the next native schedule sigma")
     return index, tail
+
+
+class _NoiseOnlyModel:
+    """Model stand-in for a native noise-only replay: every prediction is zero."""
+
+    def __init__(self, model):
+        self.model_patcher = model
+        self.inner_model = model.model
+        self.cfg = 1.0
+
+    def __call__(self, x, sigma, model_options=None, seed=None, **kwargs):
+        return torch.zeros_like(x)
+
+
+def _noise_only_replay(model, sampler, sigmas: torch.Tensor, noise: torch.Tensor, seed) -> Optional[dict]:
+    """Propagated-noise part of every state a native sampler call visits.
+
+    Diagnostics only. The native samplers used here are affine in their
+    initial state, their denoised predictions and their stochastic
+    increments, with coefficients that depend only on the sigmas. Replaying
+    the same native ``KSAMPLER`` with zero predictions, a zero latent, the
+    same initial noise and a fresh copy of the same increment stream
+    therefore yields the exact noise contribution ``n_i`` of each state
+    ``x_i`` (the state entering the step ``i`` evaluation), and
+    ``x_i - n_i`` is the exact contribution of the predictions and of the
+    start latent. That signal part is an algebraic decomposition: it need
+    not be independent of the noise, and it is not a clean image; its
+    ``(1 - sigma)``-normalized form is the comparable image-scale quantity.
+    Returns ``None`` when the sampler is not a native ``KSAMPLER``.
+    """
+    if not isinstance(sampler, comfy.samplers.KSAMPLER):
+        return None
+    options = {}
+    for key, value in sampler.extra_options.items():
+        # Stateful increment samplers must start from their initial state.
+        options[key] = copy.deepcopy(value) if key == "noise_sampler" else value
+    replay = comfy.samplers.KSAMPLER(sampler.sampler_function, extra_options=options,
+                                     inpaint_options=sampler.inpaint_options)
+    device = getattr(model, "load_device", noise.device)
+    noise = noise.to(device=device, dtype=torch.float32)
+    states: dict = {}
+
+    def record(step, x0, x, total_steps):
+        states[int(step)] = x.detach().clone()
+
+    with torch.no_grad():
+        replay.sample(_NoiseOnlyModel(model), sigmas.to(device), {"model_options": {}, "seed": seed}, record,
+                      noise, latent_image=torch.zeros_like(noise), denoise_mask=None, disable_pbar=True)
+    return states
 
 
 class Krea2HandoffDiagnostics:
@@ -2094,7 +2149,8 @@ class Krea2HandoffDiagnostics:
     def wrap(self, callback, *, stage: int, stage_hw, sigmas: torch.Tensor, noise: torch.Tensor,
              source: Optional[torch.Tensor], lock_sigma: Optional[float],
              enlarged_source: Optional[torch.Tensor] = None,
-             completed_source: Optional[torch.Tensor] = None):
+             completed_source: Optional[torch.Tensor] = None,
+             noise_parts: Optional[dict] = None):
         if self.reference is None:
             raise RuntimeError("handoff diagnostics need the finished planner first")
         sigma_values = [float(v) for v in sigmas.detach().cpu().tolist()]
@@ -2134,7 +2190,24 @@ class Krea2HandoffDiagnostics:
                     "sigma": sigma, "locked": bool(locked),
                     "x0_vs_planner_lowband": self._rel(resize_4d_tensor(pred, planner_hw), self.reference),
                 }
+                if noise_parts is not None and step in noise_parts and 0.0 < sigma < 1.0:
+                    # Exact, solver-consistent decomposition x = signal + noise
+                    # part (see _noise_only_replay); normalized by (1 - sigma).
+                    signal = (x.detach().to(device="cpu", dtype=torch.float32)
+                              - noise_parts[step].to(device="cpu", dtype=torch.float32))
+                    normalized = signal / (1.0 - sigma)
+                    record["state_signal_vs_planner_lowband"] = self._rel(
+                        resize_4d_tensor(normalized, planner_hw), self.reference)
+                    if source_in is not None:
+                        record["state_signal_vs_stage_source"] = self._rel(normalized, source_in)
+                    if self.save and (step == 0 or (state["previous_locked"] is True and not locked)):
+                        self._save(f"stage{stage}_step{step:03d}_signal_normalized",
+                                   self.model.model.process_latent_out(normalized))
                 if 0.0 < sigma < 0.99:
+                    # Legacy approximation: subtracts only the initial noise
+                    # field. Exact only when the state's noise part stays
+                    # sigma * noise_scale * initial_noise (deterministic
+                    # flow-Euler-type updates); see state_signal_*.
                     clean = (x.detach().to(device="cpu", dtype=torch.float32)
                              - sigma * noise_scale * noise.detach().to(device="cpu", dtype=torch.float32)
                              ) / (1.0 - sigma)
@@ -2464,6 +2537,7 @@ def _run_planner_final_img2img(
             callback = diagnostics.wrap(
                 callback, stage=index, stage_hw=hw, sigmas=stage_sigmas, noise=stage_noise,
                 source=source, lock_sigma=None, enlarged_source=start_latent,
+                noise_parts=_noise_only_replay(model, sampler, stage_sigmas, stage_noise, seed),
             )
         call_start = clock.mark()
         source = guider.sample(

@@ -23,6 +23,7 @@ Diagnostic evidence, not a quality test:
    positions under non-integral ratios.
 """
 import argparse
+import copy
 import json
 import math
 from pathlib import Path
@@ -379,6 +380,73 @@ def main():
     summary["replica_er_sde"] = "bitwise equal to native sample_er_sde for max_stage 3/2/1, stochastic and s_noise=0"
     summary["displaced_contour_fixture_er_sde"] = er_fixture
 
+    # 4c. The same release state over the 7-step and 14-step released grids
+    #     (identical release sigma), native first-order SA-Solver and
+    #     deterministic first-order ER-SDE with its native noise scaler. More
+    #     intervals weaken the retained contour; the field disagreement the
+    #     fixture assumes is unchanged. A synthetic field, not a trained model.
+    sig14 = runtime.calculate_sigmas(model, "simple", 14, 1.0).to(d64)
+    released7 = sig7[release:]
+    released14 = sig14[int(torch.nonzero(sig14 <= sig7[release] + 1e-9)[0]):]
+    assert torch.equal(released14[0], released7[0])
+    release_sigma = float(sig7[release])
+    fixed_release = (1.0 - release_sigma) * planner_pred  # first-order release state of a constant planner field
+
+    def retaining(x, sigma, step=None):
+        s = float(sigma.flatten()[0]) if isinstance(sigma, torch.Tensor) else float(sigma)
+        return 0.5 * (x / (1.0 - s)) + 0.5 * native_pred
+
+    grids = {}
+    for label, released in (("7", released7), ("14", released14)):
+        sa = ks.sample_sa_solver(Scripted(retaining), fixed_release.clone(), released, extra_args={"seed": 0},
+                                 disable=True, tau_func=lambda s: 0.0, predictor_order=1, corrector_order=0)
+        er = ks.sample_er_sde(Scripted(retaining), fixed_release.clone(), released, extra_args={"seed": 0},
+                              disable=True, s_noise=0.0, max_stage=1)
+        grids[label] = {}
+        for solver, out in (("sa_first_order", sa), ("er_sde_first_order_s_noise_0", er)):
+            a0, a1 = boundary_strength(out)
+            grids[label][solver] = round(a0 / a1, 6)
+    assert abs(grids["7"]["sa_first_order"] - 0.548370) < 2e-5 and abs(grids["14"]["sa_first_order"] - 0.329008) < 2e-5
+    assert abs(grids["7"]["er_sde_first_order_s_noise_0"] - 0.536069) < 2e-5
+    assert abs(grids["14"]["er_sde_first_order_s_noise_0"] - 0.316597) < 2e-5
+    summary["released_grid_comparison"] = {"released_7": [round(float(v), 9) for v in released7],
+                                           "released_14": [round(float(v), 9) for v in released14],
+                                           "secondary_primary_ratio": grids}
+
+    # 4d. Drifting planner contours: each locked prediction places the
+    #     boundary at a different position. First-order integration (no
+    #     multistep history) keeps every one of them in the release state,
+    #     with weights fixed by the schedule.
+    positions = [18.5, 22.5, 26.5, 30.5, 34.5]  # one per locked step 0..4
+    peak = float(edge(0.5).flatten()[1] - edge(0.5).flatten()[0])  # finite-difference peak of one unit edge
+
+    def drifting(x, sigma, step=None):
+        s = float(sigma)  # Scripted passes the sigma as a float
+        index = int(torch.argmin((effective7[:-1] - s).abs()))
+        return edge(positions[index]) if index < release else native_pred
+
+    drift = {}
+    for solver, run_prefix in (
+            ("sa_first_order", lambda m: ks.sample_sa_solver(m, torch.zeros(1, 1, 1, width, dtype=d64),
+                                                             sig7[:release + 1], extra_args={"seed": 0}, disable=True,
+                                                             tau_func=lambda s: 0.0, predictor_order=1,
+                                                             corrector_order=0)),
+            ("er_sde_first_order_s_noise_0", lambda m: ks.sample_er_sde(m, torch.zeros(1, 1, 1, width, dtype=d64),
+                                                                        sig7[:release + 1], extra_args={"seed": 0},
+                                                                        disable=True, s_noise=0.0, max_stage=1))):
+        state = run_prefix(Scripted(drifting))
+        derivative = (state[..., 1:] - state[..., :-1]).flatten()
+        measured = [round(float(derivative[int(p)].abs()) / peak, 6) for p in positions]
+        drift[solver] = measured
+        assert all(m > 0.01 for m in measured), (solver, measured)
+    # For first-order SA (flow Euler) the weight of locked prediction k in the
+    # release state is sigma_r * (1/sigma_{k+1} - 1/sigma_k).
+    euler_weights = [round(float(effective7[release] * (1 / effective7[k + 1] - 1 / effective7[k])), 6)
+                     for k in range(release)]
+    assert all(abs(a - b) < 1e-3 for a, b in zip(drift["sa_first_order"], euler_weights)), (drift, euler_weights)
+    summary["drifting_planner_contours"] = {"positions": positions, "release_state_weights": drift,
+                                            "flow_euler_weights": euler_weights}
+
     # 5. Planner anchor audit on the real runtime (PECE planner and target).
     node = package.NODE_CLASS_MAPPINGS["Krea2TurboFlowAlignedRegenerate"]()
     g = torch.Generator().manual_seed(23)
@@ -440,6 +508,139 @@ def main():
         shifts[f"{src}->{dst}"] = round(crossing - expected, 4)
         assert abs(crossing - expected) < 0.25, (src, dst, crossing, expected)
     summary["edge_registration_shift_px"] = shifts
+    # 7. Solver-consistent release-state decomposition (diagnostics helper).
+    #    Every native sampler call of a real run is recorded. Its states x_i
+    #    are split with runtime._noise_only_replay into a noise part n_i and
+    #    a signal part x_i - n_i; the signal part must equal an independent
+    #    prediction-only replay (recorded predictions, zero initial noise,
+    #    zero increments, same start latent).
+    import inspect
+    import logging
+    import comfy.samplers as cs
+    real_sample = cs.KSAMPLER.sample
+    calls_recorded = []
+
+    class Recording:
+        def __init__(self, wrapped, predictions):
+            self._wrapped, self._predictions = wrapped, predictions
+
+        def __call__(self, x, sigma, **kwargs):
+            out = self._wrapped(x, sigma, **kwargs)
+            self._predictions.append(out.detach().clone())
+            return out
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+    def recording_sample(self, model_wrap, sigmas, extra_args, callback, noise, latent_image=None, denoise_mask=None,
+                         disable_pbar=False):
+        if isinstance(model_wrap, runtime._NoiseOnlyModel) or getattr(model_wrap, "_replay", False):
+            return real_sample(self, model_wrap, sigmas, extra_args, callback, noise, latent_image, denoise_mask,
+                               disable_pbar)
+        entry = {"sampler": self, "sigmas": sigmas.clone(), "noise": noise.clone(),
+                 "latent": None if latent_image is None else latent_image.clone(), "seed": extra_args.get("seed"),
+                 "options": {k: (copy.deepcopy(v) if k == "noise_sampler" else v)
+                             for k, v in self.extra_options.items()},
+                 "predictions": [], "states": {}}
+
+        def cb(step, x0, x, total):
+            entry["states"][int(step)] = x.detach().clone()
+            if callback is not None:
+                callback(step, x0, x, total)
+        out = real_sample(self, Recording(model_wrap, entry["predictions"]), sigmas, extra_args, cb, noise,
+                          latent_image, denoise_mask, disable_pbar)
+        calls_recorded.append(entry)
+        return out
+
+    class PredictionReplay:
+        _replay = True
+
+        def __init__(self, predictions):
+            self.model_patcher, self.inner_model, self.cfg = model, model.model, 1.0
+            self._iter = iter(predictions)
+
+        def __call__(self, x, sigma, **kwargs):
+            return next(self._iter).to(x.dtype)
+
+    decomposition = {}
+    cases = (("sa_solver default SDE window", dict(sampler_name="sa_solver")),
+             ("sa_solver deterministic (eta 0)", dict(sampler_name="sa_solver", sa_eta=0.0)),
+             ("sa_solver stochastic", dict(sampler_name="sa_solver", sa_sde_start_percent=0.0, sa_sde_end_percent=1.0)),
+             ("sa_solver_pece stochastic", dict(sampler_name="sa_solver_pece", sa_sde_start_percent=0.0,
+                                                sa_sde_end_percent=1.0)),
+             ("er_sde", dict(sampler_name="er_sde")),
+             ("er_sde ODE", dict(sampler_name="er_sde", er_sde_solver_type="ODE")),
+             ("euler ODE reference", dict(sampler_name="euler")))
+    for label, extra in cases:
+        calls_recorded.clear()
+        cs.KSAMPLER.sample = recording_sample
+        try:
+            with torch.inference_mode():
+                node.sample(model, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01, 0.0, 0.0,
+                            steps=8, stage_megapixels="0.02", restart_noise="independent", **extra)
+        finally:
+            cs.KSAMPLER.sample = real_sample
+        worst = legacy_worst = 0.0
+        noise_scale = float(getattr(ms, "noise_scale", 1.0))
+        for entry in calls_recorded:
+            replay_sampler = cs.KSAMPLER(entry["sampler"].sampler_function, extra_options=dict(entry["options"]),
+                                         inpaint_options=entry["sampler"].inpaint_options)
+            with torch.inference_mode():
+                parts = runtime._noise_only_replay(model, replay_sampler, entry["sigmas"], entry["noise"], entry["seed"])
+            options = dict(entry["options"])
+            if "noise_sampler" in inspect.signature(entry["sampler"].sampler_function).parameters:
+                options["noise_sampler"] = lambda a, b, _n=entry["noise"]: torch.zeros_like(_n, dtype=torch.float32)
+            signals = {}
+            with torch.inference_mode():
+                cs.KSAMPLER(entry["sampler"].sampler_function, extra_options=options,
+                            inpaint_options=entry["sampler"].inpaint_options).sample(
+                    PredictionReplay(entry["predictions"]), entry["sigmas"], {"model_options": {}, "seed": entry["seed"]},
+                    lambda step, x0, x, total: signals.__setitem__(int(step), x.detach().clone()),
+                    torch.zeros_like(entry["noise"], dtype=torch.float32),
+                    latent_image=(torch.zeros_like(entry["noise"], dtype=torch.float32) if entry["latent"] is None
+                                  else entry["latent"].float()),
+                    denoise_mask=None, disable_pbar=True)
+            assert set(parts) == set(entry["states"]) == set(signals), label
+            for step, state in entry["states"].items():
+                error = float((state.float() - parts[step] - signals[step]).abs().max())
+                scale = float(state.float().abs().max())
+                worst = max(worst, error / max(scale, 1e-12))
+                if step > 0:
+                    # Legacy approximation: subtract only sigma * noise_scale * initial noise.
+                    sigma_i = float(entry["sigmas"][step])
+                    legacy = state.float() - sigma_i * noise_scale * entry["noise"].float()
+                    legacy_worst = max(legacy_worst, float((legacy - signals[step]).norm()
+                                                           / signals[step].norm().clamp_min(1e-12)))
+        assert worst < 1e-5, (label, worst)
+        decomposition[label] = {"sampler_calls": len(calls_recorded), "max_relative_error": worst,
+                                "legacy_initial_noise_subtraction_relative_error": legacy_worst}
+    # The legacy subtraction is exact for the flow-Euler reference and not for
+    # the stochastic or ER-SDE updates.
+    assert decomposition["euler ODE reference"]["legacy_initial_noise_subtraction_relative_error"] < 1e-4
+    assert decomposition["er_sde"]["legacy_initial_noise_subtraction_relative_error"] > 1e-3
+    summary["release_state_decomposition"] = decomposition
+
+    # 7b. Diagnostics report the exact decomposition at every step.
+    lines = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+    handler = Capture(logging.INFO)
+    logger = logging.getLogger(runtime.__name__)
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        with torch.inference_mode():
+            node.sample(model, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01, 0.0, 0.0,
+                        steps=8, stage_megapixels="0.02", sampler_name="er_sde", handoff_diagnostics="log")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+    records = [line for line in lines if line.startswith("Krea 2 handoff diagnostics:")]
+    with_signal = [line for line in records if "state_signal_vs_planner_lowband" in line]
+    assert records and len(with_signal) == len(records), (len(records), len(with_signal))
     print(json.dumps({"case": "sa_handoff", "summary": summary}, default=str))
     print("krea2 SA handoff smoke: ok")
 
