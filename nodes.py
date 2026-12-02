@@ -387,7 +387,8 @@ class Krea2TurboFlowAlignedRegenerate:
                 "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 100.0, "step": 0.1, "round": 0.01,
                     "tooltip": "ComfyUI CFG. Krea 2 Turbo normally uses 1.0 (no classifier-free guidance). Higher values alter conditioning and require visual validation."}),
                 "sampler_name": (krea2_sampler_names(), {"default": "euler",
-                    "tooltip": "Solver for planner and target passes. Every option skips the target model during composition-locked steps and supports resolution stages. "
+                    "tooltip": "Solver for the planner, and for every higher-resolution pass while highres_sampler_name is "
+                               "same_as_planner. Every option skips the target model during composition-locked steps and supports resolution stages. "
                                "Euler reaches the lock release in closed form; the others run their native multistep update through the locked steps using the planner predictions. "
                                "ER-SDE and SA-Solver use native stochastic updates with patch-coupled noise across resolutions. "
                                "SA-Solver PECE retains separate predictor and correction evaluations. "
@@ -568,6 +569,14 @@ class Krea2TurboFlowAlignedRegenerate:
                                "each evaluation, including retimed and restarted stage schedules."}),
                 "nag_sigma_end": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
                     "tooltip": "Smallest denoiser sigma that uses NAG (inclusive). Must be below nag_sigma_start."}),
+                "highres_sampler_name": (["same_as_planner"] + krea2_sampler_names(), {"default": "same_as_planner",
+                    "tooltip": "Solver for every higher-resolution pass (intermediate and final stages, img2img "
+                               "refinements, and spectral-progressive segments after the first). same_as_planner "
+                               "(default) uses sampler_name, exactly as before. Each pass starts a fresh native "
+                               "solver; no solver history crosses resolutions. Solver steps are not model "
+                               "evaluations: SA-Solver PECE re-evaluates the corrected state after the first step "
+                               "(a 2-step pass costs 3 model evaluations, plain sa_solver 2). The sa_*, er_sde_* "
+                               "widgets configure whichever pass uses that solver."}),
             },
         }
 
@@ -620,6 +629,7 @@ class Krea2TurboFlowAlignedRegenerate:
         nag_stage_scope="all",
         nag_sigma_start=1.0,
         nag_sigma_end=0.0,
+        highres_sampler_name="same_as_planner",
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
@@ -688,37 +698,58 @@ class Krea2TurboFlowAlignedRegenerate:
             )
         if scheduler not in compat_scheduler_names():
             raise ValueError(f"Unsupported Krea 2 scheduler: {scheduler!r}")
+        if not isinstance(highres_sampler_name, str) or (
+                highres_sampler_name != "same_as_planner" and highres_sampler_name not in krea2_sampler_names()):
+            raise ValueError(
+                f"Unsupported Krea 2 high-resolution sampler {highres_sampler_name!r}; supported: "
+                f"same_as_planner, {', '.join(krea2_sampler_names())}"
+            )
+        inherit_highres = highres_sampler_name == "same_as_planner"
+        effective_highres = sampler_name if inherit_highres else highres_sampler_name
         sampler_options = None
         composition_lock_sigma = float(composition_lock_sigma)
         if not math.isfinite(composition_lock_sigma) or not 0.0 <= composition_lock_sigma <= 1.0:
             raise ValueError("composition_lock_sigma must be within [0, 1]")
         if not isinstance(getattr(model, "model", None), comfy.model_base.Krea2):
             raise ValueError("Krea 2 Turbo Flow-Aligned Regenerate requires a native ComfyUI Krea2 MODEL")
-        if sampler_name == "er_sde":
-            sampler_options = krea2_er_sde_options(
-                er_sde_solver_type, er_sde_max_stage, er_sde_eta, er_sde_s_noise
-            )
-            # Report the validated, effective backend values for each queued
-            # invocation. ODE/eta=0 force s_noise=0; the UI widgets alone
-            # cannot prove which parameters the sampler actually received.
-            er_scaler = sampler_options["noise_scaler"]
-            logger.info(
-                "Krea 2 ER-SDE invocation: solver_type=%s eta=%.6g "
-                "max_stage=%d s_noise=%.6g seed=%d",
-                er_scaler.solver_type, er_scaler.eta,
-                sampler_options["max_stage"], sampler_options["s_noise"], seed,
-            )
-        elif sampler_name in ("sa_solver", "sa_solver_pece"):
-            if type(sa_spectrum_forecasts) is not bool:
-                raise ValueError("sa_spectrum_forecasts must be a boolean")
-            if type(sa_planner_spectrum_forecasts) is not bool:
-                raise ValueError("sa_planner_spectrum_forecasts must be a boolean")
-            sampler_options = krea2_sa_solver_options(
-                model, eta=sa_eta, sde_start_percent=sa_sde_start_percent,
-                sde_end_percent=sa_sde_end_percent, s_noise=sa_s_noise,
-                predictor_order=sa_predictor_order, corrector_order=sa_corrector_order,
-                simple_order_2=sa_simple_order_2,
-            )
+        built_options = {}
+
+        def options_for(name):
+            # One validated option set per solver family, shared by every pass
+            # that uses that solver. Euler-family solvers take no options.
+            if name in built_options:
+                return built_options[name]
+            options = None
+            if name == "er_sde":
+                options = krea2_er_sde_options(
+                    er_sde_solver_type, er_sde_max_stage, er_sde_eta, er_sde_s_noise
+                )
+                # Report the validated, effective backend values for each queued
+                # invocation. ODE/eta=0 force s_noise=0; the UI widgets alone
+                # cannot prove which parameters the sampler actually received.
+                er_scaler = options["noise_scaler"]
+                logger.info(
+                    "Krea 2 ER-SDE invocation: solver_type=%s eta=%.6g "
+                    "max_stage=%d s_noise=%.6g seed=%d",
+                    er_scaler.solver_type, er_scaler.eta,
+                    options["max_stage"], options["s_noise"], seed,
+                )
+            elif name in ("sa_solver", "sa_solver_pece"):
+                if type(sa_spectrum_forecasts) is not bool:
+                    raise ValueError("sa_spectrum_forecasts must be a boolean")
+                if type(sa_planner_spectrum_forecasts) is not bool:
+                    raise ValueError("sa_planner_spectrum_forecasts must be a boolean")
+                options = krea2_sa_solver_options(
+                    model, eta=sa_eta, sde_start_percent=sa_sde_start_percent,
+                    sde_end_percent=sa_sde_end_percent, s_noise=sa_s_noise,
+                    predictor_order=sa_predictor_order, corrector_order=sa_corrector_order,
+                    simple_order_2=sa_simple_order_2,
+                )
+            built_options[name] = options
+            return options
+
+        sampler_options = options_for(sampler_name)
+        highres_options = sampler_options if inherit_highres else options_for(effective_highres)
         if not isinstance(latent_image, dict) or not isinstance(latent_image.get("samples"), torch.Tensor):
             raise TypeError("Krea 2 requires a LATENT dictionary with tensor samples")
         # Native ComfyUI uses four-channel EmptyLatentImage placeholders for Krea 2,
@@ -814,7 +845,7 @@ class Krea2TurboFlowAlignedRegenerate:
                 # planner_final_upscale_only never uses the composition lock.
                 lock_schedule = (
                     effective_er_sde_sigmas(torch.tensor(schedule, dtype=torch.float64), model).tolist()
-                    if sampler_name in ("er_sde", "sa_solver", "sa_solver_pece") else schedule
+                    if effective_highres in ("er_sde", "sa_solver", "sa_solver_pece") else schedule
                 )
                 release = full_lock_prefix_length(lock_schedule, composition_lock_sigma)
                 if release >= len(schedule) - 1:
@@ -858,7 +889,7 @@ class Krea2TurboFlowAlignedRegenerate:
         # Keep the opt-in out of ComfyUI sampler.extra_options and scope it to
         # this invocation. No numerical solver implementation is replaced.
         with sa_native_only_scope(
-            sampler_name in ("sa_solver", "sa_solver_pece") and not sa_spectrum_forecasts
+            bool({sampler_name, effective_highres} & {"sa_solver", "sa_solver_pece"}) and not sa_spectrum_forecasts
         ), krea2_nag_scope(nag_settings) as nag_request:
             result = run_scale_locked_ksampler(
                 model=model,
@@ -891,6 +922,9 @@ class Krea2TurboFlowAlignedRegenerate:
                 spectral_calibration=spectral_calibration,
                 spectral_tolerance=float(spectral_tolerance),
                 highres_min_step_fraction=float(highres_min_step_fraction),
+                # None keeps the legacy single-sampler call unchanged.
+                **({} if inherit_highres else {"highres_sampler_name": effective_highres,
+                                                "highres_sampler_options": highres_options}),
             )
         _report_krea2_nag(nag_request)
         output, denoised_output = result.output, result.denoised_output

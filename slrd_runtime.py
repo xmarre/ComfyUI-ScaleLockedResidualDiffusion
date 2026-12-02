@@ -1510,10 +1510,10 @@ def _run_resolution_ladder(
                     _LOGGER.info(
                         "Krea 2 high-res step budget: requested_steps=%d "
                         "available_after_release=%d selected_steps=%d "
-                        "fraction=%.2f stage=%d",
+                        "fraction=%.2f stage=%d sampler=%s",
                         requested, total_steps - release,
                         2 if decision.retimed_sigmas is not None else total_steps - decision.index,
-                        highres_min_step_fraction, index,
+                        highres_min_step_fraction, index, sampler_name,
                     )
                 stage_start = decision.index
                 retimed = decision.retimed_sigmas
@@ -1544,6 +1544,14 @@ def _run_resolution_ladder(
                 sigmas=stage_sigmas, noise_like=stage_noise,
             )
 
+        stage_steps = len(stage_sigmas) - 1
+        locked = release if finished is None and not euler else 0
+        _LOGGER.info(
+            "Krea 2 high-resolution stage %d/%d %sx%s: sampler=%s steps=%d%s sigma %.6f -> %.6f",
+            index + 1, len(sizes), hw[1] * 8, hw[0] * 8, sampler_name, stage_steps,
+            (" (%d composition-locked, answered by planner predictions)" % locked) if locked else "",
+            float(stage_sigmas[0]), float(stage_sigmas[-1]),
+        )
         stage_runtime = ScaleLockedRuntimeContext(
             model=model,
             highres_latent=stage_latent,
@@ -2168,6 +2176,9 @@ def _run_planner_final_img2img(
         else:
             sampler = comfy.samplers.sampler_object(sampler_name)
         guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
+        _LOGGER.info("Krea 2 img2img stage %d/%d %sx%s: sampler=%s steps=%d sigma %.6f -> %.6f",
+                     index + 1, len(sizes), hw[1] * 8, hw[0] * 8, sampler_name,
+                     len(stage_sigmas) - 1, float(stage_sigmas[0]), float(stage_sigmas[-1]))
         stage_x0: dict = {}
         callback = make_preview_callback(model, len(stage_sigmas) - 1, stage_x0)
         if diagnostics is not None:
@@ -2264,6 +2275,7 @@ def _run_spectral_progressive(
     highres_latent: dict, lowres_latent: dict, stage_hw: tuple, seed: int,
     sampler_options: Optional[dict], steps_at: list[int], thresholds: list[float], source: str,
     sa_planner_native_only: bool = False,
+    highres_sampler_name: Optional[str] = None, highres_sampler_options: Optional[dict] = None,
 ) -> ScaleLockedSampleResult:
     """One denoising trajectory that grows its grid at the planned steps.
 
@@ -2319,8 +2331,14 @@ def _run_spectral_progressive(
             segment_noise = state.to(torch.float32) / (aligned * noise_scale)
             state = None
             segment_latent = torch.zeros_like(segment_noise)
+        # The first segment is the planner; later segments are high-resolution
+        # passes. Each segment is a fresh native sampler call.
+        if index == 0 or highres_sampler_name is None:
+            segment_sampler, segment_options = sampler_name, sampler_options
+        else:
+            segment_sampler, segment_options = highres_sampler_name, highres_sampler_options
         sampler = _krea2_sampler_object(
-            sampler_name, sampler_options, model=model, low_shape=tuple(noise.shape),
+            segment_sampler, segment_options, model=model, low_shape=tuple(noise.shape),
             stage_shapes=shapes, stage_index=index - 1, seed=int(seed), start_step=start,
             sigmas=segment, noise_like=segment_noise,
         )
@@ -2342,7 +2360,7 @@ def _run_spectral_progressive(
                 segment_noise, segment_latent, sampler, segment, denoise_mask=None,
                 callback=callback, disable_pbar=disable_pbar, seed=int(seed),
             )
-        calls.append((hw, end - start, counter[0]))
+        calls.append((hw, end - start, counter[0], segment_sampler))
         del segment_noise, segment_latent
         if index == 0 and "x0" in x0_holder:
             lowres_x0 = x0_holder["x0"]
@@ -2358,7 +2376,8 @@ def _run_spectral_progressive(
             out = None
     _LOGGER.info(
         "Krea 2 spectral_progressive: %s",
-        "; ".join(f"{w * 8}x{h * 8}: {n} steps, {c} denoiser calls" for (h, w), n, c in calls),
+        "; ".join(f"{w * 8}x{h * 8}: sampler={name}, {n} steps, {c} denoiser calls"
+                  for (h, w), n, c, name in calls),
     )
     samples = out.to(comfy.model_management.intermediate_device())
     result = clean_latent(highres_latent)
@@ -2422,9 +2441,20 @@ def run_scale_locked_ksampler(
     spectral_calibration: Optional[dict] = None,
     spectral_tolerance: float = 0.01,
     highres_min_step_fraction: float = 0.25,
+    highres_sampler_name: Optional[str] = None,
+    highres_sampler_options: Optional[dict] = None,
 ) -> ScaleLockedSampleResult:
     if steps < 1:
         raise ValueError("steps must be >= 1")
+    # The planner sampler drives composition formation (planner pass and the
+    # first spectral-progressive segment). Every higher-resolution pass uses
+    # highres_sampler_name, constructed fresh per stage; None inherits the
+    # planner sampler and its options unchanged.
+    inherited = highres_sampler_name is None
+    if inherited:
+        highres_sampler_name, highres_sampler_options = sampler_name, sampler_options
+    _LOGGER.info("Krea 2 samplers: planner=%s high_resolution=%s (%s)", sampler_name,
+                 highres_sampler_name, "inherited from planner" if inherited else "explicit")
     if latent_upscale_method not in LATENT_UPSCALE_METHODS:
         raise ValueError(f"latent_upscale_method must be one of {', '.join(LATENT_UPSCALE_METHODS)}")
     if regeneration_mode == "planner_final_native_refine" and latent_upscale_method != "sesqui_wan21":
@@ -2530,6 +2560,9 @@ def run_scale_locked_ksampler(
     # alignment guard remains conservative for arbitrary ER-SDE samplers.
     if not (sampler_name in SNR_SOLVER_NAMES and sampler_options is not None):
         guard_sampler_alignment(sampler_name, sampler_guard)
+    if (highres_sampler_name != sampler_name
+            and not (highres_sampler_name in SNR_SOLVER_NAMES and highres_sampler_options is not None)):
+        guard_sampler_alignment(highres_sampler_name, sampler_guard)
     sigmas = calculate_sigmas(model, scheduler=scheduler, steps=steps, denoise=denoise)
     if sigmas.numel() == 0:
         out = clean_latent(highres_latent)
@@ -2554,6 +2587,7 @@ def run_scale_locked_ksampler(
             model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
             sigmas=sigmas, highres_latent=highres_latent, lowres_latent=lowres_latent,
             stage_hw=tuple(stage_hw), seed=int(seed), sampler_options=sampler_options,
+            highres_sampler_name=highres_sampler_name, highres_sampler_options=highres_sampler_options,
             steps_at=steps_at, thresholds=thresholds, source=source,
             sa_planner_native_only=sa_planner_native_only,
         )
@@ -2627,37 +2661,37 @@ def run_scale_locked_ksampler(
     if native_refine:
         return _run_planner_final_native_refine(
             model=model, positive=positive, negative=negative, cfg=cfg,
-            sampler_name=sampler_name, sigmas=sigmas, highres_latent=highres_latent,
+            sampler_name=highres_sampler_name, sigmas=sigmas, highres_latent=highres_latent,
             lowres_latent=lowres_latent, lowres_out=lowres_out, lowres_noise=lowres_noise,
             detail_seed=detail_seed, stochastic_seed=planner_seed,
             nested_noise_strength=nested_noise_strength, noise_mode=noise_mode,
             start_sigma=img2img_start_sigma,
             planner_fidelity_strength=planner_fidelity_strength,
             planner_detail_strength=planner_detail_strength,
-            sampler_options=sampler_options, diagnostics=diagnostics,
+            sampler_options=highres_sampler_options, diagnostics=diagnostics,
         )
     if img2img:
         return _run_planner_final_img2img(
             model=model, positive=positive, negative=negative, cfg=cfg,
-            sampler_name=sampler_name, sigmas=sigmas, highres_latent=highres_latent,
+            sampler_name=highres_sampler_name, sigmas=sigmas, highres_latent=highres_latent,
             lowres_latent=lowres_latent, lowres_out=lowres_out, lowres_noise=lowres_noise,
             detail_seed=detail_seed, stochastic_seed=planner_seed,
             nested_noise_strength=nested_noise_strength, noise_mode=noise_mode,
             stage_hw=tuple(stage_hw), start_sigma=img2img_start_sigma,
             planner_fidelity_strength=planner_fidelity_strength,
             planner_detail_strength=planner_detail_strength,
-            sampler_options=sampler_options, diagnostics=diagnostics,
+            sampler_options=highres_sampler_options, diagnostics=diagnostics,
             latent_upscale_method=latent_upscale_method,
         )
 
     if stage_hw:
         return _run_resolution_ladder(
             model=model, positive=positive, negative=negative, cfg=cfg,
-            sampler_name=sampler_name, sigmas=sigmas, highres_latent=highres_latent,
+            sampler_name=highres_sampler_name, sigmas=sigmas, highres_latent=highres_latent,
             lowres_latent=lowres_latent, lowres_out=lowres_out, anchors_x0=anchors_x0,
             planner_sigmas=planner_sigmas, lowres_noise=lowres_noise, detail_seed=detail_seed,
             stochastic_seed=planner_seed, nested_noise_strength=nested_noise_strength, noise_mode=noise_mode,
-            config=config, stage_hw=tuple(stage_hw), sampler_options=sampler_options,
+            config=config, stage_hw=tuple(stage_hw), sampler_options=highres_sampler_options,
             pece_corrected_anchors=pece_corrections, diagnostics=diagnostics,
             latent_upscale_method=latent_upscale_method,
             auto_refinement=auto_refinement,
@@ -2685,14 +2719,17 @@ def run_scale_locked_ksampler(
     )
     guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
     sampler = _krea2_sampler_object(
-        sampler_name, sampler_options, model=model, low_shape=tuple(lowres_noise.shape),
+        highres_sampler_name, highres_sampler_options, model=model, low_shape=tuple(lowres_noise.shape),
         stage_shapes=(tuple(runtime.highres_noise.shape),), stage_index=0,
         seed=planner_seed, start_step=0, sigmas=sigmas, noise_like=runtime.highres_noise,
     )
+    _LOGGER.info("Krea 2 high-resolution pass %sx%s: sampler=%s steps=%d",
+                 highres_latent["samples"].shape[-1] * 8, highres_latent["samples"].shape[-2] * 8,
+                 highres_sampler_name, len(sigmas) - 1)
     # The closed-form lock handoff is exact only for the flow-matching Euler update.
     analytic_full_lock = (
         config.full_lock_sigma is not None
-        and _normalize_sampler_name(sampler_name) == "euler"
+        and _normalize_sampler_name(highres_sampler_name) == "euler"
         and isinstance(_model_sampling_obj(model), comfy.model_sampling.CONST)
     )
     # Other solvers integrate the locked prefix natively; answering those steps

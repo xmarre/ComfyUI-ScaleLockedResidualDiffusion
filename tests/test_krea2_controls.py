@@ -57,6 +57,7 @@ def _node(planned=()):
     results = []
     log_lines = []
     planning = []
+    native_only = []
     model = SimpleNamespace(
         model=Krea2(),
         get_model_object=lambda name: SimpleNamespace(shift=1.15),
@@ -111,7 +112,7 @@ def _node(planned=()):
             ),
         },
         "krea2_sa_solver_options": lambda model, **kwargs: kwargs,
-        "sa_native_only_scope": lambda enabled: nullcontext(),
+        "sa_native_only_scope": lambda enabled: (native_only.append(enabled), nullcontext())[1],
         "krea2_nag": krea2_nag,
         "krea2_nag_scope": lambda settings: nullcontext(None),
         "SNR_SOLVER_NAMES": frozenset({"er_sde", "sa_solver", "sa_solver_pece"}),
@@ -132,6 +133,7 @@ def _node(planned=()):
     latent = {"samples": torch.zeros(1, 16, 200, 200)}
     base_args = (model, "positive", "negative", latent, 42, 1.0, 0.0, 0.0)
     node.planning = planning
+    node.native_only = native_only
     return node, calls, base_args
 
 
@@ -193,7 +195,10 @@ def test_existing_widget_slots_and_explicit_defaults():
         "patch_lattice_correction",
         # Appended: every earlier saved widget keeps its slot.
         *NAG_WIDGETS,
+        "highres_sampler_name",
     ]
+    assert schema["optional"]["highres_sampler_name"][0] == ["same_as_planner", *SAMPLERS]
+    assert schema["optional"]["highres_sampler_name"][1]["default"] == "same_as_planner"
     assert schema["optional"]["nag_enabled"][1]["default"] is False
     assert [schema["optional"][k][1]["default"] for k in NAG_WIDGETS[1:]] == [3.0, 2.5, 0.25, "all", 1.0, 0.0]
     assert schema["optional"]["nag_stage_scope"][0] == ["all", "planner_only", "refinement_only"]
@@ -935,3 +940,58 @@ def test_nag_example_workflow_uses_valid_node_inputs(monkeypatch):
     node.sample(model, positive, negative, latent, inputs["seed"], inputs["planner_megapixels"],
                 inputs["coarse_lock_strength"], inputs["mid_lock_strength"], **widgets)
     assert len(calls) == 1
+
+
+
+def test_legacy_and_inherited_high_resolution_sampler_keep_the_single_sampler_call():
+    legacy, legacy_calls, args = _node()
+    legacy.sample(*args, sampler_name="sa_solver_pece")
+    inherited, inherited_calls, args2 = _node()
+    inherited.sample(*args2, sampler_name="sa_solver_pece", highres_sampler_name="same_as_planner")
+    for calls in (legacy_calls, inherited_calls):
+        assert len(calls) == 1
+        assert "highres_sampler_name" not in calls[0] and "highres_sampler_options" not in calls[0]
+        assert calls[0]["sampler_name"] == "sa_solver_pece"
+    assert legacy_calls[0].keys() == inherited_calls[0].keys()
+
+
+@pytest.mark.parametrize("planner, highres", [
+    ("sa_solver_pece", "sa_solver"), ("sa_solver", "sa_solver_pece"), ("euler", "er_sde"),
+    ("er_sde", "sa_solver"), ("sa_solver_pece", "euler"), ("dpmpp_2m", "dpmpp_2m"),
+])
+def test_explicit_high_resolution_sampler_gets_its_own_validated_options(planner, highres):
+    node, calls, args = _node()
+    node.sample(*args, sampler_name=planner, highres_sampler_name=highres)
+    call = calls[0]
+    assert call["sampler_name"] == planner and call["highres_sampler_name"] == highres
+    family = lambda name: ("sa" if name.startswith("sa_solver") else "er" if name == "er_sde" else None)
+    for name, options in ((planner, call["sampler_options"]), (highres, call["highres_sampler_options"])):
+        if family(name) == "sa":
+            assert options["predictor_order"] == 3 and options["corrector_order"] == 4
+        elif family(name) == "er":
+            assert options["max_stage"] == 3 and "noise_scaler" in options
+        else:
+            assert options is None
+    # Same-family samplers receive the same validated widget values.
+    if family(planner) == family(highres) and family(planner) is not None:
+        assert call["sampler_options"] == call["highres_sampler_options"]
+
+
+@pytest.mark.parametrize("planner, highres, forecasts, expected", [
+    ("euler", "sa_solver", False, True),       # SA-only native scope covers an SA high-res pass
+    ("sa_solver_pece", "euler", False, True),
+    ("euler", "er_sde", False, False),
+    ("sa_solver_pece", "sa_solver", True, False),
+])
+def test_sa_native_only_scope_covers_either_sampler(planner, highres, forecasts, expected):
+    node, calls, args = _node()
+    node.sample(*args, sampler_name=planner, highres_sampler_name=highres, sa_spectrum_forecasts=forecasts)
+    assert node.native_only == [expected]
+
+
+@pytest.mark.parametrize("value", ["sa_solver_pecee", "", None, 3, "same-as-planner"])
+def test_invalid_high_resolution_sampler_is_rejected_before_sampling(value):
+    node, calls, args = _node()
+    with pytest.raises(ValueError, match="high-resolution sampler"):
+        node.sample(*args, highres_sampler_name=value)
+    assert calls == []
