@@ -1,6 +1,6 @@
 # Per-stage sampler selection
 
-`Krea 2 Turbo Flow-Aligned Regenerate` adds four inputs, appended after all
+`Krea 2 Turbo Flow-Aligned Regenerate` adds five inputs, appended after all
 existing inputs. Their defaults keep the previous behavior exactly.
 
 - `highres_sampler_name` (default `same_as_planner`): the solver for the
@@ -17,6 +17,11 @@ existing inputs. Their defaults keep the previous behavior exactly.
   schedule's knots. The restart noise, restart policy and the first stage's
   planner-aligned schedule are unchanged. Requires zero band-lock strengths.
 
+- `restart_noise` (default `coupled`, previous behavior): `independent` gives
+  every completed-latent trajectory restart its own deterministic forward
+  noise and stochastic increment stream instead of lifting the noise that
+  generated the restart's source. Planned to become the default after
+  production qualification.
 - `stage_profiling` (default off): synchronizes CUDA at each stage timing
   mark and reports each stage's peak allocation. By default stage timings
   use the host clock only, without synchronization or CUDA statistics.
@@ -37,3 +42,7 @@ and timing of any mixed configuration need validation on the target hardware;
 the documentation describes controlled comparisons.
 
 See [Per-stage sampler selection](../krea2-highres-sampler.md).
+
+Saved handoff diagnostics also contain the state and prediction of each
+released prediction request, including SA-Solver PECE corrections. See
+[High-resolution handoff investigation](../krea2-highres-handoff-investigation.md).

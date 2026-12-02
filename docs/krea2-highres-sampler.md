@@ -182,6 +182,22 @@ plain SA-Solver. It is not implemented. Selecting PECE for the intermediate
 stage and plain SA-Solver for the final stage keeps the PECE first-stage
 handoff while saving evaluations in the final stage.
 
+## Completed-latent restart noise (`restart_noise`)
+
+Every trajectory stage after the first re-noises the enlarged completed
+image of the stage below. `restart_noise=coupled` (default, previous
+behavior) lifts that noise from the previous stage's noise, which generated
+the completed source, and regenerates the run's stochastic increments at the
+same absolute steps. `restart_noise=independent` draws a fresh deterministic
+noise root and a stage-local increment stream for each restart stage, so the
+restart is an ordinary forward corruption of the completed source. The
+first stage's planner-coupled noise, the completed sources, the restart
+sigmas and the solver equations are identical in both modes, and matched
+final-sampler comparisons receive identical restart noise. Inactive in
+other modes and without intermediate stages. The investigation behind this
+option, and the production comparison procedure, are in
+[High-resolution handoff investigation](krea2-highres-handoff-investigation.md).
+
 ## Composition-lock release and available high-resolution intervals
 
 By default, completed-latent restart stages (later trajectory stages) use the
@@ -287,6 +303,7 @@ decision (selected sigma, retimed grid, spectral crossings) is logged as
 | `stageN_source_resized.latent` | enlarged source of stage N before re-noising |
 | `final_output.latent` | completed native sampler result of the last stage (the same tensor as its `stageN_completed`) |
 | `stageN_stepNNN_x0.latent` | the denoised prediction passed to the sampler callback at step NNN |
+| `stageN_evalKK_[locked_]{predictor,correction}_sigmaS_{input,prediction}.latent` | trajectory stages: the state entering prediction request KK and its prediction, including SA-Solver PECE corrected-state re-evaluations (first stage: the last locked step and every released request; restart stages: every request) |
 
 What these files are, and are not:
 
@@ -297,8 +314,7 @@ What these files are, and are not:
   `SaveLatent`) to inspect the post-processed result.
 - `stageN_stepNNN_x0` files are callback predictions, one per solver step.
   For SA-Solver PECE the callback receives the predictor-state prediction;
-  the corrected-state re-evaluation of that step is not passed to the
-  callback and is not saved. For multistep solvers the last x0 can differ
+  the corrected-state re-evaluation is captured only by the `_eval` files. For multistep solvers the last x0 can differ
   from the completed sampler result; the node's `denoised_output` port is the
   last callback prediction.
 - The release state is a noisy state, not a denoised image.

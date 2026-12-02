@@ -122,7 +122,9 @@ runtime and does not load weights independently.
   stages and `final_sampler_name` (default `same_as_highres`) for the last
   one; `restart_stage_steps` (default 0) optionally sets the step count of
   completed-latent restart stages independently of the planner schedule,
-  and `stage_profiling` (default off) enables synchronized per-stage timing.
+  `stage_profiling` (default off) enables synchronized per-stage timing, and
+  `restart_noise` (default `coupled`) selects independent forward noise for
+  completed-latent restarts.
   The defaults keep the previous single-solver behavior exactly. See
   [Per-stage sampler selection](docs/krea2-highres-sampler.md).
   - **Locked steps cost no target-resolution model evaluations with any

@@ -283,6 +283,102 @@ def main():
             assert row["output_secondary_ratio"] < 1e-4, (key, row)  # only the sigmoid tail
     summary["displaced_contour_fixture"] = fixture
 
+    # 4b. ER-SDE: replica of native sample_er_sde (bitwise-checked), with the
+    #     same diagnostic history boundary: at that step the stage count
+    #     restarts at 1 and the stored prediction and divided difference from
+    #     before the boundary are discarded. The state is untouched.
+    def er_replica(model_fn, x, sigmas, *, max_stage, s_noise, noise_sampler, history_boundary=None, trace=None):
+        s_noise = s_noise * getattr(ms, "noise_scale", 1.0)
+        s_in = x.new_ones([x.shape[0]])
+        noise_scaler = lambda v: v * ((v ** 0.3).exp() + 10.0)
+        num_integration_points = 200.0
+        point_indice = torch.arange(0, num_integration_points, dtype=torch.float32, device=x.device)
+        sigmas = ks.offset_first_sigma_for_snr(sigmas, ms)
+        half_log_snrs = ks.sigma_to_half_log_snr(sigmas, ms)
+        er_lambdas = half_log_snrs.neg().exp()
+        old_denoised = None
+        old_denoised_d = None
+        start = 0
+        for i in range(len(sigmas) - 1):
+            denoised = model_fn(x, sigmas[i] * s_in)
+            if trace is not None:
+                trace.append(("eval", i, x.clone(), denoised.clone()))
+            if history_boundary is not None and i == history_boundary:
+                start, old_denoised, old_denoised_d = i, None, None
+            stage_used = min(max_stage, i - start + 1)
+            if sigmas[i + 1] == 0:
+                x = denoised
+            else:
+                er_lambda_s, er_lambda_t = er_lambdas[i], er_lambdas[i + 1]
+                alpha_s = sigmas[i] / er_lambda_s
+                alpha_t = sigmas[i + 1] / er_lambda_t
+                r_alpha = alpha_t / alpha_s
+                r = noise_scaler(er_lambda_t) / noise_scaler(er_lambda_s)
+                x = r_alpha * r * x + alpha_t * (1 - r) * denoised
+                if stage_used >= 2:
+                    dt = er_lambda_t - er_lambda_s
+                    lambda_step_size = -dt / num_integration_points
+                    lambda_pos = er_lambda_t + point_indice * lambda_step_size
+                    scaled_pos = noise_scaler(lambda_pos)
+                    s = torch.sum(1 / scaled_pos) * lambda_step_size
+                    denoised_d = (denoised - old_denoised) / (er_lambda_s - er_lambdas[i - 1])
+                    x = x + alpha_t * (dt + s * noise_scaler(er_lambda_t)) * denoised_d
+                    if stage_used >= 3:
+                        s_u = torch.sum((lambda_pos - er_lambda_s) / scaled_pos) * lambda_step_size
+                        denoised_u = (denoised_d - old_denoised_d) / ((er_lambda_s - er_lambdas[i - 2]) / 2)
+                        x = x + alpha_t * ((dt ** 2) / 2 + s_u * noise_scaler(er_lambda_t)) * denoised_u
+                    old_denoised_d = denoised_d
+                if s_noise > 0:
+                    x = x + alpha_t * noise_sampler(sigmas[i], sigmas[i + 1]) * s_noise * (
+                        er_lambda_t ** 2 - er_lambda_s ** 2 * r ** 2).sqrt().nan_to_num(nan=0.0)
+            if trace is not None:
+                trace.append(("state", i, x.clone(), None))
+            old_denoised = denoised
+        return x
+
+    for max_stage, s_noise in ((3, 1.0), (2, 1.0), (1, 1.0), (3, 0.0)):
+        native = ks.sample_er_sde(Scripted(denoiser), x_init.clone(), sig7, extra_args={"seed": 0}, disable=True,
+                                  max_stage=max_stage, s_noise=s_noise, noise_sampler=stream())
+        counter = [0]
+
+        def replica_model(x, sigma, _c=counter):
+            step = _c[0]
+            _c[0] += 1
+            return denoiser(x, float(sigma.flatten()[0]), step)
+        replica = er_replica(replica_model, x_init.clone(), sig7, max_stage=max_stage, s_noise=s_noise,
+                             noise_sampler=stream())
+        assert torch.equal(native, replica), (max_stage, s_noise, float((native - replica).abs().max()))
+    er_fixture = {}
+    for max_stage in (3, 1):
+        for w in (0.0, 0.5):
+            for boundary in (None, release):
+                trace = []
+
+                def fixture_model(x, sigma, _w=w):
+                    s = float(sigma.flatten()[0])
+                    if s > 0.6:
+                        return planner_pred.clone()
+                    return _w * (x / (1.0 - s)) + (1.0 - _w) * native_pred
+                out = er_replica(fixture_model, torch.zeros(1, 1, 1, width, dtype=d64), sig7, max_stage=max_stage,
+                                 s_noise=0.0, noise_sampler=None, history_boundary=boundary, trace=trace)
+                release_eval = [t for t in trace if t[0] == "eval" and t[1] == release][0]
+                after = [t for t in trace if t[0] == "state" and t[1] == release][0]
+                out_p0, out_p1 = boundary_strength(out)
+                er_fixture[f"er_sde max_stage={max_stage} w={w} "
+                           f"{'boundary' if boundary is not None else 'continuous'}"] = {
+                    "release_state": [round(v, 6) for v in boundary_strength(release_eval[2])],
+                    "state_after_release_step": [round(v, 6) for v in boundary_strength(after[2])],
+                    "output": [round(out_p0, 6), round(out_p1, 6)],
+                    "output_secondary_ratio": round(out_p0 / max(out_p1, 1e-12), 6),
+                }
+    for key, row in er_fixture.items():
+        if "w=0.0" in key:
+            assert row["output_secondary_ratio"] < 1e-4, (key, row)
+        else:
+            assert row["output"][0] > 0.05 * row["output"][1], (key, row)
+    summary["replica_er_sde"] = "bitwise equal to native sample_er_sde for max_stage 3/2/1, stochastic and s_noise=0"
+    summary["displaced_contour_fixture_er_sde"] = er_fixture
+
     # 5. Planner anchor audit on the real runtime (PECE planner and target).
     node = package.NODE_CLASS_MAPPINGS["Krea2TurboFlowAlignedRegenerate"]()
     g = torch.Generator().manual_seed(23)
