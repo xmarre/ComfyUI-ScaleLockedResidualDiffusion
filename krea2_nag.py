@@ -40,7 +40,11 @@ outside its sigma window) execute the unmodified native path.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from types import FunctionType
+import sys
 import logging
 import math
 from typing import Any, Optional
@@ -48,6 +52,7 @@ from typing import Any, Optional
 import torch
 
 API_VERSION = 1
+MODE_EXPLORER_NAG_API = 1
 OPTIONS_KEY = "krea2_nag_v1"
 STAGE_SCOPES = ("all", "planner_only", "refinement_only")
 STAGES = ("planner", "highres")
@@ -250,7 +255,74 @@ def extract_negative_context(negative, inner) -> torch.Tensor:
     return tensor
 
 
-def _check_transformer_options(model_options: dict) -> None:
+def is_kj_loader_sage(override):
+    """Recognize the actual KJ diffusion loader's Sage output dispatcher."""
+    if not isinstance(override, FunctionType):
+        return False
+    module = sys.modules.get(override.__module__)
+    if (module is None or not module.__name__.endswith(".nodes.model_optimization_nodes")
+            or override.__globals__ is not vars(module)):
+        return False
+    loader = getattr(module, "DiffusionModelLoaderKJ", None)
+    load = getattr(loader, "patch_and_load", None)
+    factory = getattr(module, "get_sage_func", None)
+    if (not isinstance(load, FunctionType) or not isinstance(factory, FunctionType)
+            or not any(code is override.__code__ for code in load.__code__.co_consts)
+            or override.__name__ != "attention_override_sage"
+            or override.__code__.co_freevars != ("new_attention",)):
+        return False
+    try:
+        attention = getattr(override.__closure__[0].cell_contents, "__wrapped__", None)
+    except ValueError:  # empty closure cell
+        return False
+    return (isinstance(attention, FunctionType) and attention.__globals__ is vars(module)
+            and any(code is attention.__code__ for code in factory.__code__.co_consts))
+
+
+def is_core_attention_backend(override):
+    """Recognize the built-in selector's dense PyTorch or Kitchen override."""
+    if not isinstance(override, FunctionType):
+        return False
+
+    from comfy.ldm.modules import attention
+    from comfy.model_patcher import ModelPatcher
+
+    setter = getattr(ModelPatcher, "set_model_optimized_attention", None)
+    if (not isinstance(setter, FunctionType) or override.__globals__ is not setter.__globals__
+            or not any(code is override.__code__ for code in setter.__code__.co_consts)
+            or override.__code__.co_freevars != ("optimized_attention",)):
+        return False
+    try:
+        backend = override.__closure__[0].cell_contents
+    except ValueError:  # empty closure cell
+        return False
+    if backend is not attention.attention_pytorch:
+        kitchen = getattr(attention, "attention_comfy_kitchen_int8", None)
+        if kitchen is None or backend is not kitchen:
+            return False
+    return getattr(override, "container_function", None) is getattr(backend, "container_function", None)
+
+
+def attention_override_supported(override):
+    return (override is None or getattr(override, "_sol_krea2_owner", None) is not None
+            or is_core_attention_backend(override) or is_kj_loader_sage(override))
+
+
+def _verified_mode_explorer(model_options, registered=None):
+    patches = model_options.get("transformer_options", {}).get("patches", {})
+    hooks = patches.get("attn1_output_patch", ())
+    if len(hooks) != 1:
+        return False
+    hook = hooks[0]
+    module = sys.modules.get(getattr(hook, "__module__", None))
+    return (module is not None and module.__name__.endswith("mode_explorer.runtime")
+            and getattr(module, "NAG_COMPOSITION_API", None) == MODE_EXPLORER_NAG_API
+            and hook is getattr(module, "attention_feature", None)
+            and callable(getattr(module, "supports_nag_composition", None))
+            and module.supports_nag_composition(model_options, registered))
+
+
+def _check_transformer_options(model_options: dict, registered=None) -> None:
     trans = model_options.get("transformer_options", {}) or {}
     if not isinstance(trans, dict):
         raise Krea2NAGUnsupported("malformed transformer options")
@@ -258,12 +330,14 @@ def _check_transformer_options(model_options: dict) -> None:
         raise Krea2NAGUnsupported("Krea 2 NAG is already installed on this model branch")
     patches = trans.get("patches", {}) or {}
     blocked = sorted(k for k in ("attn1_patch", "attn1_output_patch", "post_input") if patches.get(k))
+    if "attn1_output_patch" in blocked and _verified_mode_explorer(model_options, registered):
+        blocked.remove("attn1_output_patch")
     if blocked:
         # These patches address [text | image] by position or append inputs;
         # the appended negative text rows would be treated as image tokens.
         raise Krea2NAGUnsupported(
             "Krea 2 NAG cannot be combined with attention or input patches (" + ", ".join(blocked) +
-            "), e.g. ModeExplorer or Diff-Aid; disable them or disable NAG"
+            "); production ModeExplorer requires its NAG composition update; other attention edits are not qualified"
         )
     if trans.get("patches_replace"):
         raise Krea2NAGUnsupported("Krea 2 NAG cannot be combined with block replacement patches")
@@ -273,10 +347,12 @@ def _check_transformer_options(model_options: dict) -> None:
             if isinstance(owners, dict) and "diffaid_krea2_text_residual" in owners:
                 raise Krea2NAGUnsupported("Krea 2 NAG cannot be combined with Diff-Aid text residual patches")
     override = trans.get("optimized_attention_override")
-    if override is not None and getattr(override, "_sol_krea2_owner", None) is None:
+    if not attention_override_supported(override):
         raise Krea2NAGUnsupported(
-            "Krea 2 NAG supports native attention backends and the Sol-Krea2 attention override only; "
-            "an unknown attention override is active"
+            "Krea 2 NAG cannot verify attention override "
+            + getattr(override, "__module__", type(override).__module__) + "."
+            + getattr(override, "__qualname__", type(override).__qualname__)
+            + "; supported overrides: ComfyUI PyTorch/Comfy Kitchen INT8, KJ loader Sage and Sol-Krea2"
         )
 
 
@@ -304,7 +380,8 @@ class Krea2NAG:
         set_(self, "inner", inner)
         set_(self, "stage", stage)
         set_(self, "blocks", len(inner.blocks))
-        set_(self, "stats", NAGStats())
+        set_(self, "_stats", NAGStats())
+        set_(self, "_auxiliary_stats", ContextVar("krea2_nag_auxiliary_stats", default=None))
         set_(self, "post_input", _PostInput(self))
         set_(self, "_device_context", {})
 
@@ -312,6 +389,36 @@ class Krea2NAG:
         if name in self._FROZEN:
             raise AttributeError(f"Krea2NAG.{name} is fixed at installation")
         object.__setattr__(self, name, value)
+
+    @property
+    def stats(self) -> NAGStats:
+        auxiliary = self._auxiliary_stats.get()
+        return self._stats if auxiliary is None else auxiliary
+
+    @contextmanager
+    def auxiliary_scope(self):
+        """Use the same guided operator, without advancing main-run witnesses."""
+        token = self._auxiliary_stats.set(NAGStats())
+        try:
+            yield
+            self.verify()
+        finally:
+            self._auxiliary_stats.reset(token)
+
+    def image_slice(self, options, total, count):
+        """Exact generated-image rows for a verified post-attention consumer."""
+        start, end = options["img_slice"]
+        override = options.get("optimized_attention_override")
+        if type(override) is _AttentionOverride:
+            call = override._krea2_nag_call
+            if (call.owner is self and call.total == total == end
+                    and call.positive_tokens == start and call.image_tokens == count
+                    and not options.get("reference_image_num_tokens")):
+                return start, start + count
+        elif (0 <= start < end == total and start + count == end
+              and not options.get("reference_image_num_tokens")):
+            return start, end
+        raise RuntimeError("Krea 2 NAG could not verify the generated-image token slice")
 
     @property
     def negative_tokens(self) -> int:
@@ -533,8 +640,8 @@ class _AttentionOverride:
                                       negative_options, **common)
             negative_image, negative_text = slice(0, i), slice(i, i + n)
         else:
-            # A prefix-based override (Sol-Krea2) requires native
-            # [text | image] order; this needs one copy of the image Q/K/V.
+            # Preserve [text | image] ordering for explicit overrides, including
+            # approximate attention backends with token-block statistics.
             negative_options["img_slice"] = [n, n + i]
             qn = torch.cat((q[:, :, p + i:], q[:, :, p:p + i]), dim=2)
             kn = torch.cat((k[:, :, p + i:], k[:, :, p:p + i]), dim=2)
@@ -567,7 +674,7 @@ def install(model_options: dict, model_patcher, settings: NAGSettings, negative,
         return None
     inner = _diffusion_model(model_patcher)
     context = extract_negative_context(negative, inner)
-    _check_transformer_options(model_options)
+    _check_transformer_options(model_options, getattr(model_patcher, "wrappers", None))
     owner = Krea2NAG(settings, context, inner, stage)
     trans = model_options.setdefault("transformer_options", {})
     patches = dict(trans.get("patches", {}) or {})
@@ -594,7 +701,8 @@ def preflight(model_patcher, settings: NAGSettings, negative, positive=None) -> 
                 "Krea 2 NAG does not support reference latents (Krea 2 edit / reference conditioning); "
                 "remove the references from the positive conditioning or disable NAG"
             )
-    _check_transformer_options(getattr(model_patcher, "model_options", {}) or {})
+    _check_transformer_options(getattr(model_patcher, "model_options", {}) or {},
+                               getattr(model_patcher, "wrappers", None))
 
 
 def describe_backend(model_patcher) -> str:
@@ -604,7 +712,7 @@ def describe_backend(model_patcher) -> str:
     override = trans.get("optimized_attention_override")
     if override is not None:
         return "Sol-Krea2 attention override" if getattr(override, "_sol_krea2_owner", None) is not None \
-            else type(override).__name__
+            else getattr(override, "__qualname__", type(override).__name__)
     methods = sorted({str(getattr(getattr(b.attn, "comfy_attention", None), "method", None))
                       for b in inner.blocks
                       if getattr(getattr(b.attn, "comfy_attention", None), "function", None) is not None})
