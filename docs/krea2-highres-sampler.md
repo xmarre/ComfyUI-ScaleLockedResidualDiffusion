@@ -191,10 +191,14 @@ the completed source, and regenerates the run's stochastic increments at the
 same absolute steps. `restart_noise=independent` draws a fresh deterministic
 noise root and a stage-local increment stream for each restart stage, so the
 restart is an ordinary forward corruption of the completed source. The
-first stage's planner-coupled noise, the completed sources, the restart
-sigmas and the solver equations are identical in both modes, and matched
-final-sampler comparisons receive identical restart noise. Inactive in
-other modes and without intermediate stages. The investigation behind this
+planner, the first stage (with its planner-coupled noise), the first
+restart's enlarged source and restart decision, and the solver equations
+are identical in both modes; later sources and decisions can differ because
+the changed first restart feeds them. Matched final-sampler comparisons
+receive identical restart noise. With `add_noise` disabled (programmatic
+callers only) neither mode adds forward noise; `independent` still gives
+restart stages their own stochastic increment stream. Inactive in other
+modes and without intermediate stages. The investigation behind this
 option, and the production comparison procedure, are in
 [High-resolution handoff investigation](krea2-highres-handoff-investigation.md).
 
@@ -304,6 +308,9 @@ decision (selected sigma, retimed grid, spectral crossings) is logged as
 | `final_output.latent` | completed native sampler result of the last stage (the same tensor as its `stageN_completed`) |
 | `stageN_stepNNN_x0.latent` | the denoised prediction passed to the sampler callback at step NNN |
 | `stageN_evalKK_[locked_]{predictor,correction}_sigmaS_{input,prediction}.latent` | trajectory stages: the state entering prediction request KK and its prediction, including SA-Solver PECE corrected-state re-evaluations (first stage: the last locked step and every released request; restart stages: every request) |
+| `..._effective_flow_internal.latent` | `(input - prediction) / sigma` of the same request, in internal model space (not decodable) |
+| `stageN_stepNNN_signal_normalized.latent` | at step 0 and at the lock release: the state's exact signal part divided by `1 - sigma` (see below) |
+| `stage0_handoff_*.latent` | `compare_first_handoff` only: the matched first-handoff experiment ([investigation](krea2-highres-handoff-investigation.md#matched-first-stage-handoff-experiment)) |
 
 What these files are, and are not:
 
@@ -318,6 +325,12 @@ What these files are, and are not:
   from the completed sampler result; the node's `denoised_output` port is the
   last callback prediction.
 - The release state is a noisy state, not a denoised image.
+- Signal parts come from an exact decomposition `x = signal + noise part`,
+  where the noise part is a native noise-only replay of the same sampler call
+  (zero predictions, same initial noise and increments). The signal part is
+  not a clean image and need not be independent of the noise; logged as
+  `state_signal_vs_*`. The older `state_clean_vs_*` keys subtract only the
+  initial noise and are exact only for flow-Euler-type updates.
 
 Load them with `LoadLatent` and decode with `VAE Decode`. Diagnostics add
 CPU transfers and per-step logging and also run a stock-KSampler planner

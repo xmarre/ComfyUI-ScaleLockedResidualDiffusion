@@ -232,7 +232,8 @@ def test_existing_widget_slots_and_explicit_defaults():
     assert schema["required"]["planner_megapixels"][1]["max"] == 256.0
     assert "4096x4096" in schema["required"]["planner_megapixels"][1]["tooltip"]
     assert schema["optional"]["img2img_start_sigma"][1]["default"] == 0.65
-    assert schema["optional"]["handoff_diagnostics"][0] == ["off", "log", "log_and_save_latents"]
+    assert schema["optional"]["handoff_diagnostics"][0] == ["off", "log", "log_and_save_latents",
+                                                            "compare_first_handoff"]
     assert schema["optional"]["handoff_diagnostics"][1]["default"] == "off"
     assert schema["optional"]["planner_fidelity_strength"][1]["default"] == 0.0
     assert schema["optional"]["planner_detail_strength"][1]["default"] == 0.20

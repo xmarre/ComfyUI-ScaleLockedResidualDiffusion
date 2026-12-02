@@ -268,7 +268,8 @@ def main():
     # 10. Native reference control: the restart stage equals a stock native
     #     ComfyUI CFGGuider call on the identical start latent, noise, sigmas,
     #     solver options and stochastic increments.
-    for name, extra in (("sa_solver", {}), ("sa_solver", stochastic), ("euler", {}), ("er_sde", {})):
+    for name, extra in (("sa_solver", {}), ("sa_solver", stochastic), ("sa_solver_pece", stochastic), ("euler", {}),
+                        ("er_sde", {})):
         _, rec = run(restart_noise="independent", **{**ladder, "sampler_name": name, **extra})
         entry = rec["samples"][-1]
         options = dict(entry["options"])
@@ -280,7 +281,8 @@ def main():
         with torch.inference_mode():
             out = native.sample(entry["noise"], entry["latent"], sampler, entry["sigmas"], seed=entry["seed"])
         assert torch.equal(out, entry["out"]), (name, extra, float((out - entry["out"]).abs().max()))
-    summary["native_reference_control"] = "bitwise for sa_solver (deterministic, stochastic), euler, er_sde"
+    summary["native_reference_control"] = ("bitwise for sa_solver (deterministic, stochastic), sa_solver_pece "
+                                           "(stochastic), euler, er_sde")
 
     # 10b. Saved diagnostics: per-evaluation states and predictions (PECE
     #      corrections included), unchanged results, and the restart noise is
@@ -332,12 +334,48 @@ def main():
         token = spectrum.reports.set(reports)
         try:
             run(selected, steps=12, composition_lock_sigma=0.9, stage_megapixels="0.02", sampler_name="sa_solver_pece",
-                final_sampler_name="sa_solver", restart_noise="independent", restart_stage_steps=6, nag_enabled=True)
+                final_sampler_name="sa_solver", restart_noise="independent", restart_stage_steps=8, nag_enabled=True)
         finally:
             spectrum.reports.reset(token)
         assert [r["stage"] for r in reports] == ["planner", "highres", "highres"], reports
         assert all(r["fallback"] is None for r in reports), reports
+        # The independent-noise final restart stage itself forecasts.
+        assert reports[-1]["forecast"] > 0 and not reports[-1]["native_only"], reports[-1]
         summary["spectrum_nag"] = [{k: r[k] for k in ("stage", "actual", "forecast")} for r in reports]
+    # 12. Programmatic add_noise=False: no forward noise in either mode; the
+    #     independent mode still gives restart stages their own increment
+    #     stream, and the log says so.
+    import logging
+    original_run = nodes_module.run_scale_locked_ksampler
+
+    def without_noise(**kwargs):
+        return original_run(**{**kwargs, "add_noise": False})
+    lines = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+    handler = Capture(logging.INFO)
+    runtime_logger = logging.getLogger(runtime.__name__)
+    level = runtime_logger.level
+    runtime_logger.addHandler(handler)
+    runtime_logger.setLevel(logging.INFO)
+    nodes_module.run_scale_locked_ksampler = without_noise
+    try:
+        silent_independent, silent_rec = run(restart_noise="independent", **multi)
+        silent_coupled, silent_coupled_rec = run(restart_noise="coupled", **multi)
+    finally:
+        nodes_module.run_scale_locked_ksampler = original_run
+        runtime_logger.removeHandler(handler)
+        runtime_logger.setLevel(level)
+    for rec in (silent_rec, silent_coupled_rec):
+        assert all(int(torch.count_nonzero(entry["noise"])) == 0 for entry in rec["noise"]), "noise added"
+    silent_seeds = {entry["stage"]: entry["seed"] for entry in silent_rec["increments"]}
+    assert silent_seeds.get(1) == runtime._img2img_sde_seed(42, 1), silent_seeds
+    assert {entry["seed"] for entry in silent_coupled_rec["increments"]} == {42}
+    assert any("no forward noise (noise disabled for this run); stochastic increments independent" in line
+               for line in lines), [line for line in lines if "restart stage" in line]
+    assert not same(silent_independent, silent_coupled)  # increments differ
     del nodes_module
     print(json.dumps({"case": "restart_noise", "summary": summary}, default=str))
     print("krea2 restart noise smoke: ok")

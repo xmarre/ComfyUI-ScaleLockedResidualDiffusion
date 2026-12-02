@@ -477,14 +477,20 @@ class Krea2TurboFlowAlignedRegenerate:
                                "also leave fewer high-resolution steps across scheduler boundaries (raise steps for more). Lower values keep "
                                "more of the finished image and allow less structural change; higher values regenerate "
                                "more. Neither guarantees correct anatomy."}),
-                "handoff_diagnostics": (["off", "log", "log_and_save_latents"], {"default": "off",
+                "handoff_diagnostics": (["off", "log", "log_and_save_latents", "compare_first_handoff"],
+                                        {"default": "off",
                     "tooltip": "Opt-in handoff diagnostics for both regeneration modes. log reports, per "
                                "high-resolution step, how far the denoised prediction and the state's clean component "
                                "are from the finished planner. log_and_save_latents also writes each stage's starting "
                                "state and every denoised prediction as .latent files under "
                                "output/scale_locked_diagnostics for LoadLatent + VAE Decode, and reruns the planner once "
                                "through ComfyUI's stock KSampler path to log how far LOWRES_PLANNER is from it "
-                               "(one extra planner pass). Sampling is unchanged."}),
+                               "(one extra planner pass). compare_first_handoff saves the same files and, in a "
+                               "trajectory resolution ladder, also reruns the released part of the first stage from "
+                               "its exact release state with fresh solver history, once with the trajectory's own "
+                               "accumulated signal and once with the completed planner's, and evaluates the first "
+                               "native prediction with and without NAG (extra model evaluations; results are saved, "
+                               "not used). Sampling and the outputs are unchanged."}),
                 "planner_fidelity_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05,
                     "tooltip": "DISABLED: real-checkpoint testing showed severe duplicated anatomy even when "
                                "latent lowband errors were zero. Retained only to preserve previously saved "
@@ -706,8 +712,8 @@ class Krea2TurboFlowAlignedRegenerate:
         transition_sigmas = parse_transition_sigmas(progressive_transition_sigmas) if progressive else []
         if regeneration_mode == "planner_final_native_refine" and latent_upscale_method != "sesqui_wan21":
             raise ValueError("planner_final_native_refine requires latent_upscale_method=sesqui_wan21")
-        if handoff_diagnostics not in ("off", "log", "log_and_save_latents"):
-            raise ValueError("handoff_diagnostics must be off, log or log_and_save_latents")
+        if handoff_diagnostics not in ("off", "log", "log_and_save_latents", "compare_first_handoff"):
+            raise ValueError("handoff_diagnostics must be off, log, log_and_save_latents or compare_first_handoff")
         img2img = regeneration_mode in ("planner_final_img2img", "planner_final_native_refine")
         upscale_only = regeneration_mode == "planner_final_upscale_only"
         native_refine = regeneration_mode == "planner_final_native_refine"

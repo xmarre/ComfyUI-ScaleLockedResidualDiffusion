@@ -641,6 +641,68 @@ def main():
     records = [line for line in lines if line.startswith("Krea 2 handoff diagnostics:")]
     with_signal = [line for line in records if "state_signal_vs_planner_lowband" in line]
     assert records and len(with_signal) == len(records), (len(records), len(with_signal))
+    # 8. Matched first-stage handoff experiment (compare_first_handoff).
+    import tempfile
+    import folder_paths
+    import safetensors.torch
+    experiment = {}
+    previous_output = folder_paths.get_output_directory()
+    for label, extra in (("euler", dict(sampler_name="euler")),
+                         ("sa_solver_pece", dict(sampler_name="sa_solver_pece")),
+                         ("er_sde", dict(sampler_name="er_sde")),
+                         ("sa_solver nag", dict(sampler_name="sa_solver", nag_enabled=True, nag_sigma_start=1.0,
+                                                nag_sigma_end=0.6))):
+        common = dict(steps=8, stage_megapixels="0.02", restart_noise="independent", **extra)
+        with torch.inference_mode():
+            plain = node.sample(model, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01, 0.0, 0.0,
+                                **common)
+        with tempfile.TemporaryDirectory() as output_dir:
+            folder_paths.set_output_directory(output_dir)
+            captured = {}
+            original_experiment = runtime.run_first_handoff_experiment
+
+            def recording_experiment(diagnostics, **kwargs):
+                original_experiment(diagnostics, **kwargs)
+                captured["results"] = diagnostics.handoff_experiment
+            runtime.run_first_handoff_experiment = recording_experiment
+            try:
+                with torch.inference_mode():
+                    compared = node.sample(model, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01,
+                                           0.0, 0.0, handoff_diagnostics="compare_first_handoff", **common)
+            finally:
+                folder_paths.set_output_directory(previous_output)
+                runtime.run_first_handoff_experiment = original_experiment
+            files = {p.name[:-len(".latent")]: p for p in Path(output_dir).rglob("*.latent")}
+            load = lambda name: safetensors.torch.load_file(str(files[name]))["latent_tensor"]
+            # Sampling and outputs are unchanged by the experiment.
+            assert all(torch.equal(a["samples"], b["samples"]) for a, b in zip(plain, compared)), label
+            results = captured["results"]
+            for arm in ("arm_a_trajectory_signal_fresh_history", "arm_b_completed_planner_signal_fresh_history"):
+                assert results[arm]["entry_state_max_abs_error"] < 1e-5, (label, results)
+            for name in ("stage0_handoff_release_signal_normalized", "stage0_handoff_planner_signal_normalized",
+                         "stage0_handoff_arm_a_completed", "stage0_handoff_arm_b_completed",
+                         "stage0_handoff_arm_a_first_prediction", "stage0_handoff_arm_b_first_prediction",
+                         "stage0_handoff_first_prediction_nag_off"):
+                assert name in files, (label, name, sorted(files))
+            reference = load("stage0_completed")
+            arm_a = load("stage0_handoff_arm_a_completed")
+            if label == "euler":
+                # Euler starts the stage at the release with no history: arm A
+                # repeats the production continuation from the same state.
+                assert torch.allclose(arm_a, reference, atol=1e-5), float((arm_a - reference).abs().max())
+            if "nag" in label:
+                assert "stage0_handoff_first_prediction_nag_on" in files
+                assert results["first_prediction_nag_on_vs_off"] > 0.0, results
+            # Effective flow files match their own input/prediction pairs.
+            flows = [n for n in files if n.endswith("_effective_flow_internal")]
+            assert flows, label
+            name = flows[0][:-len("_effective_flow_internal")]
+            sigma_value = float(name.rsplit("_sigma", 1)[1])
+            expected_flow = (model.model.process_latent_in(load(name + "_input"))
+                             - model.model.process_latent_in(load(name + "_prediction"))) / sigma_value
+            assert torch.allclose(load(flows[0]), expected_flow, atol=1e-3), label
+            experiment[label] = {k: v for k, v in results.items() if k != "released_sigmas"}
+    summary["first_handoff_experiment"] = experiment
     print(json.dumps({"case": "sa_handoff", "summary": summary}, default=str))
     print("krea2 SA handoff smoke: ok")
 
