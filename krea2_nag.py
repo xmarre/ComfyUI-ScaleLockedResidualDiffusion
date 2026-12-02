@@ -256,18 +256,20 @@ def extract_negative_context(negative, inner) -> torch.Tensor:
 
 
 def is_kj_loader_sage(override):
-    """Recognize the actual KJ diffusion loader's Sage output dispatcher."""
+    """Recognize KJ diffusion loader and Sage patch node dispatchers."""
     if not isinstance(override, FunctionType):
         return False
     module = sys.modules.get(override.__module__)
     if (module is None or not module.__name__.endswith(".nodes.model_optimization_nodes")
             or override.__globals__ is not vars(module)):
         return False
-    loader = getattr(module, "DiffusionModelLoaderKJ", None)
-    load = getattr(loader, "patch_and_load", None)
+    loads = (getattr(getattr(module, "DiffusionModelLoaderKJ", None), "patch_and_load", None),
+             getattr(getattr(module, "PathchSageAttentionKJ", None), "patch", None))
     factory = getattr(module, "get_sage_func", None)
-    if (not isinstance(load, FunctionType) or not isinstance(factory, FunctionType)
-            or not any(code is override.__code__ for code in load.__code__.co_consts)
+    if (not isinstance(factory, FunctionType)
+            or not any(isinstance(load, FunctionType)
+                       and any(code is override.__code__ for code in load.__code__.co_consts)
+                       for load in loads)
             or override.__name__ != "attention_override_sage"
             or override.__code__.co_freevars != ("new_attention",)):
         return False
@@ -352,7 +354,7 @@ def _check_transformer_options(model_options: dict, registered=None) -> None:
             "Krea 2 NAG cannot verify attention override "
             + getattr(override, "__module__", type(override).__module__) + "."
             + getattr(override, "__qualname__", type(override).__qualname__)
-            + "; supported overrides: ComfyUI PyTorch/Comfy Kitchen INT8, KJ loader Sage and Sol-Krea2"
+            + "; supported overrides: ComfyUI PyTorch/Comfy Kitchen INT8, KJ Sage and Sol-Krea2"
         )
 
 
@@ -525,6 +527,8 @@ class _PostInput:
             raise RuntimeError("Krea 2 NAG negative text features do not match the image stream")
         call = _Call(owner, txt.shape[1], img.shape[1], negative.shape[1])
         previous = options.get("optimized_attention_override")
+        if not attention_override_supported(previous):
+            raise Krea2NAGUnsupported("Krea 2 NAG attention override changed to an unverified dispatcher")
         options["optimized_attention_override"] = _AttentionOverride(call, previous)
         out = dict(data)
         out["img"] = torch.cat((img, negative), dim=1)

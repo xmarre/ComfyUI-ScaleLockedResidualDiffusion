@@ -171,7 +171,9 @@ active for that evaluation.
 | Sol-Krea2 (ComfyUI-Sol-H3) attention override | Both contexts are routed through it with their own `[text | image]` prefix; Sol applies its token threshold to each, so one context can be sparse while the other is dense. NAG records Sol's sparse calls per context for Spectrum. Verified with Sol's wrappers and an exact CPU stand-in for its CUDA kernel (Euler and SA-Solver PECE, including a mixed route); the sparse kernel's approximation of the NAG difference is not validated on GPU. |
 | Spectrum Krea 2 | Forecasting qualified with the companion Spectrum release that recognizes NAG; history restarts at the NAG sigma-window boundary, and Sol routes are tracked per NAG context. CPU tests demonstrate forecasts with Euler in the Scale-Locked sampler and with Euler and SA-Solver PECE in Spectrum's own native test. Older Spectrum versions fall back to native evaluation with a logged reason. |
 | Quantized weights (FP8/INT8 ops), LoRA/DoRA weight patches | NAG calls the model's own modules, so active patched or quantized operations apply to both text paths and the image path. LoRA-style weight patches are covered by a CPU test; quantized checkpoints are not validated here. |
-| ModeExplorer, Diff-Aid, ComfyUI's `Normalized Attention Guidance` node, other attention/input patches or unknown attention overrides | Rejected before sampling. These patches address tokens by position and would treat the appended negative text rows as image tokens. |
+| Production ModeExplorer | Requires [ModeExplorer PR #3](https://github.com/xmarre/ComfyUI-ModeExplorer/pull/3) and [Spectrum PR #7](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/pull/7) when forecasting is used. ModeExplorer edits only the NAG-combined generated-image rows; its auxiliary references use NAG with isolated counters. Research capture and projection guidance are not qualified. |
+| Core Model Attention Backend (PyTorch, Comfy Kitchen INT8), KJ Sage loader/patch override | Recognized dispatchers are preserved for both contexts, with native text-prefix ordering. GPU numerical behavior and memory remain unvalidated. |
+| Diff-Aid, ComfyUI's `Normalized Attention Guidance` node, other attention/input patches or unknown attention overrides | Rejected before sampling. Unknown overrides are identified by their module and qualified name. |
 | Reference latents (Krea 2 edit/reference conditioning) | Rejected before sampling (positive conditioning) and if they reach the model. |
 | Quantized production checkpoints, Comfy Kitchen INT8/Sol attention, the Sol CUDA kernel, the DoRA runtime-bypass loader, GPU backends | Not validated; require GPU runs. |
 
@@ -193,7 +195,7 @@ about 0.77 GiB at 4096x4096 pixels (65,536 image tokens), 0.19 GiB at
 | Dispatch | Extra live tensors during one block's attention |
 |---|---|
 | Native dispatch (global backend, per-block ComfyAttention) | No explicit Q/K/V reconstruction (backend-internal allocations are not covered by this analysis). One additional attention output (`I x D`) while NAG combines the two outputs and assembles the result; NAG's FP32 temporaries are bounded to a few 64 MiB chunks. |
-| Sol-Krea2 override | As above, plus one copy of the image Q, K and V (`3 x I x D`, about 2.25 GiB at 4096x4096) during the negative call. |
+| Explicit backend overrides (including Sol-Krea2) | As above, plus one copy of the image Q, K and V (`3 x I x D`, about 2.25 GiB at 4096x4096) during the negative call. |
 | Comfy Kitchen INT8 per-block attention | As native dispatch. In addition, ComfyUI's container path normally lets the INT8 backend release the full-precision Q/K/V after prequantization; any attention override receives plain tensors, so under NAG the full-precision Q/K/V (`3 x (I + text) x D`) stay alive during both attention kernels. Not measured. |
 
 Measure peak VRAM on the target GPU before relying on NAG at the largest

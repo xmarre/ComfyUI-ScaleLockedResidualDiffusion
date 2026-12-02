@@ -198,6 +198,18 @@ def transformer_checks(torch, comfy, base, model, nag):
         assert torch.equal(a, b_)
         assert a.data_ptr() == b_.data_ptr(), "image Q/K/V were copied"
 
+    # The actual core selector must be retained for both NAG contexts.
+    if hasattr(model, "set_model_optimized_attention"):
+        selected = model.clone()
+        selected.set_model_optimized_attention(attention_module.attention_pytorch)
+        override = selected.model_options["transformer_options"]["optimized_attention_override"]
+        assert nag.attention_override_supported(override)
+        selected_out, selected_owner = run(settings, model_options={
+            "transformer_options": {"optimized_attention_override": override}})
+        exact, _ = run(settings)
+        torch.testing.assert_close(selected_out, exact, atol=2e-5, rtol=2e-5)
+        selected_owner.verify()
+
     # A Sol-style previous override receives canonical [text | image] calls.
     sol_calls = []
 

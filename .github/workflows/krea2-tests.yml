@@ -105,7 +105,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: xmarre/ComfyUI-Spectrum-Krea2
-          ref: badd720988216194acbd1f0fd86ea3581f4cc24d
+          ref: d60af4142aa62016cd69113d5a13b5ee81aac173
           path: _spectrum_nag
       - name: Install real ComfyUI CPU test dependencies
         run: |

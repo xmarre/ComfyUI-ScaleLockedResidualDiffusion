@@ -136,3 +136,31 @@ def test_settings_contract():
         s.stage_enabled("standalone")
     with pytest.raises(Exception):
         s.scale = 1.0  # frozen
+
+
+def test_auxiliary_scope_and_generated_image_slice():
+    from types import SimpleNamespace
+    owner = nag.Krea2NAG(nag.NAGSettings(), torch.zeros(1, 7, 32),
+                        SimpleNamespace(blocks=[None, None]), "planner")
+    main = owner.stats
+    main.forwards = main.active_forwards = 1
+    main.guided_attention_calls = 2
+    call = nag._Call(owner, 3, 15, 7)
+    options = {"img_slice": [3, 25], "optimized_attention_override": nag._AttentionOverride(call, None)}
+    assert owner.image_slice(options, 25, 15) == (3, 18)
+    assert owner.image_slice({"img_slice": [3, 18]}, 18, 15) == (3, 18)
+    with pytest.raises(RuntimeError, match="generated-image token slice"):
+        owner.image_slice(options, 25, 22)
+    with owner.auxiliary_scope():
+        assert owner.stats is not main
+        owner.stats.forwards = owner.stats.active_forwards = 1
+        owner.stats.guided_attention_calls = 2
+        with owner.auxiliary_scope():
+            assert owner.stats.forwards == 0
+        assert owner.stats.active_forwards == 1
+    assert owner.stats is main and main.active_forwards == 1
+    with pytest.raises(RuntimeError, match="interrupt"):
+        with owner.auxiliary_scope():
+            raise RuntimeError("interrupt")
+    assert owner.stats is main
+    owner.verify()
