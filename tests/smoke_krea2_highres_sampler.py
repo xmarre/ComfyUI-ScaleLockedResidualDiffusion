@@ -693,7 +693,8 @@ def main():
     def recording_call(self, sigma, sigma_next):
         result = original_call(self, sigma, sigma_next)
         # The matched interval index is the cursor before the base call advanced it.
-        noise_requests.append((id(self), self.stage_index, self.start_step + self.cursor - 1,
+        # Keep the sampler alive until the stage-identity assertion.
+        noise_requests.append((self, self.stage_index, self.start_step + self.cursor - 1,
                                round(float(sigma), 6), round(float(sigma_next), 6), tuple(self.sigmas),
                                float(result.float().abs().mean())))
         return result
