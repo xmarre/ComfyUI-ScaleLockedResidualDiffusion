@@ -899,7 +899,8 @@ def test_nag_window_outside_base_knots_is_not_rejected_for_refinement_scopes(kwa
     (dict(nag_stage_scope="planner_only", nag_sigma_start=0.65, nag_sigma_end=0.6), "planner_only has no effect"),
     (dict(regeneration_mode="trajectory_auto_native", nag_stage_scope="planner_only",
           nag_sigma_start=0.65, nag_sigma_end=0.6), "planner_only has no effect"),
-    (dict(composition_lock_sigma=0.0, nag_stage_scope="refinement_only"), "fully locks every target step"),
+    (dict(composition_lock_sigma=0.0, nag_stage_scope="refinement_only"),
+     "fully locks every target step.*raise composition_lock_sigma"),
 ])
 def test_conclusively_ineffective_nag_is_rejected_before_sampling(kwargs, message):
     node, calls, args = _node()

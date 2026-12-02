@@ -276,7 +276,7 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
             "nag_stage_scope=refinement_only has no effect: composition_lock_sigma fully locks every target "
             "step, so the planner's predictions replace every refinement prediction (with a latent noise "
             "mask the target model still runs, but its output is discarded); choose all or planner_only, or "
-            "lower composition_lock_sigma"
+            "raise composition_lock_sigma so that target steps below it are released to the refinement model"
         )
     krea2_nag.preflight(model, settings, negative, positive)
     logger.info("Krea 2 NAG enabled: %s; attention dispatch: %s",
