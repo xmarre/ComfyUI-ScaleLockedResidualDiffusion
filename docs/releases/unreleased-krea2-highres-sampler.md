@@ -1,20 +1,32 @@
-# Independent high-resolution sampler
+# Per-stage sampler selection
 
-`Krea 2 Turbo Flow-Aligned Regenerate` adds `highres_sampler_name`, appended
-after all existing inputs. `same_as_planner` (default) keeps the previous
-behavior; any listed solver runs every higher-resolution pass (trajectory,
-img2img and native-refine stages, single-stage pass, later spectral-progressive
-segments) while `sampler_name` keeps running the planner. Each pass starts a
-fresh native solver. Stage logs report the effective sampler of every pass.
+`Krea 2 Turbo Flow-Aligned Regenerate` adds three inputs, appended after all
+existing inputs. Their defaults keep the previous behavior exactly.
 
-A typical use is `sa_solver_pece` for the planner with `sa_solver` for the
-high-resolution passes: a fresh n-step high-resolution pass then costs n model
-evaluations instead of 2n−1, and a first trajectory stage with r released
-steps r instead of 2r (with `sa_corrector_order > 0`, unmasked, before
-Spectrum forecasts). With adaptive regeneration modes the high-resolution
-sampler also changes the restart grids chosen from the intermediate latent;
-compare samplers with `regeneration_mode=trajectory` and identical explicit
-stage resolutions as well as end to end. Quality and timing of this
-combination need validation on the target hardware.
+- `highres_sampler_name` (default `same_as_planner`): the solver for the
+  high-resolution diffusion stages, while `sampler_name` keeps running the
+  planner.
+- `final_sampler_name` (default `same_as_highres`): the solver for the last
+  high-resolution diffusion stage: the final trajectory or img2img stage, a
+  single refinement pass, the `planner_final_native_refine` img2img pass and
+  the last spectral-progressive segment. `highres_sampler_name` then applies
+  to the stages before it. Inactive in `planner_final_upscale_only`.
+- `restart_stage_steps` (default 0): when positive, every completed-latent
+  trajectory restart stage takes that many intervals from its unchanged
+  restart sigma to zero, uniform in flow time, instead of the planner
+  schedule's knots. The restart noise, restart policy and the first stage's
+  planner-aligned schedule are unchanged. Requires zero band-lock strengths.
 
-See [Independent high-resolution sampler](../krea2-highres-sampler.md).
+Each stage starts a fresh native solver. Logs report the effective
+planner, intermediate and final samplers, each stage's sampler and sigma
+range, and each stage's wall-clock time.
+
+SA-Solver PECE costs 2n−1 model evaluations on a fresh n-step pass and 2r on
+a first trajectory stage with r released steps; plain SA-Solver costs n and r
+(with `sa_corrector_order > 0`, unmasked, before Spectrum forecasts). With
+adaptive regeneration modes the intermediate sampler can change the restart
+grid chosen from the intermediate latent; the final sampler cannot. Quality
+and timing of any mixed configuration need validation on the target hardware;
+the documentation describes controlled comparisons.
+
+See [Per-stage sampler selection](../krea2-highres-sampler.md).

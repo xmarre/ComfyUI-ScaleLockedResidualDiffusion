@@ -392,7 +392,7 @@ class Krea2TurboFlowAlignedRegenerate:
                     "tooltip": "ComfyUI CFG. Krea 2 Turbo normally uses 1.0 (no classifier-free guidance). Higher values alter conditioning and require visual validation."}),
                 "sampler_name": (krea2_sampler_names(), {"default": "euler",
                     "tooltip": "Solver for the planner, and for every higher-resolution pass while highres_sampler_name is "
-                               "same_as_planner. Every option skips the target model during composition-locked steps and supports resolution stages. "
+                               "same_as_planner and final_sampler_name is same_as_highres. Every option skips the target model during composition-locked steps and supports resolution stages. "
                                "Euler reaches the lock release in closed form; the others run their native multistep update through the locked steps using the planner predictions. "
                                "ER-SDE and SA-Solver use native stochastic updates with patch-coupled noise across resolutions. "
                                "SA-Solver PECE retains separate predictor and correction evaluations. "

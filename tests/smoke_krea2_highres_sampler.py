@@ -372,7 +372,11 @@ def main():
     #     the final stage's sampler.
     retimed_extra = dict(steps=4, composition_lock_sigma=0.8, regeneration_mode="trajectory_auto_native",
                          stage_planning="auto_two_passes")
-    _, retimed_b, _ = arm("sa_solver_pece", "sa_solver", **retimed_extra)
+    _, retimed_b, retimed_b_sources = arm("sa_solver_pece", "sa_solver", **retimed_extra)
+    _, _, retimed_a_sources = arm("sa_solver_pece", "same_as_highres", **retimed_extra)
+    # Same intermediate sampler: same completed intermediate latent, hence the
+    # same adaptive restart decision for every final sampler.
+    assert torch.equal(retimed_b_sources[0], retimed_a_sources[0])
     _, retimed_c, _ = arm("sa_solver", "sa_solver_pece", **retimed_extra)
     assert (retimed_b["16x20"], retimed_b["24x28"]) == (retimed_pece_counts["16x20"], 2), retimed_b
     assert (retimed_c["16x20"], retimed_c["24x28"]) == (retimed_mixed_counts["16x20"], 3), retimed_c

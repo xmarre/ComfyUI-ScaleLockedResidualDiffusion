@@ -1,46 +1,66 @@
-# Independent planner and high-resolution sampler
+# Per-stage sampler selection
 
-`Krea 2 Turbo Flow-Aligned Regenerate` runs two kinds of passes:
+`Krea 2 Turbo Flow-Aligned Regenerate` runs up to three kinds of diffusion
+passes, each with its own sampler selection:
 
-- the **planner** on the small canvas (and the first segment of
-  `spectral_progressive`), which forms the composition, and
-- **higher-resolution passes**: every trajectory stage (intermediate and
-  final), every img2img or `planner_final_native_refine` stage, the
-  single-stage target pass, and every later `spectral_progressive` segment.
+| Input | Runs | Default |
+|---|---|---|
+| `sampler_name` | the planner on the small canvas (and the first `spectral_progressive` segment), which forms the composition | — |
+| `highres_sampler_name` | every high-resolution diffusion stage before the last one | `same_as_planner` |
+| `final_sampler_name` | the last high-resolution diffusion stage | `same_as_highres` |
 
-`sampler_name` selects the planner solver. `highres_sampler_name` selects the
-solver for all higher-resolution passes:
+Inheritance is resolved per level: `final_sampler_name=same_as_highres` uses
+the effective `highres_sampler_name`, which with `same_as_planner` is
+`sampler_name`. With both defaults every pass uses `sampler_name`, exactly as
+before either option existed. A workflow that selects only
+`highres_sampler_name` keeps that sampler for every high-resolution stage,
+including the last one.
 
-| `highres_sampler_name` | Behavior |
-|---|---|
-| `same_as_planner` (default) | Every pass uses `sampler_name`, exactly as before this option existed. Saved workflows and programmatic calls without the input behave identically. |
-| any listed solver | Every higher-resolution pass uses that solver; the planner keeps `sampler_name`. |
+### Which stage is "final" in each mode
 
-The widget is appended after all existing inputs, so saved widget positions
-and connections are unchanged. The `sa_*` widgets configure every pass that
-uses `sa_solver` or `sa_solver_pece`, and the `er_sde_*` widgets every pass
-that uses `er_sde`. `sa_spectrum_forecasts=false` keeps Spectrum native for
-whichever passes use SA-Solver.
+| `regeneration_mode` | Intermediate diffusion stages (`highres_sampler_name`) | Final diffusion stage (`final_sampler_name`) |
+|---|---|---|
+| `trajectory`, `trajectory_auto`, `trajectory_auto_native` without intermediate stages | none (inactive) | the single refinement pass, including its composition-locked prefix |
+| the same modes with intermediate stages | the first trajectory stage and every later stage except the last | the last stage (a completed-latent restart) |
+| `planner_final_img2img` | every img2img stage except the last | the last img2img stage |
+| `planner_final_native_refine` | none (inactive) | the img2img pass at the intermediate resolution; the output-resolution enlargement is learned only and runs no sampler |
+| `planner_final_upscale_only` | none (inactive) | none (inactive): no high-resolution diffusion runs |
+| `spectral_progressive` | every segment between the first and the last | the last segment |
+
+Selections that are inactive in a mode change nothing and never add a
+sampling stage. The run log states the effective selection, for example:
+
+```text
+Scale-Locked samplers: planner_sampler=sa_solver_pece intermediate_sampler=sa_solver_pece (explicit) final_sampler=sa_solver (explicit)
+Scale-Locked samplers: planner_sampler=sa_solver_pece intermediate_sampler=inactive (no intermediate diffusion stage) final_sampler=sa_solver (explicit)
+```
+
+Both widgets are appended after all existing inputs, so saved widget
+positions and connections are unchanged. The `sa_*` widgets configure every
+pass that uses `sa_solver` or `sa_solver_pece`, and the `er_sde_*` widgets
+every pass that uses `er_sde`. `sa_spectrum_forecasts=false` keeps Spectrum
+native for whichever passes use SA-Solver; `sa_planner_spectrum_forecasts=false`
+keeps the planner native with any sampler.
 
 ## Execution
 
-- Each higher-resolution pass constructs its own native ComfyUI sampler and
+- Each high-resolution stage constructs its own native ComfyUI sampler and
   starts it with fresh solver state. No multistep or PECE history crosses a
-  resolution change, with or without this option.
+  resolution change, whichever samplers are selected.
 - Patch-coupled stochastic increments for SA-Solver and ER-SDE are generated
   per pass from the run seed and absolute step index, independently of which
   solver other passes use. The planner result does not depend on the
-  high-resolution sampler.
-- Composition-locked steps of the first trajectory stage are answered by the
-  resized planner predictions with any solver (Euler in closed form, others by
-  integrating the locked steps natively). When planner and high-resolution
-  solvers differ, the locked prefix is integrated by the high-resolution
-  solver from the planner's predictions; it is not a replay of the planner's
-  own discrete trajectory. With an SA-Solver PECE high-resolution pass after a
-  non-PECE planner, a locked step's correction receives the planner prediction
-  of that step, because the planner evaluated no corrected state.
-- Lock-release planning uses the sigmas the high-resolution solver evaluates
-  (SA-Solver and ER-SDE offset only the first flow sigma).
+  high-resolution or final sampler.
+- The composition-lock release and the first stage's handoff (closed-form for
+  Euler, native integration of the locked prefix otherwise) are planned with
+  the sampler of the first refinement stage: `highres_sampler_name` with
+  intermediate stages, `final_sampler_name` for a single refinement pass.
+  SA-Solver and ER-SDE offset only the first flow sigma. Later stages restart
+  at a schedule index at or after the release, so the offset never moves a
+  restart sigma; adaptive retiming eligibility and the stage's sampler
+  construction use that stage's own sampler.
+- The NAG `refinement_only` full-lock preflight uses the sigmas of the
+  single refinement pass's sampler.
 
 ## Solver steps versus model evaluations
 
@@ -89,10 +109,81 @@ full-resolution evaluations from every fresh n-step high-resolution pass and r
 from a first trajectory stage with r released steps. Measure the actual saving
 on your hardware; this document makes no timing claim.
 
+## Mixed-sampler trajectories: what changes and what does not
+
+Composition locking substitutes planner predictions for target-model
+predictions while sigma is above `composition_lock_sigma`. It does not
+guarantee that later refinement preserves every local material structure
+the planner formed. The source-level differences between sampler choices
+are listed here; their effect on image quality is an empirical question
+(see [Controlled comparisons](#controlled-comparisons)).
+
+**Planner preservation versus trajectory preservation.** The planner result
+is identical for every high-resolution and final selection (bitwise in the
+integration tests). What changes is how the high-resolution trajectory is
+integrated from the planner's predictions.
+
+1. **Locked-prefix integration.** The planner records its predictor
+   predictions and, for SA-Solver PECE, its corrected-state predictions.
+   A PECE first stage after a PECE planner requests both at every locked
+   step and receives both, so it repeats the planner's discrete PECE update
+   on the resized predictions. A plain SA-Solver first stage requests only
+   predictor predictions; its corrector (which plain SA-Solver applies on
+   interior steps without re-evaluating) therefore builds its multistep
+   history from the predictor predictions, so the noisy state at the
+   composition-lock release differs. With a tiny random model the release
+   states differed by 13% of the state norm, 96% of it at the planner's grid
+   scale; the size of the difference for a trained model is not known.
+2. **Corrected evaluations after the release.** In the first stage, PECE
+   re-evaluates the corrected state at every released step. On the last step
+   to sigma 0, plain SA-Solver returns the prediction at its uncorrected
+   predictor state, while PECE returns the prediction at the corrected state.
+3. **Adaptive restart selection.** With `trajectory_auto` and
+   `trajectory_auto_native` the final restart sigma and grid are chosen from
+   the completed intermediate latent. The intermediate latent depends only on
+   the planner and the intermediate sampler: configurations that share both
+   produce a bitwise-identical intermediate latent, and therefore the same
+   restart decision, whatever the final sampler. Changing the intermediate
+   sampler can change the final grid.
+4. **Short final passes.** A fresh 2-step plain SA-Solver pass ending at 0
+   evaluates at the restart sigma and at one predictor state and returns that
+   prediction without any correction. A 2-step PECE pass corrects at the
+   second knot and evaluates the corrected state (3 evaluations). A 3-step
+   plain SA-Solver pass (also 3 evaluations) evaluates three distinct noise
+   levels and applies one unevaluated correction. With the node's default
+   `sa_sde_*` window, stochastic increments occur only for predictor steps
+   landing in sigma ≈ [0.854, 0.927], so typical restart stages are
+   deterministic.
+5. **Re-noising.** Every completed-latent restart adds fresh noise at the
+   restart sigma. Detail that the noise dominates at that level must be
+   re-synthesized by the high-resolution model in every configuration; the
+   solver only determines how accurately the trajectory from that noisy state
+   is integrated.
+6. **Enlargement before the restart.** The completed intermediate latent is
+   enlarged (`latent_upscale_method`) before re-noising, identically for
+   every sampler selection. Its effect is visible by comparing
+   `stageN_completed` with the next stage's `stage{N+1}_source_resized`
+   (see [Capturing stages](#capturing-stages)).
+
+### Switching solvers inside the first stage
+
+A first stage that integrates the locked prefix with PECE and continues with
+plain SA-Solver after the release cannot be built from the native solver
+without modifying it: `use_pece` is fixed for a native call, and its
+predictor history, corrected-state history and previous stochastic
+increment are not exposed. A second native call can restart exactly from the
+release state (as `spectral_progressive` does across resolutions), but it
+starts at first order with no correction at the release step. With the
+typical two released intervals, that tail is integrated at lower order than
+by either PECE or SA-Solver throughout, for the same evaluation count as
+plain SA-Solver. It is not implemented. Selecting PECE for the intermediate
+stage and plain SA-Solver for the final stage keeps the PECE first-stage
+handoff while saving evaluations in the final stage.
+
 ## Composition-lock release and available high-resolution intervals
 
-Completed-latent passes (later trajectory stages) start at or after the
-composition-lock release of the configured sigma schedule, so the number of
+By default, completed-latent restart stages (later trajectory stages) use the
+configured sigma schedule below their restart sigma, so the number of
 sampling intervals they can use is the number of schedule steps below
 `composition_lock_sigma`. With the default `simple` schedule at Krea 2's shift
 1.15 and `composition_lock_sigma=0.60`:
@@ -107,63 +198,114 @@ With 6 steps the knot at 0.6123 still lies above 0.60 and is locked, so only
 the final interval remains and `highres_min_step_fraction` cannot request two
 steps (`requested_steps=2 available_after_release=1 selected_steps=1`).
 
-This is a property of the current scheduling policy, not of trajectory
-reconstruction. A completed-latent pass with zero band-lock strengths uses no
-planner prediction after the release; any sigma grid whose first knot does not
-exceed the release sigma keeps the composition boundary. The existing two-step
-retiming (`trajectory_auto_native`) already evaluates such off-grid knots, but
-only when exactly two intervals are available. Constructing a two-step suffix
-when only one is available (for example by subdividing the final interval
-below the release sigma) is therefore feasible, but it changes the restart
-noise level and sampling grid and needs empirical qualification. It is not
-implemented; choose `steps` so that the desired number of intervals follows
-the release.
+### Independent restart-stage steps (`restart_stage_steps`)
+
+`restart_stage_steps=N` (default 0, off) gives every completed-latent restart
+stage N intervals from its selected restart sigma to 0, uniform in flow time.
+For flow models ComfyUI's `simple` scheduler is uniform in flow time, so
+`N` equal to the schedule-derived count reproduces the schedule's knots to
+the resolution of the discretized sigma table (about 1e-4).
+
+- The restart sigma is unchanged: the release sigma in `trajectory`, the
+  selected (possibly retimed) restart in the adaptive modes. Only knots below
+  it are added, so the injected noise is unchanged; more intervals do not mean
+  more noise.
+- The stage noise and the restart policy are unchanged. Stochastic SA-Solver
+  and ER-SDE increments keep their absolute-step keys from the restart index.
+- The grid runs like a retimed restart: no planner prediction is looked up at
+  its off-grid knots. Band locks (`coarse_lock_strength`, `mid_lock_strength`)
+  read planner predictions and are rejected with this option before sampling.
+- The first trajectory stage keeps the planner-aligned schedule.
+- Inactive without intermediate stages and in non-trajectory modes. Spectrum
+  forecasting and NAG sigma windows apply to the knots actually evaluated.
+
+Example, restart at sigma 0.346275: 2 intervals `0.346275, 0.196371, 0`;
+3 intervals `0.346275, 0.250618, 0.137044, 0`.
 
 ## Diagnostics
 
-Each run logs the effective samplers, including inheritance:
+The run log reports the effective per-stage selection (above), each stage's
+sampler, steps, locked prefix and sigma range, and each stage's wall-clock
+time:
 
 ```text
-Scale-Locked samplers: planner=sa_solver_pece high_resolution=sa_solver (explicit)
-Krea 2 high-resolution stage 1/2 2192x2928: sampler=sa_solver steps=6 (5 composition-locked, answered by planner predictions) sigma ...
-Krea 2 high-res step budget: requested_steps=2 available_after_release=1 selected_steps=1 fraction=0.10 stage=1 sampler=sa_solver
-Krea 2 high-resolution stage 2/2 3968x5280: sampler=sa_solver steps=1 sigma ...
+Krea 2 high-resolution stage 1/2 2544x2544 (intermediate): sampler=sa_solver_pece steps=7 (5 composition-locked, answered by planner predictions) sigma 1.000000 -> 0.000000
+Krea 2 high-resolution stage 2/2 4576x4576 (final): sampler=sa_solver steps=2 sigma 0.346275 -> 0.000000
+Scale-Locked stage timing: stage 2/2 4576x4576 (final) sampler=sa_solver seconds=...
 ```
 
-img2img stages, the single-stage pass and the spectral-progressive summary
-report their sampler the same way. Model-evaluation counts are reported by the
-existing NAG pass lines (`native_forwards`) and Spectrum summaries (`actual`).
+Stage time includes everything ComfyUI does inside that stage's sampling
+call, including model loading or offloading. The first run after a model
+change is cold; compare warmed runs. With `handoff_diagnostics` enabled the
+timing line also reports the CUDA peak allocation of the stage
+(`peak_allocated_gib`); measuring it resets the process-wide CUDA peak
+statistics. Model-evaluation counts are reported by the NAG pass lines
+(`native_forwards`) and Spectrum summaries (`actual`, `forecast`,
+`pece_corrector_calls`, `pece_corrector_evaluations`). The adaptive restart
+decision (selected sigma, retimed grid, spectral crossings) is logged as
+`Krea 2 trajectory_auto restart`.
 
-## Comparing samplers
+### Capturing stages
 
-Changing `highres_sampler_name` changes the completed intermediate latent.
-With `trajectory_auto` and `trajectory_auto_native`, the restart sigma and
-grid of later stages are chosen from spectral measurements of that completed
-latent, so two runs with identical settings except the high-resolution
-sampler can sample different final sigma grids. An end-to-end comparison with
-the adaptive mode measures the production result, including that effect; it
-does not isolate the solver.
+`handoff_diagnostics=log_and_save_latents` saves, under
+`output/scale_locked_diagnostics/<run>/`:
 
-Run both comparisons, with identical seed, prompt, resolution, `steps`,
-`composition_lock_sigma` and every other setting:
+| File | Content |
+|---|---|
+| `planner_final.latent` | completed planner |
+| `stage0_stepNNN_state.latent` | first-stage noisy state at the lock release (NNN is the first released step); decodes as a noisy image |
+| `stageN_completed.latent` | completed stage N |
+| `stageN_source_resized.latent` | enlarged source of stage N before re-noising |
+| `final_output.latent` | final result |
+| `stageN_stepNNN_x0.latent` | every denoised prediction |
 
-1. **End-to-end (production):** the regeneration mode used in production, for
-   example `trajectory_auto_native`. Record the logged restart sigma and steps
-   of every stage for each arm.
-2. **Controlled (solver only):** `regeneration_mode=trajectory` with identical
-   explicit `stage_megapixels` in both arms. Restart grids then follow the
-   configured schedule and do not depend on the intermediate latent; confirm
-   from the stage logs that both arms sampled the same sigmas.
+Load them with `LoadLatent` and decode with `VAE Decode`. Diagnostics add
+CPU transfers and per-step logging and also run a stock-KSampler planner
+reference, so do not use timings from diagnostic runs.
 
-Adaptive restart behavior is unchanged by this option.
+## Controlled comparisons
+
+Keep everything else identical across arms: checkpoint and model patches,
+expanded prompt and negative prompt, seed and batch indices, LoRAs, planner,
+intermediate and final resolution, `steps`, scheduler, `composition_lock_sigma`,
+`sa_*` and `er_sde_*` settings, NAG, Spectrum, `latent_upscale_method` and
+noise settings.
+
+| Arm | `sampler_name` | `highres_sampler_name` | `final_sampler_name` |
+|---|---|---|---|
+| A | `sa_solver_pece` | `same_as_planner` | `same_as_highres` |
+| B | `sa_solver_pece` | `same_as_planner` | `sa_solver` |
+| C | `sa_solver_pece` | `sa_solver` | `sa_solver_pece` |
+| D | `sa_solver_pece` | `sa_solver` | `same_as_highres` |
+
+1. **Fixed schedule:** `regeneration_mode=trajectory` with the same explicit
+   `stage_megapixels` in every arm. Restart grids follow the schedule. A/B and
+   C/D share a bitwise-identical intermediate latent, so A vs B and C vs D
+   compare final samplers on the same handoff; A vs C and B vs D compare
+   intermediate samplers.
+2. **Adaptive (production):** the production mode, e.g.
+   `trajectory_auto_native`. A/B (and C/D) still share the intermediate
+   latent and restart decision; A vs C can differ in restart sigma and grid,
+   so record the logged restart decision of every arm before attributing a
+   difference to a sampler.
+3. **Equal evaluations:** intermediate `sa_solver_pece` in both arms, final
+   `sa_solver_pece` with `restart_stage_steps=2` versus final `sa_solver`
+   with `restart_stage_steps=3` (3 evaluations each, same restart sigma,
+   same restart noise, same intermediate latent).
+
+Compare spatially corresponding crops at the same display scale, not global
+thumbnails or sharpness and high-frequency energy, which can increase while
+local material structure becomes less coherent.
 
 ## Validation status
 
-CPU integration tests with real ComfyUI and a small random Krea 2 model verify
-bitwise parity of the inherited configuration with the previous
-implementation, per-pass model-evaluation counts, unchanged planner results,
-determinism, the retimed, img2img, native-refine and spectral-progressive
-modes, NAG and Spectrum. Image quality and timing of a PECE planner with a
-plain SA-Solver high-resolution pass are not established by these tests and
-need matched-seed end-to-end and controlled comparisons (see
-[Comparing samplers](#comparing-samplers)) on the production GPU.
+CPU integration tests with real ComfyUI and a small random Krea 2 model
+verify bitwise parity of inherited and explicitly identical selections with
+the previous implementation (189 configurations across all regeneration
+modes), per-stage evaluation counts for all four arms, unchanged planner
+results, bitwise-identical intermediate latents for arms sharing the
+intermediate sampler, the stage semantics of every mode, NAG preflight and
+Spectrum/NAG accounting with forecasting stages, recovery after an exception
+inside the final stage, and the independent restart schedule. Image quality,
+material coherence and GPU timing of any configuration are not established
+by these tests.

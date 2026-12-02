@@ -1326,6 +1326,32 @@ def sample_with_runtime(
     )
 
 
+@contextmanager
+def _timed_stage(label: str, *, track_memory: bool = False):
+    """Log one stage's wall-clock time (and, on request, CUDA peak allocation).
+
+    On CUDA the device is synchronized at the stage boundaries only, so the
+    time covers the stage's queued work. Peak allocation requires resetting
+    the global CUDA peak statistics, so it is measured only when
+    ``track_memory`` (handoff diagnostics) is enabled. Nothing is logged if
+    the stage raises.
+    """
+    device = comfy.model_management.get_torch_device()
+    cuda = getattr(device, "type", None) == "cuda" and torch.cuda.is_available()
+    if cuda:
+        torch.cuda.synchronize(device)
+        if track_memory:
+            torch.cuda.reset_peak_memory_stats(device)
+    start = time.perf_counter()
+    yield
+    if cuda:
+        torch.cuda.synchronize(device)
+    elapsed = time.perf_counter() - start
+    peak = (f" peak_allocated_gib={torch.cuda.max_memory_allocated(device) / 2 ** 30:.2f}"
+            if cuda and track_memory else "")
+    _LOGGER.info("Scale-Locked stage timing: %s seconds=%.3f%s", label, elapsed, peak)
+
+
 def restart_stage_sigmas(model, start_sigma: float, steps: int, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """``steps`` intervals from ``start_sigma`` to 0, uniform in the model's flow time.
 
@@ -1666,16 +1692,21 @@ def _run_resolution_ladder(
                 completed_source=finished,
             )
         try:
-            finished = guider.sample(
-                stage_noise,
-                start_latent,
-                sampler,
-                stage_sigmas,
-                denoise_mask=None,
-                callback=callback,
-                disable_pbar=disable_pbar,
-                seed=seed,
-            )
+            with _timed_stage(
+                f"stage {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} "
+                f"({'final' if final else 'intermediate'}) sampler={stage_sampler_name}",
+                track_memory=diagnostics is not None,
+            ):
+                finished = guider.sample(
+                    stage_noise,
+                    start_latent,
+                    sampler,
+                    stage_sigmas,
+                    denoise_mask=None,
+                    callback=callback,
+                    disable_pbar=disable_pbar,
+                    seed=seed,
+                )
         finally:
             restore_original_predict_noise(guider)
         if diagnostics is not None:
@@ -2288,16 +2319,21 @@ def _run_planner_final_img2img(
                 callback, stage=index, stage_hw=hw, sigmas=stage_sigmas, noise=stage_noise,
                 source=source, lock_sigma=None, enlarged_source=start_latent,
             )
-        source = guider.sample(
-            stage_noise,
-            start_latent,
-            sampler,
-            stage_sigmas,
-            denoise_mask=None,
-            callback=callback,
-            disable_pbar=disable_pbar,
-            seed=seed,
-        )
+        with _timed_stage(
+            f"img2img stage {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} "
+            f"({'final' if final else 'intermediate'}) sampler={stage_sampler_name}",
+            track_memory=diagnostics is not None,
+        ):
+            source = guider.sample(
+                stage_noise,
+                start_latent,
+                sampler,
+                stage_sigmas,
+                denoise_mask=None,
+                callback=callback,
+                disable_pbar=disable_pbar,
+                seed=seed,
+            )
         if diagnostics is not None:
             diagnostics.save_completed(index, source, final=final and diagnostics_final_stage)
         if final:
@@ -2466,7 +2502,9 @@ def _run_spectral_progressive(
         guider.predict_noise = types.MethodType(_counted, guider)
         x0_holder: dict = {}
         callback = make_preview_callback(model, len(segment) - 1, x0_holder)
-        with sa_native_only_scope(index == 0 and sa_planner_native_only, all_samplers=True):
+        with sa_native_only_scope(index == 0 and sa_planner_native_only, all_samplers=True), _timed_stage(
+            f"progressive segment {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} sampler={segment_sampler}"
+        ):
             out = guider.sample(
                 segment_noise, segment_latent, sampler, segment, denoise_mask=None,
                 callback=callback, disable_pbar=disable_pbar, seed=int(seed),
@@ -2765,7 +2803,10 @@ def run_scale_locked_ksampler(
     # A native-only planner is an invocation-scoped quality comparator.
     # Reset the context before either target stage: target Spectrum forecasts
     # remain enabled, and no sampler or MODEL wrapper is modified.
-    with sa_native_only_scope(bool(sa_planner_native_only), all_samplers=True):
+    with sa_native_only_scope(bool(sa_planner_native_only), all_samplers=True), _timed_stage(
+        f"planner {lowres_latent['samples'].shape[-1] * 8}x{lowres_latent['samples'].shape[-2] * 8} "
+        f"sampler={sampler_name}", track_memory=handoff_diagnostics != "off",
+    ):
         lowres_out, anchors_x0, planner_sigmas, lowres_noise, pece_corrections = _run_lowres_planner(
             model=model,
             positive=positive,
@@ -2879,10 +2920,14 @@ def run_scale_locked_ksampler(
     # Other solvers integrate the locked prefix natively; answering those steps
     # with the planner prediction skips only target evaluations whose output the
     # full lock would discard, so solver history and the result are unchanged.
-    return sample_with_runtime(
-        guider=guider, sampler=sampler, runtime=runtime, config=config,
-        analytic_full_lock=analytic_full_lock,
-        skip_locked_model_calls=config.full_lock_sigma is not None,
-        diagnostics=diagnostics,
-    )
+    with _timed_stage(
+        f"stage 1/1 {highres_latent['samples'].shape[-1] * 8}x{highres_latent['samples'].shape[-2] * 8} "
+        f"(final) sampler={final_sampler_name}", track_memory=diagnostics is not None,
+    ):
+        return sample_with_runtime(
+            guider=guider, sampler=sampler, runtime=runtime, config=config,
+            analytic_full_lock=analytic_full_lock,
+            skip_locked_model_calls=config.full_lock_sigma is not None,
+            diagnostics=diagnostics,
+        )
 
