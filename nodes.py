@@ -596,10 +596,20 @@ class Krea2TurboFlowAlignedRegenerate:
                                "first) use the planner schedule's sigmas below their restart sigma, exactly as "
                                "before. N > 0: those stages take N intervals from the same restart sigma to 0, "
                                "uniform in flow time (the simple scheduler's spacing), without raising the "
-                               "restart noise. The restart sigma, its noise and the adaptive restart policy are "
-                               "unchanged; the first trajectory stage keeps the planner-aligned schedule. "
-                               "Requires coarse_lock_strength and mid_lock_strength of 0. Inactive in other "
-                               "regeneration modes and without intermediate stages."}),
+                               "restart noise. The restart sigma and its initial noise are unchanged; with "
+                               "stochastic solver steps the per-interval increments and coefficients follow the "
+                               "new intervals. Overrides the interval count chosen by the adaptive restart policy "
+                               "and highres_min_step_fraction (the policy still chooses the restart sigma). The "
+                               "first trajectory stage keeps the planner-aligned schedule. Requires "
+                               "coarse_lock_strength and mid_lock_strength of 0; an infeasible grid is rejected "
+                               "before sampling where it can be known. Inactive in other regeneration modes and "
+                               "without intermediate stages."}),
+                "stage_profiling": ("BOOLEAN", {"default": False,
+                    "tooltip": "Off (default): per-stage timing in the log uses the host clock only, without "
+                               "device synchronization; queued GPU work may finish after the reported time. "
+                               "On: synchronize the CUDA device at every stage timing mark and report each "
+                               "stage's CUDA peak allocation (resets the process-wide CUDA peak statistics). "
+                               "Profiling adds synchronization points; use it only for measurements."}),
             },
         }
 
@@ -655,6 +665,7 @@ class Krea2TurboFlowAlignedRegenerate:
         highres_sampler_name="same_as_planner",
         final_sampler_name="same_as_highres",
         restart_stage_steps=0,
+        stage_profiling=False,
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
@@ -738,6 +749,8 @@ class Krea2TurboFlowAlignedRegenerate:
         if (isinstance(restart_stage_steps, bool) or not isinstance(restart_stage_steps, int)
                 or not 0 <= restart_stage_steps <= 64):
             raise ValueError("restart_stage_steps must be an integer between 0 and 64")
+        if type(stage_profiling) is not bool:
+            raise ValueError("stage_profiling must be a boolean")
         inherit_highres = highres_sampler_name == "same_as_planner"
         effective_highres = sampler_name if inherit_highres else highres_sampler_name
         inherit_final = final_sampler_name == "same_as_highres"
@@ -785,8 +798,6 @@ class Krea2TurboFlowAlignedRegenerate:
             return options
 
         sampler_options = options_for(sampler_name)
-        highres_options = sampler_options if inherit_highres else options_for(effective_highres)
-        final_options = highres_options if inherit_final else options_for(effective_final)
         if not isinstance(latent_image, dict) or not isinstance(latent_image.get("samples"), torch.Tensor):
             raise TypeError("Krea 2 requires a LATENT dictionary with tensor samples")
         # Native ComfyUI uses four-channel EmptyLatentImage placeholders for Krea 2,
@@ -918,6 +929,23 @@ class Krea2TurboFlowAlignedRegenerate:
             mid_schedule_hold=0.0,
             full_lock_sigma=composition_lock_sigma,
         )
+        # Resolve which selections run a diffusion stage before building their
+        # solver-specific options: an inactive selection never constructs a
+        # sampler, so its options are neither built nor validated. The sampler
+        # names themselves were validated above.
+        intermediate_active = bool(stage_hw) and not upscale_only and not native_refine
+        final_active = not upscale_only
+        highres_runs = intermediate_active or (inherit_final and final_active)
+        if inherit_highres:
+            highres_options = sampler_options
+        else:
+            highres_options = options_for(effective_highres) if highres_runs else None
+        if inherit_final:
+            final_options = highres_options
+        else:
+            final_options = options_for(effective_final) if final_active else None
+        active_samplers = ({sampler_name} | ({effective_highres} if intermediate_active else set())
+                           | ({effective_final} if final_active else set()))
         nag_settings = _prepare_krea2_nag(
             nag_settings, model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
             schedule=schedule, regeneration_mode=regeneration_mode, stage_hw=tuple(stage_hw),
@@ -928,8 +956,7 @@ class Krea2TurboFlowAlignedRegenerate:
         # Keep the opt-in out of ComfyUI sampler.extra_options and scope it to
         # this invocation. No numerical solver implementation is replaced.
         with sa_native_only_scope(
-            bool({sampler_name, effective_highres, effective_final} & {"sa_solver", "sa_solver_pece"})
-            and not sa_spectrum_forecasts
+            bool(active_samplers & {"sa_solver", "sa_solver_pece"}) and not sa_spectrum_forecasts
         ), krea2_nag_scope(nag_settings) as nag_request:
             result = run_scale_locked_ksampler(
                 model=model,
@@ -968,6 +995,7 @@ class Krea2TurboFlowAlignedRegenerate:
                 **({} if inherit_final else {"final_sampler_name": effective_final,
                                               "final_sampler_options": final_options}),
                 **({"restart_stage_steps": int(restart_stage_steps)} if restart_stage_steps else {}),
+                **({"stage_profiling": True} if stage_profiling else {}),
             )
         _report_krea2_nag(nag_request)
         output, denoised_output = result.output, result.denoised_output

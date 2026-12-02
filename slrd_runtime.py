@@ -1326,30 +1326,69 @@ def sample_with_runtime(
     )
 
 
-@contextmanager
-def _timed_stage(label: str, *, track_memory: bool = False):
-    """Log one stage's wall-clock time (and, on request, CUDA peak allocation).
-
-    On CUDA the device is synchronized at the stage boundaries only, so the
-    time covers the stage's queued work. Peak allocation requires resetting
-    the global CUDA peak statistics, so it is measured only when
-    ``track_memory`` (handoff diagnostics) is enabled. Nothing is logged if
-    the stage raises.
-    """
+def _profiling_device():
+    """The CUDA device used for synchronized stage profiling, or None."""
     device = comfy.model_management.get_torch_device()
-    cuda = getattr(device, "type", None) == "cuda" and torch.cuda.is_available()
-    if cuda:
-        torch.cuda.synchronize(device)
-        if track_memory:
-            torch.cuda.reset_peak_memory_stats(device)
-    start = time.perf_counter()
-    yield
-    if cuda:
-        torch.cuda.synchronize(device)
-    elapsed = time.perf_counter() - start
-    peak = (f" peak_allocated_gib={torch.cuda.max_memory_allocated(device) / 2 ** 30:.2f}"
-            if cuda and track_memory else "")
-    _LOGGER.info("Scale-Locked stage timing: %s seconds=%.3f%s", label, elapsed, peak)
+    return device if getattr(device, "type", None) == "cuda" and torch.cuda.is_available() else None
+
+
+def _cuda_synchronize(device) -> None:
+    torch.cuda.synchronize(device)
+
+
+def _cuda_reset_peak(device) -> None:
+    torch.cuda.reset_peak_memory_stats(device)
+
+
+def _cuda_peak_gib(device) -> float:
+    return torch.cuda.max_memory_allocated(device) / 2 ** 30
+
+
+class _StageClock:
+    """Per-stage timing for the log.
+
+    By default only the host clock is read: no device synchronization and no
+    CUDA statistics are touched, so asynchronous GPU work queued by a stage
+    may finish after its reported time. With ``profile`` (opt-in
+    ``stage_profiling``) on a CUDA device, every mark synchronizes the device
+    and each stage resets and reads the process-wide CUDA peak allocation.
+
+    ``sampling_call_seconds`` covers the native sampler call;
+    ``stage_seconds`` also covers stage setup (noise, enlargement, restart
+    policy, sampler construction) and diagnostics.
+    """
+
+    def __init__(self, profile: bool = False):
+        self.device = _profiling_device() if profile else None
+
+    def mark(self) -> float:
+        if self.device is not None:
+            _cuda_synchronize(self.device)
+        return time.perf_counter()
+
+    def begin_stage(self) -> float:
+        start = self.mark()
+        if self.device is not None:
+            _cuda_reset_peak(self.device)
+        return start
+
+    def report(self, label: str, stage_start: float, call_start: float, call_end: float) -> None:
+        end = self.mark()
+        if self.device is not None:
+            clock = f"cuda_synchronized peak_allocated_gib={_cuda_peak_gib(self.device):.2f}"
+        else:
+            clock = "host"
+        _LOGGER.info("Scale-Locked stage timing: %s sampling_call_seconds=%.3f stage_seconds=%.3f clock=%s",
+                     label, call_end - call_start, end - stage_start, clock)
+
+
+_STAGE_CLOCK: contextvars.ContextVar[Optional[_StageClock]] = contextvars.ContextVar(
+    "slrd_stage_clock", default=None)
+
+
+def _stage_clock() -> _StageClock:
+    clock = _STAGE_CLOCK.get()
+    return clock if clock is not None else _StageClock()
 
 
 def restart_stage_sigmas(model, start_sigma: float, steps: int, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
@@ -1385,10 +1424,17 @@ def restart_stage_sigmas(model, start_sigma: float, steps: int, *, dtype: torch.
     sigmas = torch.tensor(values, dtype=dtype)
     positive = sigmas[:-1]
     if bool((positive[1:] >= positive[:-1]).any()):
-        raise ValueError("restart stage steps are too many for this restart sigma (knots collapse)")
+        raise ValueError(f"restart_stage_steps={steps} is too many for restart sigma {start_sigma:.9g} "
+                         "(knots collapse)")
     sigma_min = float(getattr(model_sampling, "sigma_min", 0.0))
-    if steps > 1 and float(positive[-1]) < sigma_min:
-        raise ValueError("restart stage steps place a knot below the model's minimum sigma")
+    # Relative tolerance only for float rounding of a knot placed exactly at
+    # the minimum (the knots are computed in float64 and cast to ``dtype``).
+    if steps > 1 and float(positive[-1]) < sigma_min * (1.0 - 1e-6):
+        raise ValueError(
+            f"restart_stage_steps={steps} from restart sigma {start_sigma:.9g} places its last positive "
+            f"knot at {float(positive[-1]):.9g}, below the model's minimum sigma {sigma_min:.9g}; "
+            "use fewer restart stage steps or a higher composition_lock_sigma"
+        )
     return sigmas
 
 
@@ -1523,7 +1569,9 @@ def _run_resolution_ladder(
     if diagnostics is not None:
         diagnostics.set_planner(lowres_out["samples"])
 
+    clock = _stage_clock()
     for index, hw in enumerate(sizes):
+        stage_start_time = clock.begin_stage()
         final = index == len(sizes) - 1
         stage_sampler_name, stage_sampler_options = (
             (final_sampler_name, final_sampler_options) if final else (sampler_name, sampler_options)
@@ -1637,8 +1685,8 @@ def _run_resolution_ladder(
                                                dtype=sigmas.dtype).tolist()
                 stage_sigmas = sigmas.new_tensor(retimed)
                 _LOGGER.info(
-                    "Krea 2 restart stage %d: independent schedule steps=%d sigmas=%s "
-                    "(schedule-derived: steps=%d sigmas=%s)",
+                    "Krea 2 restart stage %d: executed independent grid steps=%d sigmas=%s; "
+                    "restart_stage_steps overrides the policy's interval count (policy grid: steps=%d sigmas=%s)",
                     index, int(restart_stage_steps), [round(v, 6) for v in retimed],
                     len(planned) - 1, [round(float(v), 6) for v in planned],
                 )
@@ -1692,25 +1740,25 @@ def _run_resolution_ladder(
                 completed_source=finished,
             )
         try:
-            with _timed_stage(
-                f"stage {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} "
-                f"({'final' if final else 'intermediate'}) sampler={stage_sampler_name}",
-                track_memory=diagnostics is not None,
-            ):
-                finished = guider.sample(
-                    stage_noise,
-                    start_latent,
-                    sampler,
-                    stage_sigmas,
-                    denoise_mask=None,
-                    callback=callback,
-                    disable_pbar=disable_pbar,
-                    seed=seed,
-                )
+            call_start = clock.mark()
+            finished = guider.sample(
+                stage_noise,
+                start_latent,
+                sampler,
+                stage_sigmas,
+                denoise_mask=None,
+                callback=callback,
+                disable_pbar=disable_pbar,
+                seed=seed,
+            )
+            call_end = clock.mark()
         finally:
             restore_original_predict_noise(guider)
         if diagnostics is not None:
             diagnostics.save_completed(index, finished, final=final)
+        clock.report(f"stage {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} "
+                     f"({'final' if final else 'intermediate'}) sampler={stage_sampler_name}",
+                     stage_start_time, call_start, call_end)
         if final:
             x0_output = stage_x0
 
@@ -2267,7 +2315,9 @@ def _run_planner_final_img2img(
 
     if final_sampler_name is None:
         final_sampler_name, final_sampler_options = sampler_name, sampler_options
+    clock = _stage_clock()
     for index, hw in enumerate(sizes):
+        stage_start_time = clock.begin_stage()
         final = index == len(sizes) - 1
         stage_sampler_name, stage_sampler_options = (
             (final_sampler_name, final_sampler_options) if final else (sampler_name, sampler_options)
@@ -2319,23 +2369,23 @@ def _run_planner_final_img2img(
                 callback, stage=index, stage_hw=hw, sigmas=stage_sigmas, noise=stage_noise,
                 source=source, lock_sigma=None, enlarged_source=start_latent,
             )
-        with _timed_stage(
-            f"img2img stage {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} "
-            f"({'final' if final else 'intermediate'}) sampler={stage_sampler_name}",
-            track_memory=diagnostics is not None,
-        ):
-            source = guider.sample(
-                stage_noise,
-                start_latent,
-                sampler,
-                stage_sigmas,
-                denoise_mask=None,
-                callback=callback,
-                disable_pbar=disable_pbar,
-                seed=seed,
-            )
+        call_start = clock.mark()
+        source = guider.sample(
+            stage_noise,
+            start_latent,
+            sampler,
+            stage_sigmas,
+            denoise_mask=None,
+            callback=callback,
+            disable_pbar=disable_pbar,
+            seed=seed,
+        )
+        call_end = clock.mark()
         if diagnostics is not None:
             diagnostics.save_completed(index, source, final=final and diagnostics_final_stage)
+        clock.report(f"img2img stage {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} "
+                     f"({'final' if final else 'intermediate'}) sampler={stage_sampler_name}",
+                     stage_start_time, call_start, call_end)
         if final:
             x0_output = stage_x0
 
@@ -2450,7 +2500,9 @@ def _run_spectral_progressive(
     final_x0: dict = {}
     calls = []
     out = None
+    clock = _stage_clock()
     for index, hw in enumerate(sizes):
+        stage_start_time = clock.begin_stage()
         start, end = bounds[index], bounds[index + 1]
         final = index == len(sizes) - 1
         segment = sigmas[start:end + 1].clone()
@@ -2502,13 +2554,15 @@ def _run_spectral_progressive(
         guider.predict_noise = types.MethodType(_counted, guider)
         x0_holder: dict = {}
         callback = make_preview_callback(model, len(segment) - 1, x0_holder)
-        with sa_native_only_scope(index == 0 and sa_planner_native_only, all_samplers=True), _timed_stage(
-            f"progressive segment {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} sampler={segment_sampler}"
-        ):
+        with sa_native_only_scope(index == 0 and sa_planner_native_only, all_samplers=True):
+            call_start = clock.mark()
             out = guider.sample(
                 segment_noise, segment_latent, sampler, segment, denoise_mask=None,
                 callback=callback, disable_pbar=disable_pbar, seed=int(seed),
             )
+            call_end = clock.mark()
+        clock.report(f"progressive segment {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} "
+                     f"sampler={segment_sampler}", stage_start_time, call_start, call_end)
         calls.append((hw, end - start, counter[0], segment_sampler))
         del segment_noise, segment_latent
         if index == 0 and "x0" in x0_holder:
@@ -2558,7 +2612,20 @@ def _log_trajectory_spectral_advisory(calibration, delta, lock_sigma, sizes) -> 
             _LOGGER.info(message, *args)
 
 
-def run_scale_locked_ksampler(
+def run_scale_locked_ksampler(*, stage_profiling: bool = False, **kwargs) -> ScaleLockedSampleResult:
+    """Run the Scale-Locked sampler. ``stage_profiling`` (opt-in) synchronizes
+    the CUDA device at every stage timing mark and reports per-stage CUDA peak
+    allocation; by default stage timings use the host clock only."""
+    if type(stage_profiling) is not bool:
+        raise ValueError("stage_profiling must be a boolean")
+    token = _STAGE_CLOCK.set(_StageClock(stage_profiling))
+    try:
+        return _run_scale_locked_ksampler(**kwargs)
+    finally:
+        _STAGE_CLOCK.reset(token)
+
+
+def _run_scale_locked_ksampler(
     *,
     model,
     positive,
@@ -2735,8 +2802,11 @@ def run_scale_locked_ksampler(
     # alignment guard remains conservative for arbitrary ER-SDE samplers.
     if not (sampler_name in SNR_SOLVER_NAMES and sampler_options is not None):
         guard_sampler_alignment(sampler_name, sampler_guard)
-    for stage_name, stage_options in ((highres_sampler_name, highres_sampler_options),
-                                      (final_sampler_name, final_sampler_options)):
+    # Only selections that run a diffusion stage in this mode are checked;
+    # inactive selections never construct a sampler.
+    active_roles = (([(highres_sampler_name, highres_sampler_options)] if intermediate_active else [])
+                    + ([(final_sampler_name, final_sampler_options)] if not upscale_only else []))
+    for stage_name, stage_options in active_roles:
         if (stage_name != sampler_name
                 and not (stage_name in SNR_SOLVER_NAMES and stage_options is not None)):
             guard_sampler_alignment(stage_name, sampler_guard)
@@ -2744,6 +2814,23 @@ def run_scale_locked_ksampler(
     if sigmas.numel() == 0:
         out = clean_latent(highres_latent)
         return ScaleLockedSampleResult(output=out, lowres_planner=clean_latent(lowres_latent), denoised_output=out)
+    if restart_stage_steps and config.full_lock_sigma is not None:
+        # Validate the independent restart grid before any model evaluation.
+        # In trajectory the restart sigma is the release sigma. The adaptive
+        # modes restart at or below it, and a lower restart sigma only moves
+        # every knot lower, so a grid infeasible at the release sigma is
+        # infeasible for every decision; the selected grid is validated again
+        # as soon as the restart decision is made, before that stage samples.
+        first_effective = (effective_er_sde_sigmas(sigmas, model) if highres_sampler_name in SNR_SOLVER_NAMES
+                           else sigmas)
+        values = [float(v) for v in first_effective.detach().cpu().tolist()]
+        release = full_lock_prefix_length(values, config.full_lock_sigma)
+        if 0 < release < len(values) - 1:
+            try:
+                restart_stage_sigmas(model, values[release], int(restart_stage_steps), dtype=sigmas.dtype)
+            except ValueError as exc:
+                bound = "restart sigma" if not auto_refinement else "largest possible adaptive restart sigma"
+                raise ValueError(f"{exc} ({bound} {values[release]:.9g}, checked before sampling)") from exc
 
     if progressive:
         latent_format, channels = _latent_format_identity(model)
@@ -2803,10 +2890,9 @@ def run_scale_locked_ksampler(
     # A native-only planner is an invocation-scoped quality comparator.
     # Reset the context before either target stage: target Spectrum forecasts
     # remain enabled, and no sampler or MODEL wrapper is modified.
-    with sa_native_only_scope(bool(sa_planner_native_only), all_samplers=True), _timed_stage(
-        f"planner {lowres_latent['samples'].shape[-1] * 8}x{lowres_latent['samples'].shape[-2] * 8} "
-        f"sampler={sampler_name}", track_memory=handoff_diagnostics != "off",
-    ):
+    clock = _stage_clock()
+    planner_start = clock.begin_stage()
+    with sa_native_only_scope(bool(sa_planner_native_only), all_samplers=True):
         lowres_out, anchors_x0, planner_sigmas, lowres_noise, pece_corrections = _run_lowres_planner(
             model=model,
             positive=positive,
@@ -2820,6 +2906,9 @@ def run_scale_locked_ksampler(
             pin_anchors=pin_anchors,
             sampler_options=sampler_options,
         )
+    planner_end = clock.mark()
+    clock.report(f"planner {lowres_latent['samples'].shape[-1] * 8}x{lowres_latent['samples'].shape[-2] * 8} "
+                 f"sampler={sampler_name}", planner_start, planner_start, planner_end)
     if len(anchors_x0) == 0:
         raise RuntimeError("ScaleLockedResidualKSampler: planner pass did not record any x0 anchors.")
 
@@ -2883,6 +2972,7 @@ def run_scale_locked_ksampler(
             restart_stage_steps=restart_stage_steps,
         )
 
+    single_stage_start = clock.begin_stage()
     runtime = ScaleLockedRuntimeContext(
         model=model,
         highres_latent=highres_latent,
@@ -2920,14 +3010,15 @@ def run_scale_locked_ksampler(
     # Other solvers integrate the locked prefix natively; answering those steps
     # with the planner prediction skips only target evaluations whose output the
     # full lock would discard, so solver history and the result are unchanged.
-    with _timed_stage(
-        f"stage 1/1 {highres_latent['samples'].shape[-1] * 8}x{highres_latent['samples'].shape[-2] * 8} "
-        f"(final) sampler={final_sampler_name}", track_memory=diagnostics is not None,
-    ):
-        return sample_with_runtime(
-            guider=guider, sampler=sampler, runtime=runtime, config=config,
-            analytic_full_lock=analytic_full_lock,
-            skip_locked_model_calls=config.full_lock_sigma is not None,
-            diagnostics=diagnostics,
-        )
+    call_start = clock.mark()
+    result = sample_with_runtime(
+        guider=guider, sampler=sampler, runtime=runtime, config=config,
+        analytic_full_lock=analytic_full_lock,
+        skip_locked_model_calls=config.full_lock_sigma is not None,
+        diagnostics=diagnostics,
+    )
+    call_end = clock.mark()
+    clock.report(f"stage 1/1 {highres_latent['samples'].shape[-1] * 8}x{highres_latent['samples'].shape[-2] * 8} "
+                 f"(final) sampler={final_sampler_name}", single_stage_start, call_start, call_end)
+    return result
 

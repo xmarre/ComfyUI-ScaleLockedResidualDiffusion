@@ -198,12 +198,14 @@ def test_existing_widget_slots_and_explicit_defaults():
         "highres_sampler_name",
         "final_sampler_name",
         "restart_stage_steps",
+        "stage_profiling",
     ]
     assert schema["optional"]["highres_sampler_name"][0] == ["same_as_planner", *SAMPLERS]
     assert schema["optional"]["highres_sampler_name"][1]["default"] == "same_as_planner"
     assert schema["optional"]["final_sampler_name"][0] == ["same_as_highres", *SAMPLERS]
     assert schema["optional"]["final_sampler_name"][1]["default"] == "same_as_highres"
     assert schema["optional"]["restart_stage_steps"][1]["default"] == 0
+    assert schema["optional"]["stage_profiling"][1]["default"] is False
     assert schema["optional"]["nag_enabled"][1]["default"] is False
     assert [schema["optional"][k][1]["default"] for k in NAG_WIDGETS[1:]] == [3.0, 2.5, 0.25, "all", 1.0, 0.0]
     assert schema["optional"]["nag_stage_scope"][0] == ["all", "planner_only", "refinement_only"]
@@ -1073,4 +1075,66 @@ def test_invalid_restart_stage_steps_is_rejected_before_sampling(value):
     node, calls, args = _node()
     with pytest.raises(ValueError, match="restart_stage_steps"):
         node.sample(*args, restart_stage_steps=value)
+    assert calls == []
+
+
+def test_stage_profiling_is_opt_in_and_forwarded_only_when_enabled():
+    node, calls, args = _node()
+    node.sample(*args)
+    assert "stage_profiling" not in calls[0]
+    node, calls, args = _node()
+    node.sample(*args, stage_profiling=True)
+    assert calls[0]["stage_profiling"] is True
+    for value in (1, "true", None):
+        node, calls, args = _node()
+        with pytest.raises(ValueError, match="stage_profiling"):
+            node.sample(*args, stage_profiling=value)
+        assert calls == []
+
+
+def _rejecting(family):
+    def build(*args, **kwargs):
+        raise ValueError(f"invalid {family} options")
+    return build
+
+
+def test_dormant_selections_do_not_build_solver_options():
+    # Single refinement pass: the intermediate selection never runs.
+    node, calls, args = _node()
+    type(node).sample.__globals__["krea2_sa_solver_options"] = _rejecting("SA")
+    node.sample(*args, sampler_name="euler", highres_sampler_name="sa_solver", final_sampler_name="euler",
+                sa_spectrum_forecasts=False)
+    call = calls[0]
+    assert call["highres_sampler_name"] == "sa_solver" and call["highres_sampler_options"] is None
+    assert call["final_sampler_name"] == "euler" and call["final_sampler_options"] is None
+    assert node.native_only == [False]  # no SA pass runs
+    # The same selection is validated when it runs: as the inherited final sampler ...
+    node, calls, args = _node()
+    type(node).sample.__globals__["krea2_sa_solver_options"] = _rejecting("SA")
+    with pytest.raises(ValueError, match="invalid SA options"):
+        node.sample(*args, sampler_name="euler", highres_sampler_name="sa_solver")
+    assert calls == []
+    # ... or as an intermediate stage.
+    node, calls, args = _node(planned=(2.0,))
+    type(node).sample.__globals__["krea2_sa_solver_options"] = _rejecting("SA")
+    with pytest.raises(ValueError, match="invalid SA options"):
+        node.sample(*args, sampler_name="euler", highres_sampler_name="sa_solver", final_sampler_name="euler",
+                    max_stage_upscale=2.0)
+    assert calls == []
+
+
+def test_learned_upscale_only_builds_no_high_resolution_solver_options():
+    node, calls, args = _node()
+    globals_ = type(node).sample.__globals__
+    globals_["krea2_er_sde_options"] = _rejecting("ER-SDE")
+    globals_["krea2_sa_solver_options"] = _rejecting("SA")
+    node.sample(*args, sampler_name="euler", highres_sampler_name="er_sde", final_sampler_name="sa_solver",
+                regeneration_mode="planner_final_upscale_only")
+    call = calls[0]
+    assert call["highres_sampler_options"] is None and call["final_sampler_options"] is None
+    # The planner sampler's options are always validated.
+    node, calls, args = _node()
+    type(node).sample.__globals__["krea2_er_sde_options"] = _rejecting("ER-SDE")
+    with pytest.raises(ValueError, match="invalid ER-SDE options"):
+        node.sample(*args, sampler_name="er_sde", regeneration_mode="planner_final_upscale_only")
     assert calls == []
