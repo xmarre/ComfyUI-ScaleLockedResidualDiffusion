@@ -299,6 +299,179 @@ def main():
         else:
             raise AssertionError(f"accepted {value!r}")
         assert calls == []
+    for value in ("sa_solver_pecee", "", None, "same_as_planner"):
+        try:
+            run(final_sampler_name=value, **ladder)
+        except ValueError as exc:
+            assert "final sampler" in str(exc)
+        else:
+            raise AssertionError(f"accepted final {value!r}")
+        assert calls == []
+
+    # 9. Final diffusion stage sampler (final_sampler_name).
+    final_summary = {}
+    sources = []
+    original_enlarge = runtime._enlarge_stage_source
+
+    def recording_enlarge(model_, source, *a, **k):
+        sources.append(source.detach().clone())
+        return original_enlarge(model_, source, *a, **k)
+
+    def arm(highres, final, **extra):
+        sources.clear()
+        runtime._enlarge_stage_source = recording_enlarge
+        try:
+            result, counts = run(sampler_name="sa_solver_pece", highres_sampler_name=highres,
+                                 final_sampler_name=final, **extra)
+        finally:
+            runtime._enlarge_stage_source = original_enlarge
+        return result, counts, list(sources)
+
+    # 9a. Fixed-schedule factorial arms (trajectory, one intermediate stage).
+    arms = {"A": ("sa_solver_pece", "sa_solver_pece"), "B": ("sa_solver_pece", "sa_solver"),
+            "C": ("sa_solver", "sa_solver_pece"), "D": ("sa_solver", "sa_solver")}
+    expected = {"A": (4, 3), "B": (4, 2), "C": (2, 3), "D": (2, 2)}
+    results = {}
+    for label, (highres, final) in arms.items():
+        result, counts, handoffs = arm(highres, final, **ladder)
+        results[label] = (result, handoffs)
+        assert counts["12x14"] == pece_counts["12x14"], (label, counts)
+        assert (counts["16x20"], counts["24x28"]) == expected[label], (label, counts)
+        assert torch.equal(result[1]["samples"], pece[1]["samples"]), label  # planner unchanged
+        assert len(handoffs) == 1, label
+        final_summary[label] = counts
+    # Same intermediate sampler -> bitwise-identical completed intermediate latent,
+    # so A/B and C/D compare final samplers on a matched intermediate handoff.
+    assert torch.equal(results["A"][1][0], results["B"][1][0])
+    assert torch.equal(results["C"][1][0], results["D"][1][0])
+    assert not torch.equal(results["A"][1][0], results["C"][1][0])
+    # Arms A and D reproduce the single-sampler and PR #25 configurations.
+    assert same(results["A"][0], pece) and same(results["D"][0], mixed)
+    assert len({tuple(results[k][0][0]["samples"].flatten()[:64].tolist()) for k in arms}) == 4
+
+    # 9b. Several intermediate stages: every stage before the last uses the
+    #     high-resolution sampler, only the last the final sampler.
+    multi = dict(steps=8, stage_megapixels="0.012, 0.02")
+    _, counts, handoffs = arm("sa_solver_pece", "sa_solver", **multi)
+    _, all_pece_counts, _ = arm("sa_solver_pece", "same_as_highres", **multi)
+    assert len(handoffs) == 2 and len(counts) == 4, counts
+    shapes = list(counts)
+    assert [counts[k] for k in shapes[1:-1]] == [all_pece_counts[k] for k in shapes[1:-1]] == [4, 3], counts
+    assert counts[shapes[-1]] == 2 and all_pece_counts[shapes[-1]] == 3, (counts, all_pece_counts)
+    final_summary["multi_intermediate"] = counts
+
+    # 9c. One refinement stage: it is the final stage, the high-resolution
+    #     selection is inactive.
+    single_final, single_counts, _ = arm("sa_solver_pece", "sa_solver", steps=8)
+    single_inherited, single_inherited_counts = run(sampler_name="sa_solver_pece", highres_sampler_name="sa_solver",
+                                                    steps=8)
+    assert same(single_final, single_inherited) and single_counts == single_inherited_counts
+    final_summary["single_stage"] = single_counts
+
+    # 9d. Adaptive retimed restart: retiming eligibility and the restart use
+    #     the final stage's sampler.
+    retimed_extra = dict(steps=4, composition_lock_sigma=0.8, regeneration_mode="trajectory_auto_native",
+                         stage_planning="auto_two_passes")
+    _, retimed_b, _ = arm("sa_solver_pece", "sa_solver", **retimed_extra)
+    _, retimed_c, _ = arm("sa_solver", "sa_solver_pece", **retimed_extra)
+    assert (retimed_b["16x20"], retimed_b["24x28"]) == (retimed_pece_counts["16x20"], 2), retimed_b
+    assert (retimed_c["16x20"], retimed_c["24x28"]) == (retimed_mixed_counts["16x20"], 3), retimed_c
+    final_summary["retimed"] = {"B": retimed_b, "C": retimed_c}
+
+    # 9e. Other modes.
+    img2img_extra = dict(steps=8, regeneration_mode="planner_final_img2img", img2img_start_sigma=0.6,
+                         stage_megapixels="0.02")
+    _, img_b, img_sources = arm("sa_solver_pece", "sa_solver", **img2img_extra)
+    _, img_a, img_sources_a = arm("sa_solver_pece", "same_as_highres", **img2img_extra)
+    assert img_b["16x20"] == img_a["16x20"] and img_b["24x28"] < img_a["24x28"], (img_a, img_b)
+    assert torch.equal(img_sources[1], img_sources_a[1])  # matched intermediate handoff
+    # planner_final_native_refine: its img2img pass is the final diffusion stage;
+    # the learned enlargement runs no sampler and the high-resolution selection is inactive.
+    native_extra = dict(steps=8, regeneration_mode="planner_final_native_refine", img2img_start_sigma=0.6,
+                        latent_upscale_method="sesqui_wan21")
+    native_final, native_counts, _ = arm("sa_solver_pece", "sa_solver", **native_extra)
+    native_inherited, native_inherited_counts = run(sampler_name="sa_solver_pece", highres_sampler_name="sa_solver",
+                                                    **native_extra)
+    assert same(native_final, native_inherited) and native_counts == native_inherited_counts, native_counts
+    assert list(native_counts) == ["12x14", "16x20"], native_counts
+    # planner_final_upscale_only: no high-resolution diffusion, selections dormant.
+    upscale_extra = dict(steps=8, regeneration_mode="planner_final_upscale_only", stage_megapixels="0.02")
+    up_a, up_a_counts = run(sampler_name="sa_solver_pece", **upscale_extra)
+    up_b, up_b_counts, _ = arm("euler", "sa_solver", **upscale_extra)
+    assert same(up_a, up_b) and up_a_counts == up_b_counts == {"12x14": pece_counts["12x14"]}, up_b_counts
+    progressive_extra = dict(steps=8, regeneration_mode="spectral_progressive",
+                             progressive_transition_sigmas="0.8, 0.6", stage_megapixels="0.02")
+    _, prog_b, _ = arm("sa_solver_pece", "sa_solver", **progressive_extra)
+    _, prog_a, _ = arm("sa_solver_pece", "same_as_highres", **progressive_extra)
+    assert prog_b["12x14"] == prog_a["12x14"] and prog_b["16x20"] == prog_a["16x20"], (prog_a, prog_b)
+    assert prog_b["24x28"] < prog_a["24x28"], (prog_a, prog_b)
+    final_summary["modes"] = {"img2img": img_b, "native_refine": native_counts, "upscale_only": up_b_counts,
+                              "progressive": prog_b}
+
+    # 9f. Mixed families: Euler analytic handoff in the intermediate stage,
+    #     SNR solver in the final stage, and the reverse.
+    for highres, final in (("euler", "sa_solver_pece"), ("er_sde", "euler"), ("dpmpp_2m", "er_sde")):
+        first, _, _ = arm(highres, final, **ladder)
+        again, _, _ = arm(highres, final, **ladder)
+        assert same(first, again) and all(torch.isfinite(x["samples"]).all() for x in first), (highres, final)
+
+    # 9g. NAG refinement-only full-lock preflight with a single stage uses the
+    #     final sampler (the only refinement stage), not the high-resolution one.
+    one_step_nag = dict(steps=1, composition_lock_sigma=boundary, nag_enabled=True,
+                        nag_stage_scope="refinement_only")
+    _, accepted, _ = arm("euler", "sa_solver", **one_step_nag)
+    assert accepted.get("24x28") == 1, accepted
+    try:
+        arm("sa_solver", "euler", **one_step_nag)
+    except ValueError as exc:
+        assert "fully locks every target step" in str(exc), exc
+    else:
+        raise AssertionError("fully locked Euler final stage accepted")
+    assert calls == []
+
+    # 9h. An exception inside the final stage leaves no state behind.
+    def failing(module, a):
+        if tuple(a[0].shape[-2:]) == (24, 28):
+            raise RuntimeError("interrupted final stage")
+    hook = base.diffusion_model.register_forward_pre_hook(failing)
+    try:
+        arm("sa_solver_pece", "sa_solver", **ladder)
+    except RuntimeError as exc:
+        assert "interrupted final stage" in str(exc)
+    else:
+        raise AssertionError("interruption not raised")
+    finally:
+        hook.remove()
+    assert runtime._enlarge_stage_source is original_enlarge
+    after, after_counts, _ = arm("sa_solver_pece", "sa_solver", **ladder)
+    assert same(after, results["B"][0]) and after_counts == final_summary["B"]
+
+    # 9i. Spectrum and NAG with all three samplers selected independently.
+    if spectrum is not None:
+        spectrum_arms = {}
+        for label, (highres, final) in arms.items():
+            reports, requests = [], []
+            token = spectrum.reports.set(reports)
+            nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+            try:
+                run(selected, count=False, steps=12, composition_lock_sigma=0.9, stage_megapixels="0.02",
+                    sampler_name="sa_solver_pece", highres_sampler_name=highres, final_sampler_name=final,
+                    nag_enabled=True, sa_planner_spectrum_forecasts=False)
+            finally:
+                nodes_module._report_krea2_nag = original
+                spectrum.reports.reset(token)
+            assert [r["stage"] for r in reports] == ["planner", "highres", "highres"], (label, reports)
+            assert all(r["fallback"] is None for r in reports), (label, reports)
+            assert [bool(r["native_only"]) for r in reports] == [True, False, False], (label, reports)
+            for r, o, name in zip(reports, requests[-1].owners, ("sa_solver_pece", highres, final)):
+                assert (r["pece_corrector_calls"] > 0) == (name == "sa_solver_pece"), (label, r)
+                assert r["actual"] == o.stats.forwards == o.stats.active_forwards, (label, r)
+                assert r["nag"]["nag_forecast"] == r["forecast"], (label, r)
+            assert all(r["forecast"] > 0 for r in reports[1:]), (label, reports)
+            spectrum_arms[label] = [{k: r[k] for k in ("stage", "actual", "forecast", "pece_corrector_calls",
+                                                       "pece_corrector_evaluations")} for r in reports]
+        final_summary["spectrum_nag"] = spectrum_arms
+    summary["final_sampler"] = final_summary
     print(json.dumps({"case": "highres_sampler", "summary": summary}, default=str))
     print("krea2 high-resolution sampler smoke: ok")
 
