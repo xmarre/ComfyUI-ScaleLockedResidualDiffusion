@@ -432,8 +432,10 @@ def main():
         assert same(single, inactive)
         infeasible = dict(img_multi, scheduler="normal", steps=7,
                           img2img_start_sigma=float(runtime.calculate_sigmas(model, "normal", 7, 1.0)[-2]))
+        # Increment 1 gives at most 3 intervals here, whose last knot
+        # (0.000332) is still above sigma_min (0.000316); increment 2 needs 5.
         try:
-            run(img2img_step_increment=1, **infeasible)
+            run(img2img_step_increment=2, **infeasible)
         except ValueError as exc:
             assert "img2img_step_increment" in str(exc), exc
         else:
