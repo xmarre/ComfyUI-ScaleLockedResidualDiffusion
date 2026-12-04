@@ -27,6 +27,9 @@ on:
       - "krea2_nag.py"
       - "tests/test_krea2_nag_math.py"
       - "tests/smoke_krea2_nag.py"
+      - "tests/smoke_krea2_highres_sampler.py"
+      - "tests/smoke_krea2_restart_noise.py"
+      - "tests/smoke_krea2_sa_handoff.py"
       - ".github/workflows/krea2-tests.yml"
   push:
     branches: [main]
@@ -55,6 +58,9 @@ on:
       - "krea2_nag.py"
       - "tests/test_krea2_nag_math.py"
       - "tests/smoke_krea2_nag.py"
+      - "tests/smoke_krea2_highres_sampler.py"
+      - "tests/smoke_krea2_restart_noise.py"
+      - "tests/smoke_krea2_sa_handoff.py"
       - ".github/workflows/krea2-tests.yml"
 
 jobs:
@@ -115,3 +121,9 @@ jobs:
         run: python tests/smoke_krea2_native.py --comfy-root _comfy --spectrum-root _spectrum --kj-root _kj
       - name: Exercise Krea 2 NAG against the native transformer and sampler
         run: python tests/smoke_krea2_nag.py --comfy-root _comfy --spectrum-root _spectrum_nag
+      - name: Exercise independent planner and high-resolution sampler selection
+        run: python tests/smoke_krea2_highres_sampler.py --comfy-root _comfy --spectrum-root _spectrum_nag
+      - name: Completed-latent restart noise contract (real ComfyUI, CPU)
+        run: python tests/smoke_krea2_restart_noise.py --comfy-root _comfy --spectrum-root _spectrum_nag
+      - name: Krea 2 first-handoff diagnostics (real ComfyUI, CPU)
+        run: python tests/smoke_krea2_sa_handoff.py --comfy-root _comfy --spectrum-root _spectrum_nag

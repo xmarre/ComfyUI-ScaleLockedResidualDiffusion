@@ -657,9 +657,8 @@ def test_handoff_diagnostics_report_the_patch_lattice_at_every_handoff_point():
     planner = latent(16, 24, False)
     diag.set_planner(planner)
     enlarged = latent(24, 36, False)
-    seen = []
-    observe = diag.wrap(
-        lambda *args: seen.append(args), stage=0, stage_hw=(24, 36),
+    observe = diag.stage_observer(
+        stage=0, stage_hw=(24, 36),
         sigmas=torch.tensor([0.5, 0.25, 0.0]), noise=torch.zeros(1, 16, 24, 36),
         source=planner, lock_sigma=0.7, enlarged_source=enlarged, completed_source=planner,
     )
@@ -670,7 +669,7 @@ def test_handoff_diagnostics_report_the_patch_lattice_at_every_handoff_point():
     diag.save_completed(0, completed, final=True)
 
     # Step records keep their existing keys and stage/step identity.
-    assert [r["step"] for r in diag.records] == [0, 1] and len(seen) == 2
+    assert [r["step"] for r in diag.records] == [0, 1]
     assert all(r["stage"] == 0 and "x0_vs_planner_lowband" in r for r in diag.records)
     chance = (12 * 18) ** -0.5
     first, second = diag.records
