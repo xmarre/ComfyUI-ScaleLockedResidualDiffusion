@@ -624,7 +624,7 @@ class Krea2TurboFlowAlignedRegenerate:
                                "0 preserves the native suffix at every stage. 1 with three refinement stages "
                                "and a two-step native suffix gives 4, 3, 2 steps. Only intermediate grids are "
                                "retimed, uniformly in flow time from the unchanged img2img_start_sigma to zero. "
-                               "The final stage retains the exact native suffix; no extra noise is added. "
+                               "The final stage retains the exact native suffix; the forward-noise level is unchanged. "
                                "Inactive in other modes and without intermediate stages."}),
             },
         }

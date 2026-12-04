@@ -426,10 +426,19 @@ def main():
         img_grids.clear()
         again, _ = run(img2img_step_increment=1, **img_multi)
         assert same(graduated, again)
-        single_options = dict(img_multi, stage_megapixels="0", max_stage_upscale=0)
+        single_options = dict(img_multi, stage_megapixels="", max_stage_upscale=0)
         single, _ = run(**single_options)
         inactive, _ = run(img2img_step_increment=1, **single_options)
         assert same(single, inactive)
+        infeasible = dict(img_multi, scheduler="normal", steps=7,
+                          img2img_start_sigma=float(runtime.calculate_sigmas(model, "normal", 7, 1.0)[-2]))
+        try:
+            run(img2img_step_increment=1, **infeasible)
+        except ValueError as exc:
+            assert "img2img_step_increment" in str(exc), exc
+        else:
+            raise AssertionError("accepted an img2img grid below the model minimum sigma")
+        assert not calls, calls
     finally:
         runtime.create_cfg_guider = original_create_guider
     final_summary["img2img_step_ladder"] = graduated_counts
