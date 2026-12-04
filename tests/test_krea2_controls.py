@@ -200,6 +200,7 @@ def test_existing_widget_slots_and_explicit_defaults():
         "restart_stage_steps",
         "stage_profiling",
         "restart_noise",
+        "img2img_step_increment",
     ]
     assert schema["optional"]["highres_sampler_name"][0] == ["same_as_planner", *SAMPLERS]
     assert schema["optional"]["highres_sampler_name"][1]["default"] == "same_as_planner"
@@ -209,6 +210,7 @@ def test_existing_widget_slots_and_explicit_defaults():
     assert schema["optional"]["stage_profiling"][1]["default"] is False
     assert schema["optional"]["restart_noise"][0] == ["coupled", "independent"]
     assert schema["optional"]["restart_noise"][1]["default"] == "coupled"
+    assert schema["optional"]["img2img_step_increment"][1]["default"] == 0
     assert schema["optional"]["nag_enabled"][1]["default"] is False
     assert [schema["optional"][k][1]["default"] for k in NAG_WIDGETS[1:]] == [3.0, 2.5, 0.25, "all", 1.0, 0.0]
     assert schema["optional"]["nag_stage_scope"][0] == ["all", "planner_only", "refinement_only"]
@@ -1165,3 +1167,23 @@ def test_restart_noise_defaults_to_coupled_and_is_forwarded_only_when_independen
         with pytest.raises(ValueError, match="restart_noise"):
             node.sample(*args, restart_noise=value)
         assert calls == []
+
+
+
+def test_img2img_step_increment_is_opt_in():
+    node, calls, args = _node()
+    options = dict(regeneration_mode="planner_final_img2img", img2img_start_sigma=0.4,
+                   stage_megapixels="2")
+    node.sample(*args, **options)
+    assert "img2img_step_increment" not in calls[-1]
+    node.sample(*args, img2img_step_increment=1, **options)
+    assert calls[-1]["img2img_step_increment"] == 1
+    assert {k: v for k, v in calls[-1].items() if k != "img2img_step_increment"} == calls[-2]
+
+
+@pytest.mark.parametrize("value", [-1, 65, 1.0, True, None])
+def test_invalid_img2img_step_increment_is_rejected_before_sampling(value):
+    node, calls, args = _node()
+    with pytest.raises(ValueError, match="img2img_step_increment"):
+        node.sample(*args, img2img_step_increment=value)
+    assert not calls

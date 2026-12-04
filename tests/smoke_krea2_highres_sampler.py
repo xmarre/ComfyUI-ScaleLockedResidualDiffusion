@@ -389,6 +389,51 @@ def main():
     _, img_a, img_sources_a = arm("sa_solver_pece", "same_as_highres", **img2img_extra)
     assert img_b["16x20"] == img_a["16x20"] and img_b["24x28"] < img_a["24x28"], (img_a, img_b)
     assert torch.equal(img_sources[1], img_sources_a[1])  # matched intermediate handoff
+    # Descending img2img interval ladder. Witness the grids passed to native
+    # guider.sample, including the final grid (which must be bitwise unchanged).
+    img_grids = []
+    original_create_guider = runtime.create_cfg_guider
+
+    def record_img_grids(*a, **k):
+        guider = original_create_guider(*a, **k)
+        if k.get("spectrum_stage") == "highres":
+            original_sample = guider.sample
+
+            def recording_sample(noise, latent, sampler, sigmas, **opts):
+                img_grids.append(sigmas.detach().clone())
+                return original_sample(noise, latent, sampler, sigmas, **opts)
+
+            guider.sample = recording_sample
+        return guider
+
+    img_multi = dict(steps=8, regeneration_mode="planner_final_img2img",
+                     img2img_start_sigma=float(runtime.calculate_sigmas(model, "simple", 8, 1.0)[-3]),
+                     stage_megapixels="0.012, 0.02", sampler_name="euler")
+    runtime.create_cfg_guider = record_img_grids
+    try:
+        baseline, baseline_counts = run(**img_multi)
+        baseline_grids = list(img_grids)
+        img_grids.clear()
+        graduated, graduated_counts = run(img2img_step_increment=1, **img_multi)
+        assert [len(g) - 1 for g in baseline_grids] == [2, 2, 2]
+        assert [len(g) - 1 for g in img_grids] == [4, 3, 2]
+        assert torch.equal(img_grids[-1], baseline_grids[-1])
+        assert all(g[0] == baseline_grids[-1][0] and g[-1] == 0
+                   and bool((g[:-1] > g[1:]).all()) for g in img_grids)
+        assert list(baseline_counts.values()) == [8, 2, 2, 2], baseline_counts
+        assert list(graduated_counts.values()) == [8, 4, 3, 2], graduated_counts
+        assert torch.equal(baseline[1]["samples"], graduated[1]["samples"])
+        img_grids.clear()
+        again, _ = run(img2img_step_increment=1, **img_multi)
+        assert same(graduated, again)
+        single_options = dict(img_multi, stage_megapixels="0", max_stage_upscale=0)
+        single, _ = run(**single_options)
+        inactive, _ = run(img2img_step_increment=1, **single_options)
+        assert same(single, inactive)
+    finally:
+        runtime.create_cfg_guider = original_create_guider
+    final_summary["img2img_step_ladder"] = graduated_counts
+
     # planner_final_native_refine: its img2img pass is the final diffusion stage;
     # the learned enlargement runs no sampler and the high-resolution selection is inactive.
     native_extra = dict(steps=8, regeneration_mode="planner_final_native_refine", img2img_start_sigma=0.6,

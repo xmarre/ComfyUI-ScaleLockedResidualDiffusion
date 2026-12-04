@@ -49,3 +49,8 @@ decomposition. `handoff_diagnostics=compare_first_handoff` adds two matched
 native continuations from the first trajectory release and a same-state
 NAG probe. The log separates diagnostic request counts from production
 sampling. See [High-resolution handoff investigation](../krea2-highres-handoff-investigation.md).
+
+- `img2img_step_increment` (default 0): opt-in descending intermediate step
+  allocation in `planner_final_img2img`; preserves the exact native final
+  suffix and every stage's starting noise level. See the high-resolution
+  sampler documentation for the interval allocation and compatibility.

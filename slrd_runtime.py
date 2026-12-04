@@ -1929,6 +1929,28 @@ def img2img_refinement_sigmas(sigmas: torch.Tensor, start_sigma: float) -> tuple
     return index, tail
 
 
+def img2img_ladder_sigmas(
+    model, sigmas: torch.Tensor, start_sigma: float, intermediate_count: int, step_increment: int,
+) -> tuple[int, tuple[torch.Tensor, ...]]:
+    """Build descending intermediate interval counts without changing the final suffix."""
+    start, tail = img2img_refinement_sigmas(sigmas, start_sigma)
+    if not step_increment or not intermediate_count:
+        return start, (tail,) * (intermediate_count + 1)
+    final_steps = len(tail) - 1
+    grids = []
+    for remaining in range(intermediate_count, 0, -1):
+        count = final_steps + remaining * step_increment
+        try:
+            grid = restart_stage_sigmas(model, float(tail[0]), count, dtype=sigmas.dtype)
+        except ValueError as exc:
+            raise ValueError(
+                f"img2img_step_increment={step_increment} cannot fit {count} intervals "
+                f"from img2img_start_sigma={start_sigma:.9g}; lower the increment or raise the start sigma"
+            ) from exc
+        grids.append(grid.to(device=sigmas.device))
+    return start, (*grids, tail)
+
+
 @contextmanager
 def _observe_prediction_requests(guider, observe):
     previous = vars(guider).get("outer_predict_noise")
@@ -2679,6 +2701,7 @@ def _run_planner_final_img2img(
     diagnostics_final_stage: bool = True,
     final_sampler_name: Optional[str] = None,
     final_sampler_options: Optional[dict] = None,
+    refinement_schedule: Optional[tuple[int, tuple[torch.Tensor, ...]]] = None,
 ) -> ScaleLockedSampleResult:
     """Img2img refinement of the finished planner image at each stage.
 
@@ -2691,8 +2714,10 @@ def _run_planner_final_img2img(
     ``CFGGuider.inner_sample`` and the model's ``noise_scaling``:
     ``x = start_sigma * noise_scale * noise + (1 - start_sigma) * clean``,
     where ``clean = process_latent_in(resized)``. The first native suffix
-    sigma is replaced by the requested value; later sigmas are unchanged.
-    The native solver then runs that suffix
+    sigma is replaced by the requested value; later sigmas are unchanged in
+    the final stage and all stages when the step ladder is disabled.
+    An opt-in ladder supplies prevalidated independent intermediate grids
+    with the same start sigma. The native solver runs each grid
     from a fresh start, so no multistep history, PECE correction or planner
     trajectory anchor carries into it. Composition-lock settings are unused.
     """
@@ -2711,7 +2736,10 @@ def _run_planner_final_img2img(
     if torch.count_nonzero(lowres_noise).item() == 0:
         raise ValueError("planner_final_img2img requires Gaussian noise (add_noise)")
     sigma_values = [float(v) for v in sigmas.detach().cpu().tolist()]
-    start, stage_sigmas = img2img_refinement_sigmas(sigmas, start_sigma)
+    start, stage_grids = (
+        img2img_ladder_sigmas(model, sigmas, start_sigma, len(stage_hw), 0)
+        if refinement_schedule is None else refinement_schedule
+    )
     target = highres_latent["samples"]
     sizes = [tuple(map(int, hw)) for hw in stage_hw] + [tuple(map(int, target.shape[-2:]))]
     previous = tuple(map(int, lowres_latent["samples"].shape[-2:]))
@@ -2720,13 +2748,21 @@ def _run_planner_final_img2img(
             raise ValueError("resolution stages must grow monotonically in both dimensions on the 16-pixel grid")
         previous = hw
 
-    _LOGGER.info(
-        "Krea 2 planner_final_img2img: requested start sigma %.4f -> effective sigma %.6f "
-        "(native suffix step %d of %d, %d refinement steps per stage, %d stage(s)); "
-        "first suffix sigma replaced, later sigmas unchanged",
-        float(start_sigma), float(stage_sigmas[0]), start, len(sigma_values) - 1,
-        len(stage_sigmas) - 1, len(sizes),
-    )
+    if refinement_schedule is None:
+        _LOGGER.info(
+            "Krea 2 planner_final_img2img: requested start sigma %.4f -> effective sigma %.6f "
+            "(native suffix step %d of %d, %d refinement steps per stage, %d stage(s)); "
+            "first suffix sigma replaced, later sigmas unchanged",
+            float(start_sigma), float(stage_grids[-1][0]), start, len(sigma_values) - 1,
+            len(stage_grids[-1]) - 1, len(sizes),
+        )
+    else:
+        _LOGGER.info(
+            "Krea 2 planner_final_img2img: requested start sigma %.4f -> effective sigma %.6f "
+            "refinement step ladder %s; final native suffix unchanged: %s",
+            float(start_sigma), float(stage_grids[-1][0]),
+            [len(grid) - 1 for grid in stage_grids], stage_grids[-1].tolist(),
+        )
     shapes = tuple(tuple(lowres_noise.shape[:-2]) + tuple(hw) for hw in sizes)
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
     source = lowres_out["samples"]  # finished planner, output latent space
@@ -2738,6 +2774,7 @@ def _run_planner_final_img2img(
         final_sampler_name, final_sampler_options = sampler_name, sampler_options
     clock = _stage_clock()
     for index, hw in enumerate(sizes):
+        stage_sigmas = stage_grids[index]
         stage_start_time = clock.begin_stage()
         final = index == len(sizes) - 1
         stage_sampler_name, stage_sampler_options = (
@@ -3086,6 +3123,7 @@ def _run_scale_locked_ksampler(
     final_sampler_options: Optional[dict] = None,
     restart_stage_steps: int = 0,
     restart_noise: str = "coupled",
+    img2img_step_increment: int = 0,
 ) -> ScaleLockedSampleResult:
     if steps < 1:
         raise ValueError("steps must be >= 1")
@@ -3320,6 +3358,19 @@ def _run_scale_locked_ksampler(
         else:
             _LOGGER.info("Krea 2 %s: spectral_calibration is not used by this mode", regeneration_mode)
 
+    refinement_schedule = None
+    if (isinstance(img2img_step_increment, bool) or not isinstance(img2img_step_increment, int)
+            or not 0 <= img2img_step_increment <= 64):
+        raise ValueError("img2img_step_increment must be an integer between 0 and 64")
+    if img2img_step_increment:
+        if regeneration_mode == "planner_final_img2img" and stage_hw:
+            # Build every intermediate grid before the first model evaluation.
+            refinement_schedule = img2img_ladder_sigmas(
+                model, sigmas, img2img_start_sigma, len(stage_hw), img2img_step_increment,
+            )
+        else:
+            _LOGGER.info("Krea 2 img2img_step_increment=%d is inactive: %s has no intermediate img2img stage",
+                         img2img_step_increment, regeneration_mode)
     if img2img:
         # Reject unusable configurations before spending the planner pass.
         img2img_start_index(sigmas.tolist(), img2img_start_sigma)
@@ -3403,6 +3454,7 @@ def _run_scale_locked_ksampler(
             sampler_options=highres_sampler_options, diagnostics=diagnostics,
             latent_upscale_method=latent_upscale_method,
             final_sampler_name=final_sampler_name, final_sampler_options=final_sampler_options,
+            refinement_schedule=refinement_schedule,
         )
 
     if stage_hw:

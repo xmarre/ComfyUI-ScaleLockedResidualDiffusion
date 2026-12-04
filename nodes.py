@@ -619,6 +619,13 @@ class Krea2TurboFlowAlignedRegenerate:
                                "completed source as an ordinary forward corruption. The first trajectory stage "
                                "keeps its planner-coupled noise either way; the completed source and the restart "
                                "sigma are unchanged. Inactive in other modes and without intermediate stages."}),
+                "img2img_step_increment": ("INT", {"default": 0, "min": 0, "max": 64,
+                    "tooltip": "Extra denoising intervals per remaining resolution stage in planner_final_img2img. "
+                               "0 preserves the native suffix at every stage. 1 with three refinement stages "
+                               "and a two-step native suffix gives 4, 3, 2 steps. Only intermediate grids are "
+                               "retimed, uniformly in flow time from the unchanged img2img_start_sigma to zero. "
+                               "The final stage retains the exact native suffix; no extra noise is added. "
+                               "Inactive in other modes and without intermediate stages."}),
             },
         }
 
@@ -676,6 +683,7 @@ class Krea2TurboFlowAlignedRegenerate:
         restart_stage_steps=0,
         stage_profiling=False,
         restart_noise="coupled",
+        img2img_step_increment=0,
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
@@ -762,6 +770,9 @@ class Krea2TurboFlowAlignedRegenerate:
         if (isinstance(restart_stage_steps, bool) or not isinstance(restart_stage_steps, int)
                 or not 0 <= restart_stage_steps <= 64):
             raise ValueError("restart_stage_steps must be an integer between 0 and 64")
+        if (isinstance(img2img_step_increment, bool) or not isinstance(img2img_step_increment, int)
+                or not 0 <= img2img_step_increment <= 64):
+            raise ValueError("img2img_step_increment must be an integer between 0 and 64")
         if type(stage_profiling) is not bool:
             raise ValueError("stage_profiling must be a boolean")
         if restart_noise not in ("coupled", "independent"):
@@ -889,11 +900,20 @@ class Krea2TurboFlowAlignedRegenerate:
                     "img2img_start_sigma leaves no usable refinement steps on this schedule; "
                     "it must lie below the first sigma and at or above the last nonzero sigma"
                 )
-            logger.info(
-                "Krea 2 %s: requested start sigma %.4f -> effective sigma %.6f at suffix step %d of %d "
-                "(%d high-resolution steps per stage); later schedule sigmas unchanged; composition_lock_sigma is not used",
-                regeneration_mode, float(img2img_start_sigma), float(img2img_start_sigma), start, steps, steps - start,
-            )
+            if regeneration_mode == "planner_final_img2img" and stage_hw and img2img_step_increment:
+                logger.info(
+                    "Krea 2 %s: start sigma %.4f; native final suffix step %d of %d; "
+                    "refinement step ladder %s; composition_lock_sigma is not used",
+                    regeneration_mode, float(img2img_start_sigma), start, steps,
+                    [steps - start + img2img_step_increment * remaining
+                     for remaining in range(len(stage_hw), -1, -1)],
+                )
+            else:
+                logger.info(
+                    "Krea 2 %s: requested start sigma %.4f -> effective sigma %.6f at suffix step %d of %d "
+                    "(%d high-resolution steps per stage); later schedule sigmas unchanged; composition_lock_sigma is not used",
+                    regeneration_mode, float(img2img_start_sigma), float(img2img_start_sigma), start, steps, steps - start,
+                )
             if stage_hw:
                 logger.info(
                     "Krea 2 resolution stages: planner %sx%s -> %s -> output %sx%s",
@@ -1012,6 +1032,7 @@ class Krea2TurboFlowAlignedRegenerate:
                 **({"restart_stage_steps": int(restart_stage_steps)} if restart_stage_steps else {}),
                 **({"stage_profiling": True} if stage_profiling else {}),
                 **({"restart_noise": restart_noise} if restart_noise != "coupled" else {}),
+                **({"img2img_step_increment": img2img_step_increment} if img2img_step_increment else {}),
             )
         _report_krea2_nag(nag_request)
         output, denoised_output = result.output, result.denoised_output

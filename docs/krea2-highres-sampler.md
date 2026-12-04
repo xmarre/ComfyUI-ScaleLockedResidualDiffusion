@@ -220,6 +220,33 @@ With 6 steps the knot at 0.6123 still lies above 0.60 and is locked, so only
 the final interval remains and `highres_min_step_fraction` cannot request two
 steps (`requested_steps=2 available_after_release=1 selected_steps=1`).
 
+### Descending img2img step ladder (`img2img_step_increment`)
+
+In `planner_final_img2img`, the native final suffix is determined by the
+planner schedule and `img2img_start_sigma`. Set `img2img_step_increment`
+to a positive integer to spend more intervals at earlier resolutions. For
+a two-interval native suffix and two intermediate resolutions:
+
+| Increment | First intermediate | Second intermediate | Final |
+|---:|---:|---:|---:|
+| 0 (default) | 2 | 2 | 2 |
+| 1 | 4 | 3 | 2 |
+| 2 | 6 | 4 | 2 |
+
+The intermediate interval count is the final native count plus the increment
+times the number of remaining refinement stages. Intermediate grids are
+uniform in model flow time from the same start sigma to zero, using the
+existing independent restart grid construction. The final grid is the
+original native suffix with the exact requested first sigma. Neither the
+planner schedule, initial forward-noise levels, stage seeds, resolution
+plan nor sampler selections change. Earlier completed latents can change
+and therefore change the final image. All intermediate grids are validated
+before the planner evaluates the model. The control is inactive in other
+regeneration modes and without intermediate img2img stages. Interval counts
+are not necessarily denoiser-forward counts for multistage solvers.
+The increment is opt-in; real-checkpoint quality is not established by
+the native CPU smoke.
+
 ### Independent restart-stage steps (`restart_stage_steps`)
 
 `restart_stage_steps=N` (default 0, off) gives every completed-latent restart
