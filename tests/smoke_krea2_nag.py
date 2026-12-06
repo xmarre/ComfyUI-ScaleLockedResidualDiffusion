@@ -171,16 +171,43 @@ def transformer_checks(torch, comfy, base, model, nag):
 
     # Both contexts see byte-identical image Q/K/V and the block's own backend.
     import comfy.ldm.modules.attention as attention_module
+    import comfy.ldm.krea2.model as krea2_model
     captured = []
+    pytorch_attention = attention_module.attention_pytorch
 
     def spy(q, k, v, heads, **kwargs):
-        captured.append((q, k, v, list(kwargs["transformer_options"]["img_slice"])))
-        return attention_module.attention_pytorch(q, k, v, heads, **kwargs)
+        img_slice = (kwargs.get("transformer_options") or {}).get("img_slice")
+        if img_slice is not None:  # native block calls (text fusion has none)
+            captured.append((q, k, v, list(img_slice)))
+        return pytorch_attention(q, k, v, heads, **kwargs)
 
+    # Global dense PyTorch route (order-insensitive): the negative context is
+    # the zero-copy [image | text] suffix.
+    wrapped = attention_module.wrap_attn(spy)
+    saved = (attention_module.attention_pytorch, krea2_model.optimized_attention_masked)
+    attention_module.attention_pytorch = krea2_model.optimized_attention_masked = wrapped
+    try:
+        run(settings)
+    finally:
+        attention_module.attention_pytorch, krea2_model.optimized_attention_masked = saved
+    p, n, i = 3, 7, image_tokens
+    assert len(captured) == 2 * len(inner.blocks), len(captured)
+    (qp, kp, vp, sp), (qn, kn, vn, sn) = captured[:2]
+    # Native dispatch: positive [text | image] prefix and negative
+    # [image | text] suffix are both views of the joint Q/K/V (no copies).
+    assert sp == [p, p + i] and sn == [0, i]
+    for a, b_ in ((qp[:, :, p:], qn[:, :, :i]), (kp[:, :, p:], kn[:, :, :i]), (vp[:, :, p:], vn[:, :, :i])):
+        assert torch.equal(a, b_)
+        assert a.data_ptr() == b_.data_ptr(), "image Q/K/V were copied"
+
+    # A per-block preference (Comfy Kitchen INT8 / Sol: order-sensitive) is
+    # used for both contexts, and the negative context keeps [text | image].
+    captured.clear()
     block = inner.blocks[1].attn
     had = "comfy_attention" in block.__dict__ or hasattr(block, "comfy_attention")
     previous_pref = getattr(block, "comfy_attention", None)
-    object.__setattr__(block, "comfy_attention", types.SimpleNamespace(function=spy, method="spy"))
+    object.__setattr__(block, "comfy_attention",
+                       types.SimpleNamespace(function=spy, method="comfy_kitchen_int8"))
     try:
         spied, _ = run(settings)
     finally:
@@ -190,13 +217,9 @@ def transformer_checks(torch, comfy, base, model, nag):
             object.__delattr__(block, "comfy_attention")
     assert len(captured) == 2, len(captured)
     (qp, kp, vp, sp), (qn, kn, vn, sn) = captured
-    p, n, i = 3, 7, image_tokens
-    # Native dispatch: positive [text | image] prefix and negative
-    # [image | text] suffix are both views of the joint Q/K/V (no copies).
-    assert sp == [p, p + i] and sn == [0, i]
-    for a, b_ in ((qp[:, :, p:], qn[:, :, :i]), (kp[:, :, p:], kn[:, :, :i]), (vp[:, :, p:], vn[:, :, :i])):
+    assert sp == [p, p + i] and sn == [n, n + i]
+    for a, b_ in ((qp[:, :, p:], qn[:, :, n:]), (kp[:, :, p:], kn[:, :, n:]), (vp[:, :, p:], vn[:, :, n:])):
         assert torch.equal(a, b_)
-        assert a.data_ptr() == b_.data_ptr(), "image Q/K/V were copied"
 
     # The actual core selector must be retained for both NAG contexts.
     if hasattr(model, "set_model_optimized_attention"):
