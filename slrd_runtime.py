@@ -9,6 +9,7 @@ import sys
 import time
 import types
 from dataclasses import asdict, dataclass
+import dataclasses
 from functools import wraps
 from typing import Any, Optional
 
@@ -705,14 +706,14 @@ def krea2_nag_scope(settings: Optional[krea2_nag.NAGSettings]):
         _NAG_REQUEST.reset(token)
 
 
-def _with_stage_nag(model, model_options: dict, negative, stage: str) -> dict:
+def _with_stage_nag(model, model_options: dict, negative, stage: str, positive=None) -> dict:
     """Return private model options with NAG for ``stage`` when requested."""
     request = _NAG_REQUEST.get()
     if request is None:
         return model_options
     import comfy.model_patcher
     options = comfy.model_patcher.create_model_options_clone(model_options)
-    owner = krea2_nag.install(options, model, request.settings, negative, stage)
+    owner = krea2_nag.install(options, model, request.settings, negative, stage, positive=positive)
     if owner is None:
         _LOGGER.info("Krea 2 NAG: stage=%s is outside nag_stage_scope=%s; native attention",
                      stage, request.settings.stage_scope)
@@ -727,7 +728,8 @@ def create_cfg_guider(model, positive, negative, cfg, *, spectrum_stage=None):
         # CFGGuider initially aliases the MODEL's options. Stage metadata
         # belongs to this sampler call, including when the MODEL is reused.
         guider.model_options = {**guider.model_options, _SPECTRUM_STAGE_OPTION: spectrum_stage}
-        guider.model_options = _with_stage_nag(model, guider.model_options, negative, spectrum_stage)
+        guider.model_options = _with_stage_nag(model, guider.model_options, negative, spectrum_stage,
+                                               positive=positive)
         owner = krea2_nag.installed(guider.model_options)
         if owner is not None:
             # Count predictions the sampler requests from this pass. Scale-lock
@@ -2061,8 +2063,7 @@ def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg,
                          comfy.samplers.sampler_object("euler"))
         nag_on = None
         if settings is not None:
-            widened = krea2_nag.NAGSettings(scale=settings.scale, tau=settings.tau, alpha=settings.alpha,
-                                            stage_scope="all", sigma_start=1.0, sigma_end=0.0)
+            widened = dataclasses.replace(settings, stage_scope="all", sigma_start=1.0, sigma_end=0.0)
             _, nag_on = run("first_prediction_nag_on", state_a, probe_sigmas, widened,
                             comfy.samplers.sampler_object("euler"))
         reference = reference.detach().cpu()
@@ -2543,7 +2544,7 @@ def _compare_planner_with_stock_ksampler(
     with (_diagnostic_rng_scope(model), _diagnostic_spectrum_scope() as reports,
           krea2_nag_scope(settings)):
         reference_model.model_options = _with_stage_nag(
-            reference_model, reference_model.model_options, negative, "planner")
+            reference_model, reference_model.model_options, negative, "planner", positive=positive)
         reference = comfy.sample.sample(
             reference_model, noise, steps, cfg, sampler_name, scheduler, positive, negative, latent_image,
             denoise=denoise, disable_noise=disable_noise, noise_mask=lowres_latent.get("noise_mask", None),
