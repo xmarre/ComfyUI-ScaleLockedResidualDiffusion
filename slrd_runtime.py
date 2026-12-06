@@ -9,6 +9,7 @@ import sys
 import time
 import types
 from dataclasses import asdict, dataclass
+import dataclasses
 from functools import wraps
 from typing import Any, Optional
 
@@ -705,29 +706,31 @@ def krea2_nag_scope(settings: Optional[krea2_nag.NAGSettings]):
         _NAG_REQUEST.reset(token)
 
 
-def _with_stage_nag(model, model_options: dict, negative, stage: str) -> dict:
+def _with_stage_nag(model, model_options: dict, negative, stage: str, positive=None) -> dict:
     """Return private model options with NAG for ``stage`` when requested."""
     request = _NAG_REQUEST.get()
     if request is None:
         return model_options
     import comfy.model_patcher
     options = comfy.model_patcher.create_model_options_clone(model_options)
-    owner = krea2_nag.install(options, model, request.settings, negative, stage)
+    owner = krea2_nag.install(options, model, request.settings, negative, stage, positive=positive)
     if owner is None:
-        _LOGGER.info("Krea 2 NAG: stage=%s is outside nag_stage_scope=%s; native attention",
-                     stage, request.settings.stage_scope)
+        _LOGGER.info("Krea 2 NAG: stage=%s is outside nag_stage_scope=%s or its effective operator is an "
+                     "identity; native attention", stage, request.settings.stage_scope)
         return model_options
     request.owners.append(owner)
     return options
 
 
-def create_cfg_guider(model, positive, negative, cfg, *, spectrum_stage=None):
+def create_cfg_guider(model, positive, negative, cfg, *, spectrum_stage=None, nag_stage=None):
     guider = comfy.samplers.CFGGuider(model)
     if spectrum_stage is not None:
         # CFGGuider initially aliases the MODEL's options. Stage metadata
         # belongs to this sampler call, including when the MODEL is reused.
         guider.model_options = {**guider.model_options, _SPECTRUM_STAGE_OPTION: spectrum_stage}
-        guider.model_options = _with_stage_nag(model, guider.model_options, negative, spectrum_stage)
+        guider.model_options = _with_stage_nag(model, guider.model_options, negative,
+                                               spectrum_stage if nag_stage is None else nag_stage,
+                                               positive=positive)
         owner = krea2_nag.installed(guider.model_options)
         if owner is not None:
             # Count predictions the sampler requests from this pass. Scale-lock
@@ -1801,7 +1804,8 @@ def _run_resolution_ladder(
             noise_seed=seed,
             pece_corrected_anchors=pece_corrected_anchors,
         )
-        guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
+        guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres",
+                                   nag_stage="final" if final else "intermediate")
         if retimed is None:
             apply_scale_lock_to_guider(guider, stage_runtime, config, skip_locked_model_calls=True)
         stage_x0: dict = {}
@@ -1847,6 +1851,7 @@ def _run_resolution_ladder(
                     low_shape=tuple(lowres_noise.shape), stage_shapes=shapes, stochastic_seed=stochastic_seed,
                     start_step=release, seed=seed, noise_like=stage_noise, start_latent=start_latent,
                     production_forecasts=capture["forecast_requests"],
+                    nag_stage="final" if final else "intermediate",
                 )
         clock.report(f"stage {index + 1}/{len(sizes)} {hw[1] * 8}x{hw[0] * 8} "
                      f"({'final' if final else 'intermediate'}) sampler={stage_sampler_name}",
@@ -2010,7 +2015,7 @@ def _diagnostic_rng_scope(model):
 def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg, sampler_name, sampler_options,
                                  stage_sigmas, release_step, release_state, noise_part, planner, hw, reference,
                                  low_shape, stage_shapes, stochastic_seed, start_step, seed, noise_like,
-                                 start_latent, production_forecasts) -> None:
+                                 start_latent, production_forecasts, nag_stage="highres") -> None:
     """Compare two native suffix runs that differ only in their starting signal."""
     released_sigmas = stage_sigmas[release_step:]
     sigma = float(released_sigmas[0])
@@ -2034,7 +2039,8 @@ def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg,
         _LOGGER.info("Krea 2 diagnostic sampling: %s", label)
         with (_diagnostic_rng_scope(model), krea2_nag_scope(nag_settings) as diagnostic_nag,
               _diagnostic_spectrum_scope() as reports):
-            guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
+            guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres",
+                                       nag_stage=nag_stage)
             out, capture = _sample_from_exact_state(
                 guider, sampler, sigmas, state, model_sigmas=stage_sigmas,
                 stage_noise=noise_like, start_latent=start_latent, seed=seed,
@@ -2061,8 +2067,7 @@ def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg,
                          comfy.samplers.sampler_object("euler"))
         nag_on = None
         if settings is not None:
-            widened = krea2_nag.NAGSettings(scale=settings.scale, tau=settings.tau, alpha=settings.alpha,
-                                            stage_scope="all", sigma_start=1.0, sigma_end=0.0)
+            widened = dataclasses.replace(settings, stage_scope="all", sigma_start=1.0, sigma_end=0.0)
             _, nag_on = run("first_prediction_nag_on", state_a, probe_sigmas, widened,
                             comfy.samplers.sampler_object("euler"))
         reference = reference.detach().cpu()
@@ -2543,7 +2548,7 @@ def _compare_planner_with_stock_ksampler(
     with (_diagnostic_rng_scope(model), _diagnostic_spectrum_scope() as reports,
           krea2_nag_scope(settings)):
         reference_model.model_options = _with_stage_nag(
-            reference_model, reference_model.model_options, negative, "planner")
+            reference_model, reference_model.model_options, negative, "planner", positive=positive)
         reference = comfy.sample.sample(
             reference_model, noise, steps, cfg, sampler_name, scheduler, positive, negative, latent_image,
             denoise=denoise, disable_noise=disable_noise, noise_mask=lowres_latent.get("noise_mask", None),
@@ -2659,6 +2664,7 @@ def _run_planner_final_native_refine(
         planner_detail_strength=planner_detail_strength,
         sampler_options=sampler_options, diagnostics=diagnostics,
         latent_upscale_method="sesqui_wan21", diagnostics_final_stage=False,
+        final_nag_stage="intermediate",
     )
     final_latent = _enlarge_stage_source(
         model, refined.output["samples"], final_hw, highres_latent["samples"],
@@ -2699,6 +2705,7 @@ def _run_planner_final_img2img(
     diagnostics: Optional[Krea2HandoffDiagnostics] = None,
     latent_upscale_method: str = "interpolate",
     diagnostics_final_stage: bool = True,
+    final_nag_stage: str = "final",
     final_sampler_name: Optional[str] = None,
     final_sampler_options: Optional[dict] = None,
     refinement_schedule: Optional[tuple[int, tuple[torch.Tensor, ...]]] = None,
@@ -2815,7 +2822,8 @@ def _run_planner_final_img2img(
             )
         else:
             sampler = comfy.samplers.sampler_object(stage_sampler_name)
-        guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
+        guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres",
+                                   nag_stage=final_nag_stage if final else "intermediate")
         _LOGGER.info("Krea 2 img2img stage %d/%d %sx%s (%s): sampler=%s steps=%d sigma %.6f -> %.6f",
                      index + 1, len(sizes), hw[1] * 8, hw[0] * 8,
                      "final" if final else "intermediate", stage_sampler_name,
@@ -3003,6 +3011,7 @@ def _run_spectral_progressive(
         )
         guider = create_cfg_guider(
             model, positive, negative, cfg, spectrum_stage="planner" if index == 0 else "highres",
+            nag_stage="planner" if index == 0 else ("final" if final else "intermediate"),
         )
         counter = [0]
         predict_native = guider.predict_noise
@@ -3494,7 +3503,7 @@ def _run_scale_locked_ksampler(
         noise_seed=detail_seed,
         pece_corrected_anchors=pece_corrections,
     )
-    guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres")
+    guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres", nag_stage="final")
     # A single refinement stage is the final diffusion stage.
     sampler = _krea2_sampler_object(
         final_sampler_name, final_sampler_options, model=model, low_shape=tuple(lowres_noise.shape),

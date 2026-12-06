@@ -15,6 +15,8 @@ from .resolution import DISPLAY_NAME as RESOLUTION_DISPLAY_NAME, MAX_MEGAPIXELS,
 from .diagnostic_load import SLRDLoadKrea2HandoffDiagnostics
 from .krea2_flow import patch_lattice_metrics, remove_patch_lattice
 from . import krea2_nag
+from .asag_nodes import ASAG_TYPE, NODE_CLASS_MAPPINGS as ASAG_NODE_CLASS_MAPPINGS, \
+    NODE_DISPLAY_NAME_MAPPINGS as ASAG_NODE_DISPLAY_NAME_MAPPINGS
 from .spectral_progressive import CALIBRATION_TYPE, build_calibration, describe_calibration, parse_transition_sigmas
 from .slrd_runtime import (
     LOCK_SCHEDULE_OPTIONS,
@@ -236,18 +238,40 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
     """
     if settings is None:
         return None
+    label = "NAG" if settings.asag is None else "ASAG"
     if settings.identity:
-        logger.info("Krea 2 NAG: nag_scale or nag_alpha is 0, an exact identity; native attention is used")
+        logger.info("Krea 2 %s: the configuration is an exact identity; native attention is used", label)
+        return None
+    # Roles describe the resolution actually denoised, not the solver label.
+    # In native_refine the only refinement is below the output resolution.
+    available = ("planner",)
+    if regeneration_mode == "planner_final_native_refine":
+        available += ("intermediate",)
+    elif regeneration_mode != "planner_final_upscale_only":
+        if stage_hw:
+            available += ("intermediate",)
+        available += ("final",)
+    if not krea2_nag.scoped_stages(settings, available):
+        raise ValueError(
+            f"nag_stage_scope={settings.stage_scope} has no effect in {regeneration_mode}: "
+            f"no matching diffusion stage (available: {', '.join(available)}); "
+            "choose a scope containing an available stage"
+        )
+    try:
+        stages = krea2_nag.active_stages(model, settings, available)
+    except krea2_nag.Krea2NAGUnsupported:
+        raise
+    except ValueError as exc:  # ASAG configuration errors
+        raise krea2_nag.Krea2NAGUnsupported(str(exc)) from None
+    if not stages:
+        logger.info("Krea 2 %s: the effective operator of every stage in stage_scope=%s is an exact identity "
+                    "(block multipliers, stage multiplier or strengths are zero); nothing is installed",
+                    label, settings.stage_scope)
         return None
     if float(cfg) != 1.0:
         raise ValueError(
-            "Krea 2 NAG requires cfg 1.0. NAG supplies the negative guidance inside attention; "
-            "classifier-free guidance on top of it is not a supported combination"
-        )
-    if regeneration_mode == "planner_final_upscale_only" and settings.stage_scope == "refinement_only":
-        raise ValueError(
-            "nag_stage_scope=refinement_only has no effect in planner_final_upscale_only, which performs "
-            "no refinement model evaluations; choose all or planner_only"
+            "Krea 2 %s requires cfg 1.0. It supplies its guidance inside attention; "
+            "classifier-free guidance on top of it is not a supported combination" % label
         )
     raw = torch.tensor(schedule, dtype=torch.float64)
     # Planner sigmas follow the planner solver; the refinement pass evaluates
@@ -262,29 +286,42 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
     # passes evaluate sigmas that are only known during sampling (img2img
     # start sigmas, spectral-progressive alignment, restart retiming); they
     # are checked against the sigmas actually evaluated after the run.
-    if scope == "planner_only":
+    if scope == "planner_only" or (scope == "planner_and_intermediate" and stages == ("planner",)):
         knots = set(raw[:-1].tolist()) | set(effective[:-1].tolist())
-        if not any(settings.contains(float(s)) for s in knots):
+        inside = [float(s) for s in knots if settings.contains(float(s))]
+        if not inside:
             raise ValueError(
                 "the NAG sigma window [%g, %g] contains no sigma the planner evaluates on the %d-step "
-                "schedule, so nag_stage_scope=planner_only has no effect; widen nag_sigma_start/nag_sigma_end"
-                % (settings.sigma_end, settings.sigma_start, len(schedule) - 1)
+                "schedule, so nag_stage_scope=%s has no effect; widen nag_sigma_start/nag_sigma_end"
+                % (settings.sigma_end, settings.sigma_start, len(schedule) - 1, scope)
+            )
+        if not any(settings.schedule_weight(s) > 0.0 for s in inside):
+            # A ramp schedule weighs its zero edge with 0 (a native evaluation).
+            raise ValueError(
+                "every planner sigma inside the ASAG sigma window [%g, %g] has sigma_schedule=%s weight 0, so "
+                "nag_stage_scope=%s has no effect; widen the window or choose another sigma_schedule"
+                % (settings.sigma_end, settings.sigma_start, settings.asag.sigma_schedule, scope)
             )
     trajectory = regeneration_mode in ("trajectory", "trajectory_auto", "trajectory_auto_native")
-    if (scope == "refinement_only" and trajectory and not stage_hw and composition_lock_sigma is not None
+    if (scope in ("refinement_only", "final_only") and trajectory and not stage_hw and composition_lock_sigma is not None
             and full_lock_prefix_length(refinement.tolist(), float(composition_lock_sigma)) >= len(schedule) - 1):
         # Every target step is fully composition-locked: its prediction is the
         # planner's, whether the target model is skipped or (with a latent
         # noise mask) evaluated and then discarded.
         raise ValueError(
-            "nag_stage_scope=refinement_only has no effect: composition_lock_sigma fully locks every target "
+            f"nag_stage_scope={scope} has no effect: composition_lock_sigma fully locks every target "
             "step, so the planner's predictions replace every refinement prediction (with a latent noise "
             "mask the target model still runs, but its output is discarded); choose all or planner_only, or "
             "raise composition_lock_sigma so that target steps below it are released to the refinement model"
         )
-    krea2_nag.preflight(model, settings, negative, positive)
-    logger.info("Krea 2 NAG enabled: %s; attention dispatch: %s",
-                settings.describe(), krea2_nag.describe_backend(model))
+    try:
+        krea2_nag.preflight(model, settings, negative, positive, stages=stages)
+    except krea2_nag.Krea2NAGUnsupported:
+        raise
+    except ValueError as exc:  # ASAG configuration errors
+        raise krea2_nag.Krea2NAGUnsupported(str(exc)) from None
+    logger.info("Krea 2 %s enabled: %s; attention dispatch: %s",
+                label, settings.describe(), krea2_nag.describe_backend(model))
     return settings
 
 
@@ -302,18 +339,21 @@ def _report_krea2_nag(request) -> None:
             # the native forward and NAG could not be applied.
             raise RuntimeError(
                 "Krea 2 NAG: the %s pass requested %d predictions but ran no native Krea 2 forward; "
-                "another diffusion-model wrapper replaced the native forward" % (owner.stage, stats.requests)
+                "another diffusion-model wrapper replaced the native forward" % (owner.stage_role, stats.requests)
             )
         if stats.requests == 0 and stats.forwards == 0:
             # Fully composition-locked: the planner predictions answer every step.
             logger.info("Krea 2 NAG pass %d (%s): no model evaluation (fully composition-locked)",
-                        index, owner.stage)
+                        index, owner.stage_role)
             continue
-        logger.info("Krea 2 NAG pass %d (%s): requested_predictions=%d %s", index, owner.stage,
+        logger.info("Krea 2 NAG pass %d (%s): requested_predictions=%d %s", index, owner.stage_role,
                     stats.requests, owner.describe_stats())
+        diagnostics = owner.describe_diagnostics() if owner.asag is not None else None
+        if diagnostics is not None:
+            logger.info("Krea 2 ASAG diagnostics pass %d (%s): %s", index, owner.stage_role, diagnostics)
         if stats.active_forwards == 0:
             logger.warning("Krea 2 NAG pass %d (%s): no evaluated sigma was inside the NAG sigma window",
-                           index, owner.stage)
+                           index, owner.stage_role)
         guided += stats.active_forwards
     if guided == 0:
         raise RuntimeError(
@@ -564,10 +604,10 @@ class Krea2TurboFlowAlignedRegenerate:
                 "nag_alpha": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01,
                     "tooltip": "Blend between positive attention (0, exact identity) and the normalized guided "
                                "attention (1)."}),
-                "nag_stage_scope": (["all", "planner_only", "refinement_only"], {"default": "all",
-                    "tooltip": "Which model evaluations use NAG: all, only the low-resolution planner (the first "
-                               "spectral-progressive segment), or only higher-resolution refinement passes. "
-                               "Fully composition-locked steps reuse planner predictions and evaluate nothing."}),
+                "nag_stage_scope": (list(krea2_nag.STAGE_SCOPES), {"default": "all",
+                    "tooltip": "Select all, planner only, all refinement, intermediate resolution only, "
+                               "planner plus intermediate, or final output resolution only. "
+                               "Latent-only enlargement and fully locked steps evaluate no model."}),
                 "nag_sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
                     "tooltip": "Largest denoiser sigma that uses NAG (inclusive). Uses the actual flow sigma of "
                                "each evaluation, including retimed and restarted stage schedules."}),
@@ -626,6 +666,9 @@ class Krea2TurboFlowAlignedRegenerate:
                                "retimed, uniformly in flow time from the unchanged img2img_start_sigma to zero. "
                                "The final stage retains the exact native suffix; the forward-noise level is unchanged. "
                                "Inactive in other modes and without intermediate stages."}),
+                "asag": (ASAG_TYPE, {
+                    "tooltip": "Optional Krea 2 ASAG Settings (Adaptive Semantic Attention Guidance). Replaces the "
+                               "nag_* widgets for this run; nag_enabled must be off. Requires cfg 1.0."}),
             },
         }
 
@@ -684,11 +727,21 @@ class Krea2TurboFlowAlignedRegenerate:
         stage_profiling=False,
         restart_noise="coupled",
         img2img_step_increment=0,
+        asag=None,
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
         nag_settings = None
-        if nag_enabled:
+        if asag is not None:
+            if not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None:
+                raise ValueError("the asag input needs the output of Krea 2 ASAG Settings")
+            if nag_enabled:
+                raise ValueError(
+                    "nag_enabled and an enabled asag input are mutually exclusive: ASAG's legacy_nag preset "
+                    "reproduces NAG; turn nag_enabled off or disable the ASAG Settings node"
+                )
+            nag_settings = asag
+        elif nag_enabled:
             nag_settings = krea2_nag.NAGSettings(
                 scale=nag_scale, tau=nag_tau, alpha=nag_alpha, stage_scope=nag_stage_scope,
                 sigma_start=nag_sigma_start, sigma_end=nag_sigma_end,
@@ -2560,6 +2613,7 @@ NODE_CLASS_MAPPINGS = {
     "ScaleLockedDetailerHookProvider": ScaleLockedDetailerHookProvider,
     "SLRDLoadKrea2HandoffDiagnostics": SLRDLoadKrea2HandoffDiagnostics,
     "Krea2SpectralCalibration": Krea2SpectralCalibration,
+    **ASAG_NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2573,5 +2627,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ScaleLockedDetailerHookProvider": "Scale-Locked Detailer Hook Provider",
     "SLRDLoadKrea2HandoffDiagnostics": "Scale-Locked Load Krea 2 Handoff Diagnostics",
     "Krea2SpectralCalibration": "Krea 2 Spectral Calibration (Scale-Locked)",
+    **ASAG_NODE_DISPLAY_NAME_MAPPINGS,
 }
 
