@@ -772,12 +772,20 @@ native blocks:
 - Bounds on the correction alone (`correction_l1`, `correction_l2`), the
   legacy NAG bound, or none; `correction_limit` is separate from `strength`.
 - Exact text-attention odds rebalancing (`text_attention_gain`) from
-  partitioned attention with log-sum-exp recombination; no dense matrices.
-- Optional parallel/orthogonal projection of the correction, optional
-  text-stream residual amplification.
-- Block, sigma and stage scheduling. Presets `legacy_nag` (bitwise equal to
-  NAG with a zero negative), `direct_semantic` (default), `semantic_rebalance`,
-  `projected_semantic` and `advanced` resolve to explicit, logged parameters.
+  partitioned attention with log-sum-exp recombination (no dense matrices), or
+  through Comfy Kitchen INT8 with a compact additive text-key bias.
+- An exact content/competition decomposition of text-reference contrasts
+  with separate weights.
+- Optional parallel/orthogonal projection of the correction with separate
+  expansive/contractive weights, optional text-stream residual amplification.
+- Block, sigma and stage scheduling, resolved into a validated per-block
+  operator plan; stages whose operator is an identity install nothing.
+  Presets `legacy_nag` (bitwise equal to NAG with a zero negative),
+  `direct_semantic` (default), `semantic_rebalance`, `projected_semantic`,
+  `matched_prompt` and `advanced` resolve to explicit, logged parameters.
+- Attention calls follow each block's effective route (override, per-block
+  preference or global function) and its capabilities (square-only,
+  order-sensitive, exact dense, key bias).
 - **Krea 2 ASAG Apply (Native Sampling)** patches a model for stock samplers.
 
 Off by default; existing workflows are unchanged. See
