@@ -1,0 +1,830 @@
+# Krea 2 Adaptive Semantic Attention Guidance (ASAG)
+
+ASAG is an attention-level guidance operator for Krea 2 that generalizes the
+Scale-Locked [Krea 2 NAG](krea2-nag.md) integration. It runs inside the native
+Krea 2 transformer blocks, uses one shared image state for every reference,
+needs no second denoiser pass, and works at CFG 1.0.
+
+Where NAG contrasts positive attention with attention to a *negative prompt*,
+ASAG contrasts it with a configurable *reference* (the image's attention to
+itself, a zero text context, or any encoded prompt) and adds optional,
+independently switchable mechanisms: exact text-attention rebalancing, a
+content/competition decomposition of text-reference contrasts, a (one-sided)
+parallel/orthogonal projection of the correction, and text-stream residual
+amplification. The legacy NAG operator is one ASAG preset and is reproduced
+bit for bit.
+
+ASAG is a Krea 2-specific adaptation. It is not an implementation of any one
+published method; see [Relation to published methods](#relation-to-published-methods).
+
+## How to use it
+
+### With the Scale-Locked Krea 2 sampler
+
+1. Add **Krea 2 ASAG Settings (Scale-Locked)** and connect its output to the
+   `asag` input of **Krea 2 Turbo Flow-Aligned Regenerate**.
+2. Turn the sampler's `nag_enabled` off. ASAG and the `nag_*` widgets are
+   mutually exclusive (the `legacy_nag` preset reproduces NAG).
+3. Keep `cfg` at 1.0.
+
+The `negative` input of the sampler is not used by ASAG. ASAG's references
+come from the settings node (see [References](#references)).
+
+`stage_scope`, `sigma_start` and `sigma_end` on the settings node have the
+same meaning as `nag_stage_scope`, `nag_sigma_start` and `nag_sigma_end`. The
+default is `planner_only` over sigma [0.5, 1.0]: the low-resolution planner is
+guided while it decides layout and semantics, and refinement passes run
+unguided.
+
+[`workflows/krea2-asag.api.json`](../workflows/krea2-asag.api.json) is a
+minimal API-format example with the default preset.
+
+Disabling the settings node (`enabled` off) or leaving `asag` unconnected
+leaves the sampler exactly as without ASAG.
+
+### With native ComfyUI sampling
+
+**Krea 2 ASAG Apply (Native Sampling)** takes a Krea 2 `MODEL` and an ASAG
+settings output and returns a patched model for the stock `KSampler`,
+`SamplerCustomAdvanced` or any sampler built on `comfy.sample`. The positive
+conditioning of each sampling call defines the guided context. Every
+evaluation in the sigma window is guided (`stage_scope` and
+`refinement_strength_scale` do not apply). Requires CFG 1.0 and no negative
+model evaluation. When the configured operator is an exact identity (for
+example `strength` 0, or `block_selection` `all:0`), the node returns its input
+model unchanged. Witnesses (evaluation and call counters) are kept per
+sampling call, so concurrent or nested sampling calls with the same patched
+model do not mix their counts; each call logs its own counters.
+
+At the start of every sampling call, the node re-checks the options the call
+actually runs with (after hooks and wrappers are applied): the model must
+still carry this installation (the same ASAG owner and its own input patch,
+once), the same diffusion model, and only qualified companions (the verified
+ModeExplorer feature hook, supported attention routes that still satisfy the
+operator). Attention, input or block-replacement patches added after the
+Apply node, a second NAG/ASAG installation, or Model Sparse Attention are
+rejected before the first model evaluation.
+
+## Operator
+
+Per guided transformer block, for the image-token rows of the attention output
+(all heads concatenated, before the output gate and projection):
+
+```
+B   = baseline attention of the image tokens over [positive text | image]
+      (native joint attention, or its exact rebalancing when text_attention_gain != 1)
+R_g = global reference attention (same image queries, keys and values;
+      the reference context replaces the positive text)
+R_c = concept reference attention (optional)
+
+D(R) = B - R                                   (image_only references)
+D(R) = content_strength * content + competition_strength * competition
+                                               (text references; = B - R at 1/1)
+C   = w * (strength * D(R_g) + concept_strength * D(R_c))
+C   = orthogonal_retention * C_perp + parallel_retention * s(k) * C_par   (optional)
+out = B + bound(C)
+```
+
+`C_par = k B` is the component of `C` along `B` per token
+(`k = <C, B> / ||B||^2`), `C_perp = C - C_par`, and `s(k)` is
+`expansive_retention` for `k > 0` and `contractive_retention` for `k < 0`.
+`w` is the product of the block multiplier, the sigma-schedule weight and the
+stage multiplier. The text-token rows of the attention output are never
+corrected (only optionally scaled by the text-residual mechanism).
+
+### Composition
+
+Order of operations per guided block:
+
+1. **Baseline.** `B` is the native joint attention of the image tokens, or its
+   exact rebalancing when `text_attention_gain != 1`. Every reference is
+   rebalanced the same way, so contrasts compare like with like.
+2. **Contrasts.** Each reference contributes `B - R` (image-only) or its
+   weighted decomposition (text references).
+3. **Weights.** Strengths, block, sigma and stage multipliers.
+4. **Projection** (optional), relative to `B`.
+5. **Bound.** The normalization limits the correction relative to `B`.
+6. **Text residual** (optional), on the positive text rows only.
+
+The rebalancing displacement `B - A_native` is part of the baseline and is not
+limited by `correction_limit`; the bound limits only the contrastive
+correction. The total displacement of an image token from native attention is
+the rebalancing displacement plus the bounded correction (diagnostics report
+both).
+
+Exact identities, all tested:
+
+- `strength = 0` and `concept_strength = 0` (or `legacy_nag` with `nag_alpha = 0`,
+  or all projection retentions that annihilate the correction) leave the image
+  rows unchanged.
+- All four retentions 1 leave the correction unchanged (the projection is
+  neutral even when enabled).
+- `content_strength = competition_strength = 1` is the undecomposed contrast,
+  exactly (the decomposition is not evaluated).
+- `text_attention_gain = 1` leaves the baseline equal to native attention.
+- A block multiplier, sigma weight or stage multiplier of 0 leaves the block
+  unguided.
+
+### Effective operator
+
+Before anything is installed, the settings are resolved into a per-stage,
+per-block operator plan. A stage whose plan cannot change any output (all
+block multipliers 0, `refinement_strength_scale` 0 for refinement passes,
+zero strengths, an annihilating projection, `legacy_nag` with `nag_alpha` 0
+and no rebalancing or residual) installs nothing: no patch, no attention
+override, no appended reference rows, no checks that only guided runs need.
+Reference text streams are appended only when some block of the stage uses
+them. Partition statistics are required only by active consumers: blocks that
+rebalance (unless through `backend_key_bias`) and blocks whose text-reference
+contrast is decomposed with non-neutral content/competition weights. Dormant
+settings (for example decomposition weights on a contrast that is zero, on an
+`image_only` contrast, or on blocks whose multiplier is 0) never require
+partitions, kernel qualification or a change of backend. A stage that changes
+no image rows (text residual only) uses backend execution whatever
+`execution` says. Composed coefficients are validated per block before
+sampling (strength x content/competition weight x block multiplier x stage
+multiplier at most 1000, `|log g|` x block x stage at most 30, text residual
+coefficient at most 10; block multipliers 0–10); the error names the block
+and factors.
+
+### References
+
+| `reference_mode` | `R_g` | Extra work |
+|---|---|---|
+| `image_only` | Attention of the image tokens over the image tokens only. `B - R_g = p * (T - I)`, where `T` is the attention over the text keys alone, `I` over the image keys alone and `p` the joint softmax mass on text. The contrast is exactly the semantic contribution of the prompt to each image token. | No text stream. |
+| `zero_conditioning` | Attention over [zero text context | image], where the zero context has the positive prompt's length and its tokens run through the model like the positive ones. This is the reference that legacy NAG uses for an all-zero negative (for example `ConditioningZeroOut`). | One reference text stream. |
+| `provided_conditioning` | Attention over [reference text | image] for the `reference_conditioning` input (for example an encoded empty prompt, a prompt with one concept omitted, or a negative prompt). | One reference text stream. |
+
+Three references that are easy to confuse:
+
+- **Zero context** (`zero_conditioning`): every text feature is 0 at the
+  positive prompt's length. Text keys still carry positional and normalization
+  effects; their values carry no prompt content.
+- **Encoded empty prompt** (`provided_conditioning` with an encoded `""`): an
+  empty prompt still produces text-encoder tokens with non-zero embeddings
+  (template and special tokens), usually of a different length.
+- **No text at all** (`image_only`): the reference has no text keys, so the
+  contrast is the entire text contribution `p (T - I)`.
+
+**Removal versus replacement.** A `provided_conditioning` prompt that *omits*
+an attribute (same prompt without "red") contrasts against a context where
+the attribute is absent: the correction amplifies whatever the attribute
+adds. A prompt that *replaces* it (same prompt with "blue" instead of "red")
+contrasts against a competing value: the correction also pushes away from the
+replacement. The `matched_prompt` preset is meant for both, with a reference
+that keeps the rest of the prompt (layout, subject, style) so that the
+contrast isolates the edited attribute.
+
+Concept guidance (`concept_strength > 0`, `concept_conditioning` input) adds
+a second, independent contrast against an encoded concept prompt; it costs
+nothing when 0. With `concept_strength > 0`, a disconnected
+`concept_conditioning` input is an error (it is never silently ignored).
+Positive `concept_strength` moves the attention away from the concept
+reference, exactly as `strength` does for the global reference.
+
+Reference text streams pass through every block, including blocks where the
+correction is disabled, so a reference at block N is the same as in a fully
+guided run. They read the shared image state and never write it. References
+are snapshotted when sampling starts.
+
+### Normalization (bound)
+
+The bound limits the injected correction relative to the baseline of the same
+token. It never changes `strength`.
+
+| `normalization` | Result per image token |
+|---|---|
+| `correction_l1` | `B + C * min(1, correction_limit * ||B||_1 / ||C||_1)` |
+| `correction_l2` | the same with L2 norms |
+| `none` | `B + C` |
+| `legacy_nag` | NAG's bound on the guided result: `G = B + C`, `G' = G * min(1, nag_tau * ||B||_1 / ||G||_1)`, `out = B + nag_alpha * (G' - B)` |
+
+Every scalar setting is checked against the ranges in
+[Parameters](#parameters) at configuration time, also when a value arrives
+through a linked input or programmatically (for example `correction_limit`
+outside 0.01–10 is rejected, so the FP32 bound cannot overflow on a zero
+baseline).
+
+`correction_limit` is the largest allowed ratio of correction norm to baseline
+norm; it has no relation to `nag_tau`, which bounds the norm of the whole
+guided output. A zero correction is an exact identity for every normalization;
+a token with `||B|| = 0` receives no correction under `correction_*`.
+
+`legacy_nag` with `reference_mode = zero_conditioning`, `strength = phi` and a
+zero (or `ConditioningZeroOut`) negative is the NAG operator with
+`nag_scale = phi`.
+
+### Text-attention rebalancing
+
+`text_attention_gain = g` multiplies the softmax odds of every positive-text
+key, for image queries, by `g`:
+
+```
+p' = g * p / (g * p + (1 - p))       i.e.  logit(p') = logit(p) + log(g)
+B  = I + p' * (T - I)
+```
+
+This is exactly attention with `log(g)` added to the logits of the text keys.
+The schedule weight applies to the logit offset: a block with weight `w`
+uses `w * log(g)`, i.e. the effective gain `g^w` (1 at weight 0). Text
+queries are never rebalanced. References are rebalanced the same way, so the
+contrast compares like with like. `g > 1` increases the influence of the
+prompt on every image token, `g < 1` decreases it. With `image_only`, the
+contrast becomes `p' * (T - I)`.
+
+Two executions implement it:
+
+- `partitioned` (exact): from the text-key and image-key partitions with
+  their log-sum-exp statistics, recombined exactly; no attention matrix or
+  dense bias is materialized.
+- `backend_key_bias`: through the block's own attention backend, with image
+  queries and text queries in separate calls. Image queries receive an
+  additive FP32 key bias of shape `(1, 1, 1, keys)` with `log(g)` on the text
+  keys (natural-log logit units, the SDPA convention). Only routes that accept
+  such a bias without materializing a query x key mask qualify: Comfy Kitchen
+  INT8 (`comfy_kitchen.int8_attention` prepares a compact per-key layout for
+  query-broadcast masks on CUDA). Splitting the queries changes INT8 query
+  quantization groups, so results are not bitwise equal to a joint call or to
+  `partitioned`; the CPU tests check the arithmetic with an exact stand-in
+  backend. This execution is never chosen by `auto`, and it is not qualified
+  on GPU hardware by the tests in this repository.
+
+Rebalancing is rejected with `execution = backend`.
+
+### Content and competition
+
+For a text reference `R` (zero, provided or concept), with image-key attention
+`I`, positive and reference text-key attention `T` and `T_R`, and their
+(rebalanced) joint text masses `p` and `q`:
+
+```
+A_pos = I + p (T - I),       A_ref = I + q (T_R - I)
+content     = m (T - T_R),                 m = (p + q) / 2
+competition = (p - q) ((T + T_R) / 2 - I)
+A_pos - A_ref = content + competition      (exact)
+```
+
+*Content* is what the image reads from the text at matched text mass;
+*competition* is how much more (or less) the image attends to text at all.
+`content_strength` and `competition_strength` (default 1) weight the two
+parts per head, before the strengths, projection and bound. Values other
+than 1 need partition statistics (`partitioned`, or `auto`), are evaluated per
+head in FP32 chunks, and apply to text references only: an `image_only`
+reference keeps its direct contrast `p (T - I)` (it has no reference text),
+and a configuration whose only contrast is `image_only` rejects non-neutral
+weights. With both weights 1 the decomposition is not computed.
+
+### Projection
+
+With `projection_enabled`, the correction is split per token into the
+component parallel to the baseline and the orthogonal remainder, and the two
+are scaled by `parallel_retention` and `orthogonal_retention` (for tokens
+whose baseline is numerically zero, see below). The parallel
+component mostly changes the magnitude of the attention output, the orthogonal
+one its direction. `parallel_retention < 1` suppresses the magnitude change
+(a typical source of over-saturation in guidance), `parallel_retention = 0`
+removes it.
+
+The parallel component is further split by sign. `k = <C, B> / ||B||^2 > 0`
+lengthens the token's attention vector (expansive), `k < 0` shortens it
+(contractive); `expansive_retention` and `contractive_retention` multiply the
+parallel component of each sign (on top of `parallel_retention`). For example
+`expansive_retention 0.3, contractive_retention 1` suppresses over-saturation
+while keeping corrections that reduce a token's magnitude.
+
+Near-zero baseline guard: a token with `||B||^2 <= 1e-30` has no usable
+direction, so `k = 0` and its whole correction is treated as orthogonal: it is
+scaled by `orthogonal_retention` only, and `parallel_retention`,
+`expansive_retention` and `contractive_retention` do not affect it. The bound
+then applies as usual (under `correction_*` such a token receives at most
+`correction_limit * ||B||`, which is 0 for an exactly zero baseline). With
+equal expansive and contractive
+retentions the arithmetic is the symmetric projection; previous settings
+(both 1) are numerically unchanged.
+
+All four retentions 1 make the projection a no-op even when enabled. There is
+no momentum or history: each evaluation is independent, so Spectrum
+forecasting and solver history see an ordinary per-evaluation model.
+
+### Text-stream residual amplification
+
+`text_residual_enabled` with `text_residual_strength = s` scales the attention
+output of the positive text tokens by `1 + s * w * m_b` in the blocks selected
+by `text_residual_blocks` (`m_b` the block multiplier there, `w` the sigma and
+stage weight). Because the Krea 2 attention output projection has no bias and
+the output gate is elementwise, this scales the text tokens' attention residual
+update by exactly that factor. It strengthens the text representation that
+later blocks attend to. MLP updates are unchanged. The sampler rejects this
+mechanism when another patch already modifies the text residual stream.
+
+## Scheduling
+
+### Blocks
+
+`block_selection` and `text_residual_blocks` use zero-based native block
+indices (the `block_index` convention of ComfyUI's Krea 2 model and of
+ModeExplorer). Grammar, comma-separated:
+
+```
+item  := range [":" multiplier]
+range := all | early | middle | late | N | N-M      (N-M inclusive)
+```
+
+`early`, `middle` and `late` split the model's depth into thirds (for a
+28-block model: 0–9, 10–18, 19–27). Unlisted blocks get multiplier 0.
+Overlapping items are rejected. Examples: `all`, `early:1.5,middle,late:0.5`,
+`4-20`, `0-13:0.5,14-27`.
+
+### Sigma
+
+The sigma window is inclusive at both ends and compares the actual denoiser
+sigma of each model evaluation (see the NAG documentation). `sigma_schedule`
+shapes the strength inside the window, with `u = (sigma - sigma_end) / (sigma_start - sigma_end)`:
+
+| `sigma_schedule` | Weight |
+|---|---|
+| `constant` | 1 |
+| `linear_decay` | `u` (strongest at high noise) |
+| `linear_rise` | `1 - u` |
+| `smooth_decay` | `3u^2 - 2u^3` |
+| `smooth_rise` | `1 - (3u^2 - 2u^3)` |
+
+A one-point window (`sigma_start` and `sigma_end` equal after the FP32
+conversion) has weight 1 for every schedule. All rows of a batch are guided
+with one sigma weight: a batch whose rows have different sigmas and different
+schedule weights is rejected (use a constant schedule for mixed-sigma
+batches).
+
+A schedule weight of 0 (the low-noise edge of a `*_decay` schedule, the
+high-noise edge of a `*_rise` schedule) is a native evaluation. With
+`stage_scope = planner_only`, a window in which every planner sigma has
+weight 0 has no effect and is rejected before sampling, like a window that
+contains no planner sigma.
+
+### Stages
+
+`stage_scope` selects diffusion passes by their resolution role, independently
+of solver selection and Spectrum's planner/highres labels. Existing scope
+values and defaults are unchanged.
+
+| Scope | Planner | Intermediate resolution(s) | Output resolution |
+|---|---|---|---|
+| `all` | yes | yes | yes |
+| `planner_only` | yes | no | no |
+| `refinement_only` | no | yes | yes |
+| `intermediate_only` | no | yes | no |
+| `planner_and_intermediate` | yes | yes | no |
+| `final_only` | no | no | yes |
+
+Every intermediate diffusion pass is selected, including an automatically
+inserted stage or an intermediate spectral-progressive segment. In
+`planner_final_native_refine`, the sole refinement denoises below the output
+resolution, so it is intermediate for guidance even though it uses the final
+solver; the subsequent latent-only enlargement has no diffusion evaluation.
+`planner_final_upscale_only` has no refinement diffusion. A scope with no
+matching diffusion pass is rejected before sampling; a combined scope can
+still select its planner when no intermediate stage exists. Fully locked
+steps are unchanged. Stage roles are logged separately for guidance, while
+existing companion stage labels remain unchanged.
+
+`refinement_strength_scale` multiplies `w` in both intermediate and final
+passes (1 keeps the planner strength, 0 disables guidance there). The sigma
+window applies independently to the actual evaluated sigmas of each selected
+pass. For example, with img2img start sigma 0.5, the default end sigma 0.5
+usually selects only the first refinement evaluation; lower `sigma_end` to
+include later evaluations. `planner_and_intermediate` is useful when the
+output stage should retain native speed and rendering. With no guidance on
+that stage, there is no ASAG reference stream or attention override from
+this integration.
+
+### Compute at refinement resolutions
+
+Partitioned execution already shares the expensive image-key/image-query
+attention across positive and reference contexts. Reference text queries
+and image-to-text partitions still cost work proportional to image tokens
+and text length; the image-key attention itself grows quadratically with
+image-token count. In contrast, backend execution of a text-reference
+contrast evaluates the expensive image-key interaction in each full context.
+Partitioned execution uses a qualified fused LSE kernel, not necessarily the
+selected quantized backend, so this reduction in attention work is not a
+wall-clock speedup guarantee. `partitioned_int8` computes the image-key
+partition, the only partition whose cost grows with the square of the image
+size, with Comfy Kitchen's INT8 attention, the kernel of the Comfy Kitchen
+INT8 route. A guided block then performs the same quadratic work as one
+native block on that route; the remaining partitions and the combination are
+linear in image tokens. The competition-only operator still needs both
+positive and reference text outputs and their masses. With diagnostics off,
+it does not allocate the unused content term (and vice versa for content-only).
+Do not replace it with uniform text-key odds amplification to save compute;
+that changes the operator. Restricting the guided passes, sigma window and
+block selection bounds the amount of extra work without silently changing
+selected-stage settings. GPU timing and image-quality qualification of
+shorter high-resolution guidance schedules remain empirical tasks.
+
+### Spectrum forecasting
+
+With a constant schedule (and an unchanging stage multiplier) the guided model
+is the same function at every evaluation, and Spectrum's forecasts continue
+across the window. A non-constant schedule changes the model at every
+evaluation; the sampler reports the guidance regime per evaluation, so the
+companion Spectrum release resets its forecast history at every guided
+evaluation and does not forecast inside a non-constant window. This is the
+same contract as NAG's window edges.
+
+## Execution and backends
+
+### Attention routes
+
+Each native block's attention reaches one *route*, resolved in ComfyUI's
+dispatch order: an `optimized_attention_override` (the model attention
+selector, KJ Sage, Sol-Krea2), which replaces every per-block preference;
+otherwise the block's own `comfy_attention` preference (Comfy Kitchen INT8 or
+Sol from the checkpoint); otherwise the global attention function the Krea 2
+model calls (PyTorch, Sage, Comfy Kitchen INT8 via the launch option, or
+another dense function). Routes are resolved per block, so a model can mix
+them; the log reports each route and its blocks.
+
+| Route | Unequal query/key lengths | Order/grouping sensitive | Exact dense | Key bias |
+|---|---|---|---|---|
+| PyTorch (selector or global) | yes | no | yes | no |
+| Comfy Kitchen INT8 (selector, per block or global) | yes | yes | no | yes |
+| Comfy Kitchen Sol (per block) | no | yes | no | no |
+| KJ Sage, global Sage | yes | yes | no | no |
+| Sol-Krea2 override | no | yes | no | no |
+| Other dense global functions | yes | no | no | no |
+| Unrecognized per-block methods | no | yes | no | no |
+
+ASAG lays out every attention call according to its route:
+
+- Square-only routes receive only square calls: a reference text stream is
+  advanced through a block by evaluating its full [reference text | image]
+  context, and positive text rows under `partitioned` come from the partition
+  kernel instead.
+- Order- or grouping-sensitive routes (quantization groups, sparse tiles)
+  receive contexts in the native [text | image] order. Only native dispatch to
+  an order-insensitive dense route uses the zero-copy [image | text] suffix.
+- Rectangular routes evaluate text-query-only calls directly.
+
+### `execution`
+
+- `backend`: every attention call goes through the block's route, as with
+  NAG. Cannot rebalance or decompose.
+- `partitioned`: image rows are computed from key partitions with log-sum-exp
+  statistics through PyTorch's fused scaled-dot-product kernels (flash
+  attention on CUDA for fp16/bf16, then memory-efficient attention; the flash
+  kernel on CPU). Positive text rows keep a rectangular block route (else the
+  partition kernel). This replaces the selected route's image-row attention.
+- `backend_key_bias`: see [Text-attention rebalancing](#text-attention-rebalancing).
+- `partitioned_int8`: `partitioned`, except that the image-key partition
+  (image queries over image keys) uses Comfy Kitchen INT8 attention with
+  log-sum-exp output. Every text-key partition (positive text, references),
+  every reference text row and the positive text rows on square-only routes
+  stay on the exact kernel. Opt-in only: `auto` never selects it, and no
+  preset uses it. See [Quantized image-key partition](#quantized-image-key-partition).
+- `auto` (default): keeps the selected routes (`backend`) unless the operator
+  needs partition statistics (rebalancing, or non-neutral content/competition
+  weights), in which case it uses `partitioned`. When every block's route is
+  exact dense PyTorch attention, `auto` uses `partitioned` (fewer attention
+  calls, same result up to rounding) when a kernel qualifies, else `backend`.
+  Mixed routes are treated conservatively: any non-PyTorch route keeps
+  `backend`. The choice, the routes and any change of backend are logged once.
+
+Only active consumers count (see [Effective operator](#effective-operator)):
+a stage whose operator changes no image rows (text residual only) uses
+`backend` even with `execution = partitioned`, and no kernel is qualified for
+it.
+
+**Kernel qualification.** Each fused kernel is checked once per process, per
+device, dtype (fp16, bf16, fp32) and head size, at the first guided
+evaluation that needs it, against an FP64 reference on tiny problems: unequal
+query/key lengths, strided token slices of a (B, L, H, D) tensor, and a single
+query. Results must have the exact expected shapes, device and dtypes, and
+finite values within tolerance; a failing kernel is skipped. Every later call
+re-checks shapes, device and dtypes (no device synchronization). Qualification
+establishes the tested conventions, not speed or memory behavior at production
+sequence lengths. When no kernel qualifies, `partitioned`, rebalancing and the
+decomposition fail at the first guided evaluation with the reasons; `auto`
+without such needs falls back to `backend`.
+
+### Quantized image-key partition
+
+`partitioned_int8` needs a Comfy Kitchen build whose `int8_attention`
+accepts `return_lse=True` (natural-log LSE of the original logits, with the
+key-stabilization anchor shift restored) on a CUDA GPU, and FP16 or BF16
+activations. The exact kernel must also qualify, because the text-key
+partitions use it.
+
+**Why only the image-key partition.** Let `lse_I` be the image-key LSE of an
+image query, and `lse_T`, `lse_R` the LSEs of the positive and reference text
+keys. The masses are `p = sigmoid(lse_T - lse_I + log g)` and
+`q = sigmoid(lse_R - lse_I + log g)`. An error `e` in `lse_I` is common to
+both. Since `|d log sigmoid'(x)/dx| <= 1`, it scales `p`, `q` and `p - q` by
+factors in `[exp(-|e|), exp(|e|)]`, and `sign(p - q) = sign(lse_T - lse_R)`
+does not depend on `lse_I`. So the competition term
+`(p - q) ((T + R)/2 - I)` cannot change sign through the quantized partition,
+and its coefficient's relative error is at most `exp(|e|) - 1`. Quantizing a
+text-key partition would break this, because errors in `lse_T` and `lse_R`
+are independent: near `p = q` they could reverse the competition. The image
+partition output `I` carries the INT8 attention error, as on the native INT8
+route.
+
+**Qualification.** A separate quantized contract applies, with unchanged
+exact-kernel tolerances. It runs once per process, device, dtype and head
+size, at the first guided evaluation, against an FP64 reference on small
+problems:
+- a short strided key partition;
+- a long key partition with unequal query length;
+- keys with a large common component, where Comfy Kitchen subtracts an anchor
+  key, so an unrestored shift would be off by tens of nats.
+
+Each must satisfy the structural contract and have finite values, LSE error
+at most 0.05 nats and output relative RMS error at most 0.03. Two near-equal
+halves of a key set must then recombine to FP64 joint attention within the
+same bounds, and their partition mass must be within 0.02.
+
+If the build lacks `return_lse`, Comfy Kitchen is unavailable, the device is
+not CUDA, or a probe fails, the first guided evaluation stops with the
+reasons. There is no silent fallback to `partitioned` or `backend`.
+
+Passing establishes conventions and accuracy on small problems only. It says
+nothing about speed, memory use or image quality at production sizes.
+
+**Approximate routes.** With `backend` execution on a quantized or sparse
+route, `B` and each reference are separate approximate attention calls. Their
+approximation errors do not cancel in `B - R`; with `image_only` the
+reference context has different quantization groups than the positive
+context, so `B - R_g` equals `p (T - I)` only up to the backend's error.
+
+**Unsupported compositions** are rejected before sampling:
+
+- ComfyUI's Model Sparse Attention (BlockSparseAttention) node, in either
+  order with ASAG or NAG and with any token threshold: it re-installs its own
+  attention override at every sampling step. Bypass the node.
+- Sol-Krea2 with `image_only` references, concept guidance, `partitioned`
+  or `partitioned_int8` execution, rebalancing or decomposition, or a zero reference without a
+  snapshotted length (the native Apply node has no positive prompt at
+  installation; use `provided_conditioning` there). Sol supports one text
+  reference with `backend` execution. Blocks that do not use a reference do not
+  count.
+- ModeExplorer composed so that it rejects the Sol-Krea2 order (its own
+  check runs before sampling).
+- Multi-GPU work splitting.
+- `backend_key_bias` when a rebalanced block's route has no key bias.
+
+Grouped-query attention is supported; keys and values are expanded per head
+as in the native model before any partition is computed.
+
+## Presets
+
+A preset fixes the fields below; all other fields come from the node widgets.
+The resolved configuration is logged in full at the start of sampling.
+
+| Preset | Fixed fields | Intended use |
+|---|---|---|
+| `legacy_nag` | `zero_conditioning`, `legacy_nag` bound, gain 1, `backend`, no projection, concept or text residual, constant schedule, all blocks, refinement scale 1 | NAG against a zero negative; `strength` = `nag_scale`, `nag_tau`, `nag_alpha` from the widgets. |
+| `direct_semantic` (default) | `image_only`, `correction_l1`, gain 1, no projection, concept or text residual | Prompt adherence at CFG 1.0 without a negative prompt. |
+| `semantic_rebalance` | as `direct_semantic`, gain 1.5, `partitioned` | Stronger prompt influence through exact text-odds rebalancing plus the image-only contrast. |
+| `projected_semantic` | `correction_l1`, gain 1, projection on, no concept or text residual; `image_only` or `zero_conditioning` reference | Contrast with controlled magnitude change (set `parallel_retention`, `expansive_retention`). |
+| `matched_prompt` | `provided_conditioning`, `correction_l1`, gain 1, no projection, concept or text residual | Contrast against a counterfactual prompt that keeps the context and removes or replaces one attribute (`reference_conditioning`). |
+| `advanced` | nothing | Every widget is used as set. |
+
+All presets except `matched_prompt` and `advanced` fix `content_strength` and
+`competition_strength` to 1. Recommended `matched_prompt` start: `strength`
+0.5, `correction_limit` 1, `stage_scope` planner_only, sigma 1.0 to 0.5,
+blocks `all`.
+
+## Parameters
+
+| Widget | Default | Range | Meaning |
+|---|---:|---|---|
+| `preset` | direct_semantic | see above | Fixes some fields. |
+| `enabled` | true | | Off: the node outputs nothing and the sampler runs without ASAG. |
+| `strength` | 0.5 | 0–30 | Scale of the global contrast `B - R_g`. |
+| `reference_mode` | image_only | | See [References](#references). |
+| `normalization` | correction_l1 | | See [Normalization](#normalization-bound). |
+| `correction_limit` | 1.0 | 0.01–10 | Maximum correction-to-baseline norm ratio (`correction_*`). |
+| `nag_tau`, `nag_alpha` | 2.5, 0.25 | 1–10, 0–1 | Only for `legacy_nag`. |
+| `text_attention_gain` | 1.0 | 0.05–20 | Odds multiplier `g` for text keys. |
+| `execution` | auto | auto, backend, partitioned, backend_key_bias, partitioned_int8 | See [Execution](#execution-and-backends). |
+| `projection_enabled` | false | | Enables the projection (all retentions 1: no effect). |
+| `orthogonal_retention`, `parallel_retention` | 1.0 | 0–4 | Projection weights. |
+| `expansive_retention`, `contractive_retention` | 1.0 | 0–4 | Parallel-component weight for `k > 0` / `k < 0`. |
+| `content_strength`, `competition_strength` | 1.0 | 0–4 | Decomposition weights of text-reference contrasts. |
+| `concept_strength` | 0.0 | 0–30 | Concept contrast scale; needs `concept_conditioning`. |
+| `text_residual_enabled` | false | | Enables text-residual amplification. |
+| `text_residual_strength` | 0.0 | 0–1 | `s` above. |
+| `text_residual_blocks` | all | block spec | Blocks for text-residual amplification. |
+| `sigma_start`, `sigma_end` | 1.0, 0.5 | 0–1 | Inclusive sigma window. |
+| `sigma_schedule` | constant | | Strength shape inside the window. |
+| `stage_scope` | planner_only | all, planner_only, refinement_only, intermediate_only, planner_and_intermediate, final_only | Scale-Locked diffusion resolution roles. |
+| `refinement_strength_scale` | 1.0 | 0–4 | Strength multiplier in refinement passes. |
+| `block_selection` | all | block spec | Blocks and multipliers for the correction. |
+| `diagnostics` | false | | Accumulate statistics on the device and log them once per pass. |
+
+The widgets `expansive_retention` to `competition_strength` follow
+`diagnostics`, so workflows saved without them keep their widget slots and
+load with the neutral default 1.
+| `reference_conditioning` | | CONDITIONING | Needed for `provided_conditioning`. |
+| `concept_conditioning` | | CONDITIONING | Needed for `concept_strength > 0`. |
+
+Optional conditioning inputs must be one plain text-encoded entry (no masks,
+areas or other options) with the model's text feature width.
+
+The defaults are starting points. They are not tuned on real Krea 2
+checkpoints. A first sweep for `direct_semantic` is `strength` 0.25, 0.5 and
+1.0 at `correction_limit` 1.0, in the planner only.
+
+## Cost
+
+Per guided block (image tokens `N_i`, positive text tokens `N_t`, reference
+text tokens `N_r`):
+
+| Configuration | Attention work beyond native |
+|---|---|
+| `image_only`, `backend` | One image-over-image attention (`N_i x N_i`). |
+| `zero_conditioning` or `provided_conditioning`, `backend` | One image attention over [reference text | image], plus the reference text rows. |
+| any reference, `partitioned` | The native joint attention is replaced by one image-key partition shared by the baseline and all references, plus small text-key partitions (`N_i x N_t`, `N_i x N_r`). |
+| any reference, `partitioned_int8` | As `partitioned`, with the `N_i x N_i` image-key partition on Comfy Kitchen INT8 attention (the quadratic work of one native block on the INT8 route). |
+| rebalancing, `backend_key_bias` | Image and text queries in separate backend calls (positive and each used text reference); no extra image-key work beyond `backend`. |
+| reference unused in a block | Only its text rows advance (`N_r` queries over [reference text | image]; on square-only routes the full context). |
+| concept guidance | One reference text stream and its attention. |
+| text residual | One elementwise scale of the text rows. |
+
+Each reference text stream adds the per-block cost of `N_r` text tokens
+(attention rows, MLP), which is small next to the image stream. The
+correction itself is elementwise and processed in FP32 chunks of bounded size.
+Diagnostics, when enabled, accumulate on the device and are transferred once
+per pass. Evaluations outside the window and blocks with multiplier 0 run the
+native path.
+
+## Logging and diagnostics
+
+At the start of each pass the sampler logs the resolved configuration
+(`ASAG preset=... reference_mode=... ...`) and the attention backend. After
+each pass it logs:
+
+```
+native_forwards=.. nag_forwards=.. unguided_forwards=.. guided_attention_calls=..
+guided_sigma_range=[..] image_correction_calls=.. rebalanced_calls=..
+text_residual_calls=.. reference_propagations=.. reference_attention_calls=..
+extra_backend_attention_calls=.. partition_attention_calls=..
+quantized_partition_calls=..
+execution=backend|partitioned|partitioned_int8|key_bias routes=.. schedule_weight_range=[..]
+```
+
+`guided_attention_calls` counts intercepted native block attention calls (it
+must equal guided evaluations x blocks, or the run fails);
+`image_correction_calls` blocks whose image rows received a contrastive
+correction; `rebalanced_calls` blocks whose image rows were rebalanced;
+`reference_propagations` reference text streams advanced through a block;
+`extra_backend_attention_calls` and `partition_attention_calls` the attention
+kernel calls beyond the native ones; `quantized_partition_calls` the
+partition calls that used the INT8 image-key kernel.
+
+With `diagnostics` on (off by default), an additional line reports RMS values.
+Each value is averaged over its own population, which its name states:
+
+| Field | Population |
+|---|---|
+| `guided_tokens`, `baseline_rms` | image rows of every block that corrects or rebalances; the baseline is the rebalanced attention where rebalancing acts, else native attention |
+| `global_reference_rms`, `global_raw_contrast_rms` | blocks with the global contrast (before weights) |
+| `concept_raw_contrast_rms` | blocks with the concept contrast (before weights) |
+| `content_rms`, `competition_rms`, `content_competition_cosine` | decomposed contrasts only (unweighted components) |
+| `pooled_correction_rms`, `clip_fraction`, `mean_bound_factor`, `pre_bound_*` | blocks that inject a contrastive correction: the bounded FP32 sum of the global and concept corrections relative to the baseline, before the cast to the model dtype; it excludes the rebalancing displacement |
+| `native_attention_rms`, `rebalance_displacement_rms` | rebalanced rows whose native attention was measured (`partitioned`) |
+| `text_mass_native`, `text_mass_adjusted` | (token, head) samples of partitioned blocks |
+| `total_displacement_rms` | output minus native attention, over every guided row whose native attention is known: correction-only blocks (where it equals the correction) and measured rebalancing |
+
+`backend_key_bias` execution does not compute the native attention or the
+text mass; the line then names these quantities as unmeasured, with
+`unmeasured_fraction` (the share of guided elements affected), and reports no
+estimate for them. Diagnostics accumulate on the device (no per-block host
+synchronization), are transferred once per pass, add no attention
+evaluations, and change no output.
+
+## Compatibility
+
+- Shares the NAG runtime: the same stage and window logic, ModeExplorer
+  guidance contract and Spectrum regime contract. ModeExplorer and Spectrum
+  need no changes beyond the versions that support NAG.
+- Requires `cfg` 1.0. Attention patches that NAG rejects are rejected the
+  same way.
+- With `Sol-Krea2`: backend execution, one text reference
+  (`zero_conditioning` or `provided_conditioning`), no concept guidance, no
+  rebalancing or decomposition. `image_only` (the default preset's reference)
+  is rejected.
+- Model Sparse Attention (BlockSparseAttention) and multi-GPU work splitting
+  are rejected (see [Execution](#execution-and-backends)).
+- Batches are guided per row with one sigma weight; references are broadcast
+  to the batch.
+
+## Troubleshooting
+
+- *"nag_enabled and an enabled asag input are mutually exclusive"*: turn
+  `nag_enabled` off on the sampler.
+- *"provided_conditioning needs the reference_conditioning input"* /
+  *"concept_strength > 0 needs the concept_conditioning input"*: connect the
+  encoded prompt.
+- *"text_attention_gain != 1 needs execution=partitioned, backend_key_bias or
+  auto"*: rebalancing was combined with `execution = backend`.
+- *"content_strength/competition_strength other than 1 ..."*: the
+  decomposition needs a text reference and partition statistics.
+- *"... exceeds the supported effective strength"* / *"log-odds offset"*: a
+  composed coefficient of the named block is too large; lower the strength,
+  block multiplier or `refinement_strength_scale`.
+- *"cannot be combined with Model Sparse Attention"*: bypass the
+  BlockSparseAttention node.
+- *"partitioned execution is unavailable on ..."*: no fused log-sum-exp
+  kernel passed the self-check for that device and dtype; use
+  `execution = backend` and `text_attention_gain = 1`.
+- *"execution=partitioned_int8 is unavailable on ..."*: the reasons name the
+  missing piece: a Comfy Kitchen build without `int8_attention(...,
+  return_lse=True)`, no CUDA device, FP32 activations, or a failed quantized
+  qualification probe. Use `execution = partitioned` for exact partitions.
+- `nag_forwards=0` in the log: the window contains no evaluated sigma of the
+  passes in scope; widen the window or change `stage_scope`.
+- Over-saturated or blown-out results: lower `strength`, lower
+  `correction_limit`, or enable projection with `parallel_retention` below 1.
+
+## Relation to published methods
+
+- **NAG** (Normalized Attention Guidance) extrapolates positive attention
+  away from negative-prompt attention and bounds the L1 norm of the guided
+  attention. ASAG's `legacy_nag` normalization is that operator; ASAG
+  additionally allows other references and a bound on the correction alone.
+- **TACA** (temperature-adjusted cross-modal attention) rescales the
+  cross-modal attention logits of MM-DiT models with a timestep-dependent
+  temperature to counter the imbalance between image and text token counts.
+  ASAG's rebalancing adds a constant `log(g)` to the text-key logits of image
+  queries, computed exactly from partitions, with optional sigma and block
+  scheduling. It is related in intent and is not TACA (no temperature on all
+  cross-modal logits, no LoRA fine-tuning).
+- **APG** (Adaptive Projected Guidance) splits the CFG update into components
+  parallel and orthogonal to the conditional prediction, down-weights the
+  parallel one, and adds rescaling and reverse momentum. ASAG's projection
+  applies the parallel/orthogonal split to the attention correction relative
+  to baseline attention, before the bound, optionally with separate weights
+  for the expansive and contractive sides, and has no momentum.
+- The content/competition decomposition is an exact algebraic identity of the
+  partitioned joint attention; it is not taken from a published method.
+- The image-only reference is a Krea 2-specific construction: with text
+  positions sharing one attention over [text | image], removing the text keys
+  gives the exact reference whose contrast is the text contribution `p (T - I)`.
+
+## What is and is not verified
+
+Verified on CPU with the real ComfyUI Krea 2 model code and a small randomly
+initialized model:
+
+- Every operator against a dense block-by-block reference implementation
+  (maximum absolute error below 1e-5 in FP32), including the decomposition,
+  one-sided projection and key-bias rebalancing.
+- Route-aware layouts with stand-in backends: a square-only backend that
+  rejects unequal lengths (unguided-before-guided blocks, reference
+  continuation, unequal reference lengths, partitioned text rows), an
+  order-sensitive backend (no image-first contexts) and an additive key bias.
+- Rejection before sampling of BlockSparseAttention (both orders, both token
+  thresholds, also when applied after the native Apply node), Sol-Krea2
+  restrictions, ModeExplorer's Sol order check, and route resolution of the
+  Comfy Kitchen INT8 model attention selector.
+- LSE kernel qualification against non-finite, mis-shaped and wrongly
+  scaled kernels; invocation-local witnesses, including a run nested inside an
+  auxiliary scope.
+- Runtime ranges of every scalar setting (linked inputs included); a zero
+  baseline at the largest `correction_limit` stays finite.
+- Partition requirements from active consumers only (dormant decomposition,
+  residual-only stages).
+- Diagnostic populations, and unmeasured key-bias quantities.
+- Native Apply: patches added through `ModelPatcher` methods after Apply
+  (attention patch, input patch, replaced input patch, a second installation)
+  are rejected before the first model evaluation.
+- Partition recombination and rebalancing against dense attention with a
+  logit bias; image-only contrast equals `p (T - I)`.
+- `legacy_nag` preset bitwise equal to the NAG path (also at node level and
+  with diagnostics on); backend and partitioned execution agree.
+- Block, sigma and stage scheduling, FP32 window boundaries, batch
+  independence, interruption cleanup, repeatability, the native apply node,
+  and Spectrum forecasting with constant and ramped schedules.
+
+`partitioned_int8` (CPU, stand-in kernels): it is resolved only when
+requested. Its image-key kernel receives only image-over-image problems. An
+exact stand-in reproduces `partitioned` bitwise. An INT8-like stand-in
+(per-row INT8 Q/K/V, 8-bit probabilities) stays within 0.2% of the output
+scale on the native transformer. A missing kernel is an error. The quantized
+qualification accepts exact and INT8-like kernels, and rejects:
+- base-2 or anchor-shifted LSE;
+- wrong shapes;
+- non-finite values;
+- inaccurate outputs;
+- biased partitions.
+
+The sign and ratio bounds above are checked numerically.
+
+Not verified: image quality on real Krea 2 checkpoints; any GPU execution;
+and the performance or memory use of the partitioned, `partitioned_int8` and
+key-bias paths relative to the selected backends. In particular, these tests
+do not run:
+- the CUDA flash and memory-efficient kernels, which are guarded by the
+  one-time FP64 self-check;
+- Comfy Kitchen INT8 key-bias execution and its prepared-mask path;
+- Comfy Kitchen INT8 attention with `return_lse`.
