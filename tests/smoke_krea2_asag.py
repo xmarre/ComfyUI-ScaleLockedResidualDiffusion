@@ -281,6 +281,66 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         b_, _ = run(settings_for(execution="partitioned", **kwargs))
         assert float((a - b_).abs().max()) <= 2e-5 * float(a.abs().max()), kwargs
 
+    # partitioned_int8: only the image-key partition changes kernel. Stand-ins
+    # replace Comfy Kitchen (no CUDA here): (1) the exact CPU kernel under
+    # another name must reproduce partitioned bitwise and see only square
+    # image x image problems; (2) an INT8-like kernel (per-row INT8 Q/K/V,
+    # u8 probabilities) stays close to partitioned; (3) without a qualified
+    # INT8 kernel the explicit mode is an error, never a silent fallback.
+    exact_kernel = ops.lse_kernel(x.device, x.dtype, inner.blocks[0].attn.headdim)[0]
+    image_tokens_now = (x.shape[-2] // inner.patch) * (x.shape[-1] // inner.patch)
+    seen = []
+
+    def spy(q, k, v, scale):
+        seen.append((q.shape[2], k.shape[2]))
+        return exact_kernel.function(q, k, v, scale)
+
+    def quantize_rows(t):
+        step = t.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127.0
+        return (t / step).round().clamp(-127, 127) * step
+
+    def int8_like(q, k, v, scale):
+        logits = torch.matmul(quantize_rows(q.float()), quantize_rows(k.float()).transpose(-1, -2)) * scale
+        m = logits.amax(-1, keepdim=True)
+        probs = ((logits - m).exp() * 255.0).round() / 255.0
+        d = probs.sum(-1)
+        vq = quantize_rows(v.float().transpose(-1, -2)).transpose(-1, -2)
+        return (torch.matmul(probs, vq) / d.unsqueeze(-1)).to(q.dtype), d.log() + m.squeeze(-1)
+
+    int8_cases = (dict(reference_mode="zero_conditioning", strength=1.5, content_strength=0.5,
+                       competition_strength=2.0, text_attention_gain=1.3),
+                  dict(reference_mode="provided_conditioning", strength=0.8, reference=provided, concept=concept,
+                       concept_strength=0.6, competition_strength=1.5, projection_enabled=True,
+                       parallel_retention=0.4),
+                  dict(reference_mode="image_only", strength=2.0, correction_limit=0.5))
+    original_int8_kernel = ops.int8_lse_kernel
+    try:
+        for kwargs in int8_cases:
+            reference_out, _ = run(settings_for(execution="partitioned", **kwargs))
+            ops.int8_lse_kernel = lambda *a: (ops.LSEKernel("spy_exact", spy), ())
+            seen.clear()
+            same, owner = run(settings_for(execution="partitioned_int8", **kwargs))
+            assert torch.equal(same, reference_out), kwargs
+            s = owner.stats
+            assert s.executions == ("partitioned_int8",) and s.quantized_partition_calls == blocks, s
+            assert seen and all(lq == lk == image_tokens_now for lq, lk in seen), seen
+            ops.int8_lse_kernel = lambda *a: (ops.LSEKernel("int8_like", int8_like), ())
+            approx, _ = run(settings_for(execution="partitioned_int8", **kwargs))
+            scale = float(reference_out.abs().max())
+            deviation = float((approx - reference_out).abs().max())
+            effect = float((reference_out - native).abs().max())
+            assert 0.0 < deviation <= 0.05 * scale and deviation < effect, (kwargs, deviation, effect, scale)
+            results.setdefault("partitioned_int8_like_rel_max_dev", []).append(deviation / scale)
+        ops.int8_lse_kernel = lambda *a: (None, ("stand-in: no LSE-capable Comfy Kitchen",))
+        try:
+            run(settings_for(execution="partitioned_int8", **int8_cases[0]))
+        except nag.Krea2NAGUnsupported as exc:
+            assert "partitioned_int8 is unavailable" in str(exc) and "stand-in" in str(exc), exc
+        else:
+            raise AssertionError("partitioned_int8 ran without a qualified INT8 kernel")
+    finally:
+        ops.int8_lse_kernel = original_int8_kernel
+
     # legacy_nag preset == legacy NAG with a ConditioningZeroOut negative, bitwise.
     for phi, tau, alpha in ((2.0, 3.0, 0.25), (6.0, 1.2, 1.0)):
         legacy_settings = nag.NAGSettings(scale=phi, tau=tau, alpha=alpha)

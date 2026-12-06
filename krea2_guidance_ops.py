@@ -19,6 +19,7 @@ Arithmetic is FP32 in bounded token chunks.
 """
 from __future__ import annotations
 
+import inspect
 import math
 import struct
 from dataclasses import dataclass
@@ -360,6 +361,180 @@ def attention_lse(kernel: LSEKernel, q, k, v, scale=None):
     if lse.dtype != torch.float32:
         lse = lse.float()
     return out, lse
+
+
+# ---------------------------------------------------------------------------
+# Quantized image-key partition: Comfy Kitchen INT8 attention with LSE
+# ---------------------------------------------------------------------------
+# Qualification contract of a quantized partition kernel. It is separate from
+# the exact-kernel probe (``_self_check``), whose tolerances are unchanged: a
+# quantized kernel computes logits from INT8 operands, so its LSE and output
+# carry quantization error by design. The bounds cover what partitioned
+# guidance consumes: the LSE (cross-partition weights and text masses, max
+# absolute error in nats), the output (relative RMS error, the bound Comfy
+# Kitchen's own tests use against SDPA), the exact recombination of two
+# quantized partitions, and the text mass of two near-equal partitions.
+INT8_LSE_TOLERANCE = 0.05
+INT8_OUTPUT_NRMSE = 0.03
+INT8_MASS_TOLERANCE = 0.02
+
+_INT8_CACHE: dict = {}
+
+
+def _kitchen_int8_provider():
+    """``(int8_attention, is_available)`` of an LSE-capable Comfy Kitchen, or ``(None, reason)``."""
+    try:
+        import comfy_kitchen
+    except Exception as exc:  # not installed, or a broken build
+        return None, f"comfy_kitchen is not importable ({type(exc).__name__}: {exc})"
+    function = getattr(comfy_kitchen, "int8_attention", None)
+    if function is None:
+        return None, "comfy_kitchen has no int8_attention"
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "return_lse" not in parameters:
+        return None, ("comfy_kitchen.int8_attention has no return_lse option; this Comfy Kitchen build "
+                      "predates INT8 attention log-sum-exp output")
+    return (function, getattr(comfy_kitchen, "int8_attention_is_available", None)), None
+
+
+def _int8_lse_function(function):
+    def run(q, k, v, scale):
+        return function(q, k, v, scale=scale, return_lse=True)
+    return run
+
+
+def _nrmse(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    error = (actual.double() - expected).square().mean().sqrt()
+    return float(error / expected.square().mean().sqrt().clamp_min(1e-30))
+
+
+def _int8_probe_cases(device, dtype, head_dim: int):
+    """Named qualification problems ``(name, q, k, v)`` for a quantized kernel.
+
+    Shapes are small but cross the kernel's internal routes: a short strided
+    key partition (Krea 2 joint-sequence slices), a long key partition with
+    unequal query length, and keys with a large common component (the case in
+    which Comfy Kitchen subtracts an anchor key, shifting its raw LSE by tens
+    of nats when the shift is not restored).
+    """
+    g = torch.Generator(device="cpu").manual_seed(4321)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=g)
+
+    joint = rand(2, 400, 3, 2, head_dim).to(device=device, dtype=dtype)
+    q, k, v = (joint[:, :, i].transpose(1, 2) for i in range(3))
+    yield "strided short keys", q[:, :, 90:], k[:, :, 13:90], v[:, :, 13:90]
+    q, k, v = (rand(1, 2, length, head_dim).to(device=device, dtype=dtype) for length in (130, 1100, 1100))
+    yield "long keys", q, k, v
+    common = rand(1, 2, 1, head_dim)
+    common = common * (40.0 / common.square().mean(-1, keepdim=True).sqrt())
+    k = (rand(1, 2, 600, head_dim) + common).to(device=device, dtype=dtype)
+    yield "large common key component", q, k, v[:, :, :600]
+
+
+def _reference(q, k, v, scale):
+    logits = torch.matmul(q.double().cpu(), k.double().cpu().transpose(-1, -2)) * scale
+    return torch.matmul(torch.softmax(logits, dim=-1), v.double().cpu()), torch.logsumexp(logits, dim=-1)
+
+
+def _run_checked(kernel: LSEKernel, q, k, v, scale):
+    out, lse = kernel.function(q, k, v, scale)
+    problem = check_lse_result(out, lse, q, k, v)
+    if problem is not None:
+        raise ValueError(problem)
+    out64, lse64 = out.detach().double().cpu(), lse.detach().double().cpu()
+    if not bool(torch.isfinite(out64).all()) or not bool(torch.isfinite(lse64).all()):
+        raise ValueError("non-finite attention output or LSE")
+    return out64, lse64
+
+
+def _self_check_int8(kernel: LSEKernel, device, dtype, head_dim: int) -> Optional[str]:
+    """Qualify a quantized LSE kernel against FP64 under the INT8 contract above.
+
+    Every probe must satisfy the structural contract, produce finite values
+    and meet the LSE and output bounds. A two-partition probe then splits a
+    key set into near-equal halves and requires the LSE-weighted combination
+    of the quantized partitions to match FP64 joint attention, and the
+    partition mass ``sigmoid(lse_a - lse_b)`` to match FP64. A pass
+    establishes these conventions and accuracy on small problems only; it is
+    not a production-length, speed or image-quality qualification.
+    """
+    scale = head_dim ** -0.5
+    try:
+        for name, q, k, v in _int8_probe_cases(device, dtype, head_dim):
+            out, lse = _run_checked(kernel, q, k, v, scale)
+            ref_out, ref_lse = _reference(q, k, v, scale)
+            lse_error = float((lse - ref_lse).abs().max())
+            out_error = _nrmse(out, ref_out)
+            if not lse_error <= INT8_LSE_TOLERANCE:
+                return f"{name}: LSE error {lse_error:.3g} exceeds {INT8_LSE_TOLERANCE}"
+            if not out_error <= INT8_OUTPUT_NRMSE:
+                return f"{name}: output relative RMS error {out_error:.3g} exceeds {INT8_OUTPUT_NRMSE}"
+        g = torch.Generator(device="cpu").manual_seed(8765)
+        q, k, v = (torch.randn(1, 2, n, head_dim, generator=g).to(device=device, dtype=dtype)
+                   for n in (130, 700, 700))
+        halves = ((0, 350), (350, 700))
+        parts = [_run_checked(kernel, q, k[:, :, a:b], v[:, :, a:b], scale) for a, b in halves]
+        lses = torch.stack([lse for _, lse in parts])
+        total = torch.logsumexp(lses, dim=0)
+        merged = sum(out * (lse - total).exp().unsqueeze(-1) for out, lse in parts)
+        ref_out, ref_lse = _reference(q, k, v, scale)
+        ref_parts = [_reference(q, k[:, :, a:b], v[:, :, a:b], scale)[1] for a, b in halves]
+        merge_error = _nrmse(merged, ref_out)
+        total_error = float((total - ref_lse).abs().max())
+        mass_error = float((torch.sigmoid(lses[0] - lses[1])
+                            - torch.sigmoid(ref_parts[0] - ref_parts[1])).abs().max())
+        if not merge_error <= INT8_OUTPUT_NRMSE:
+            return f"partition recombination: relative RMS error {merge_error:.3g} exceeds {INT8_OUTPUT_NRMSE}"
+        if not total_error <= INT8_LSE_TOLERANCE:
+            return f"partition recombination: LSE error {total_error:.3g} exceeds {INT8_LSE_TOLERANCE}"
+        if not mass_error <= INT8_MASS_TOLERANCE:
+            return f"near-equal partition mass error {mass_error:.3g} exceeds {INT8_MASS_TOLERANCE}"
+    except Exception as exc:  # unsupported build/device, or a broken contract
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def int8_lse_kernel(device: torch.device, dtype: torch.dtype, head_dim: int, provider=None):
+    """Return ``(kernel, failures)``: Comfy Kitchen INT8 attention with LSE, if qualified.
+
+    ``provider`` replaces the Comfy Kitchen lookup (tests); it returns
+    ``((int8_attention, is_available), None)`` or ``(None, reason)``. The
+    default lookup's qualification (``_self_check_int8``) is cached per
+    (device, dtype, head_dim) for the process.
+    """
+    key = (device.type, device.index, dtype, head_dim)
+    if provider is None and key in _INT8_CACHE:
+        return _INT8_CACHE[key]
+    failures = []
+    found = None
+    if device.type != "cuda":
+        failures.append(f"Comfy Kitchen INT8 attention needs a CUDA device, not {device.type}")
+    elif dtype not in (torch.float16, torch.bfloat16):
+        failures.append(f"Comfy Kitchen INT8 partitions are qualified for FP16/BF16 inputs, not {dtype}")
+    else:
+        resolved, reason = (provider or _kitchen_int8_provider)()
+        if resolved is None:
+            failures.append(reason)
+        else:
+            function, available = resolved
+            if available is not None and not available(device):
+                failures.append(f"Comfy Kitchen INT8 attention is unavailable on {device}")
+            else:
+                kernel = LSEKernel("comfy_kitchen_int8_lse", _int8_lse_function(function))
+                problem = _self_check_int8(kernel, device, dtype, head_dim)
+                if problem is None:
+                    found = kernel
+                else:
+                    failures.append(f"{kernel.name}: {problem}")
+    result = (found, tuple(failures))
+    if provider is None:
+        _INT8_CACHE[key] = result
+    return result
 
 
 def combine_partitions(parts: Sequence, out_dtype=None):

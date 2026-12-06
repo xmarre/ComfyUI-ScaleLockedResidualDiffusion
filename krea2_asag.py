@@ -50,7 +50,10 @@ except ImportError:  # loaded as a standalone module (tests)
 REFERENCE_MODES = ("zero_conditioning", "image_only", "provided_conditioning")
 # backend_key_bias: rebalancing through the block's own attention backend with
 # a compact additive text-key bias (qualified only for Comfy Kitchen INT8).
-EXECUTIONS = ("auto", "backend", "partitioned", "backend_key_bias")
+# partitioned_int8: partitioned execution whose image-key partition (the only
+# partition quadratic in image tokens) uses Comfy Kitchen INT8 attention with
+# log-sum-exp output; every text-key partition stays on the exact kernel.
+EXECUTIONS = ("auto", "backend", "partitioned", "backend_key_bias", "partitioned_int8")
 PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_semantic", "matched_prompt",
            "advanced")
 
@@ -172,7 +175,7 @@ class ASAGConfig:
             raise ASAGUnsupported("concept_strength > 0 needs the concept_conditioning input")
         if self.execution == "backend" and self.rebalances:
             raise ASAGUnsupported(
-                "text_attention_gain != 1 needs execution=partitioned, backend_key_bias or auto (exact "
+                "text_attention_gain != 1 needs execution=partitioned, partitioned_int8, backend_key_bias or auto (exact "
                 "rebalancing needs partition statistics or an additive text-key bias)"
             )
         if self.decomposes:
@@ -185,7 +188,7 @@ class ASAGConfig:
             if self.decomposition_active and self.execution in ("backend", "backend_key_bias"):
                 raise ASAGUnsupported(
                     "content_strength/competition_strength other than 1 need partition statistics: use "
-                    "execution=partitioned or auto"
+                    "execution=partitioned, partitioned_int8 or auto"
                 )
 
     # -- derived -------------------------------------------------------------

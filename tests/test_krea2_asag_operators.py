@@ -217,11 +217,11 @@ def test_dormant_features_neither_qualify_kernels_nor_substitute_backends(monkey
     dev, dt = torch.device("cpu"), torch.float32
     # Residual-only with explicit partitioned execution: no kernel, backend route kept.
     residual = asag.ASAGConfig(strength=0.0, text_residual_strength=0.3, execution="partitioned")
-    assert nag._resolve_execution(_execution_owner(residual), (dense,) * 3, dev, dt) == ("backend", None)
+    assert nag._resolve_execution(_execution_owner(residual), (dense,) * 3, dev, dt) == ("backend", None, None)
     # image_only + annihilated concept decomposition on a quantized route: backend, no qualification.
     dormant = asag.ASAGConfig(concept_strength=1.0, concept=torch.zeros(1, 2, 8), content_strength=0.0,
                               competition_strength=0.0)
-    assert nag._resolve_execution(_execution_owner(dormant), (kitchen,) * 3, dev, dt) == ("backend", None)
+    assert nag._resolve_execution(_execution_owner(dormant), (kitchen,) * 3, dev, dt) == ("backend", None, None)
     assert calls == []
     # An active consumer qualifies a kernel, and its absence is an error.
     active = asag.ASAGConfig(reference_mode="zero_conditioning", content_strength=0.5)

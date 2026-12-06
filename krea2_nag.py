@@ -287,6 +287,7 @@ class NAGStats:
     reference_attention_calls: int = 0   # reference contexts evaluated for a correction
     backend_attention_calls: int = 0     # backend dispatches beyond the positive context
     partition_attention_calls: int = 0   # fused log-sum-exp partition kernel calls
+    quantized_partition_calls: int = 0   # of which INT8 image-key partitions (partitioned_int8)
     weight_min: Optional[float] = None
     weight_max: Optional[float] = None
     executions: tuple = ()
@@ -931,6 +932,7 @@ class Krea2NAG:
                      f" reference_attention_calls={s.reference_attention_calls}"
                      f" extra_backend_attention_calls={s.backend_attention_calls}"
                      f" partition_attention_calls={s.partition_attention_calls}"
+                     f" quantized_partition_calls={s.quantized_partition_calls}"
                      f" execution={'+'.join(s.executions) or 'none'}"
                      f" routes={' | '.join(s.routes) or 'none'}{weights}")
         return text
@@ -1094,7 +1096,7 @@ class _PostInput:
             raise Krea2NAGUnsupported("Krea 2 ASAG attention override changed to an unverified dispatcher")
         routes = block_routes(owner.inner, previous)
         _check_sol_plan(owner.asag, owner.plan, routes, owner.references)
-        execution, kernel = _resolve_execution(owner, routes, txt.device, txt.dtype)
+        execution, kernel, image_kernel = _resolve_execution(owner, routes, txt.device, txt.dtype)
         stats.note_execution(execution)
         if describe_routes(routes) not in stats.routes:
             stats.routes = stats.routes + (describe_routes(routes),)
@@ -1107,7 +1109,7 @@ class _PostInput:
             start += int(text.shape[1])
         call = _Call(owner, txt.shape[1], img.shape[1], sum(r[2] for r in rows),
                      streams=tuple(rows), weight=weight, schedule=schedule, execution=execution,
-                     kernel=kernel, routes=routes)
+                     kernel=kernel, image_kernel=image_kernel, routes=routes)
         options["optimized_attention_override"] = _AttentionOverride(call, previous)
         out = dict(data)
         if streams:
@@ -1152,12 +1154,16 @@ def _diag_contrast(diag, kind, raw, reference) -> None:
 
 
 def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
-    """('backend' | 'partitioned' | 'key_bias', kernel) for an ASAG evaluation.
+    """(execution, kernel, image_kernel) for an ASAG evaluation.
 
-    ``auto`` keeps the effective routes (backend execution) unless the plan
-    needs partition statistics, or every block's route is exact dense PyTorch
-    attention, which partitioned kernels reproduce. Mixed routes keep their
-    backends. Every choice and every change of backend is logged once.
+    execution is 'backend', 'partitioned', 'partitioned_int8' or 'key_bias'.
+    ``kernel`` is the exact partition kernel; ``image_kernel`` computes the
+    image-key partition (the same exact kernel, or Comfy Kitchen INT8 with
+    LSE for ``partitioned_int8``). ``auto`` keeps the effective routes
+    (backend execution) unless the plan needs partition statistics, or every
+    block's route is exact dense PyTorch attention, which partitioned kernels
+    reproduce; it never selects the quantized partition. Mixed routes keep
+    their backends. Every choice and every change of backend is logged once.
     """
     cfg = owner.asag
     plan = owner.plan
@@ -1165,7 +1171,7 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
     if cfg.execution == "backend" or not plan.changes_image_rows:
         # No block of this stage changes image rows (e.g. text residual only):
         # nothing would consume partition statistics or a key bias.
-        return "backend", None
+        return "backend", None, None
     if cfg.execution == "backend_key_bias":
         unsupported = sorted({r.name for b, r in enumerate(routes)
                               if plan.rebalance[b] and not (r.key_bias and r.rectangular)})
@@ -1177,12 +1183,13 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
         _log_once(owner, ("key_bias", label),
                   "Krea 2 ASAG backend_key_bias execution: %s; rebalanced image queries add log(gain) to "
                   "text-key logits through that backend", label)
-        return "key_bias", None
+        return "key_bias", None, None
     need = plan.needs_partitions
     if cfg.execution == "auto" and not need and not all(r.exact_dense for r in routes):
         _log_once(owner, ("auto", label),
                   "Krea 2 ASAG execution=auto keeps the selected attention route (%s): backend execution", label)
-        return "backend", None
+        return "backend", None, None
+    quantized = cfg.execution == "partitioned_int8"
     sparse = sorted({r.name for r in routes if r.kind == "sol_krea2"})
     if sparse:
         failures = ("the active attention override (Sol-Krea2) is a sparse approximation without "
@@ -1191,18 +1198,32 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
     else:
         head_dim = owner.inner.blocks[0].attn.headdim
         kernel, failures = ops.lse_kernel(device, dtype, head_dim)
+    image_kernel = kernel
+    if kernel is not None and quantized:
+        image_kernel, int8_failures = ops.int8_lse_kernel(device, dtype, head_dim)
+        if image_kernel is None:
+            raise Krea2NAGUnsupported(
+                "Krea 2 ASAG execution=partitioned_int8 is unavailable on %s %s (%s). It needs a Comfy Kitchen "
+                "build whose int8_attention accepts return_lse=True on a supported CUDA GPU; use "
+                "execution=partitioned for exact partitions" % (device, dtype, "; ".join(int8_failures))
+            )
+        _log_once(owner, ("partitioned_int8", str(device), str(dtype)),
+                  "Krea 2 ASAG partitioned_int8 execution: image-key partitions use %s on %s %s (qualified "
+                  "against FP64: LSE error <= %g nats, output relative RMS error <= %g); text-key partitions "
+                  "and reference rows use %s", image_kernel.name, device, dtype, ops.INT8_LSE_TOLERANCE,
+                  ops.INT8_OUTPUT_NRMSE, kernel.name)
     if kernel is not None:
         square = sorted({r.name for r in routes if not r.rectangular})
         _log_once(owner, ("partitioned", kernel.name, str(device), str(dtype), label),
                   "Krea 2 ASAG partitioned execution (%s): guided blocks compute image-row attention with "
                   "%s on %s %s (exact log-sum-exp recombination); selected route: %s; positive text rows: %s",
-                  "required by the operator" if need else ("requested" if cfg.execution == "partitioned"
+                  "required by the operator" if need else ("requested" if cfg.execution != "auto"
                                                            else "auto, dense PyTorch route"),
                   kernel.name, device, dtype, label,
                   ("partition kernel (square-only route: " + ", ".join(square) + ")") if square
                   else "selected route")
-        return "partitioned", kernel
-    if cfg.execution == "partitioned" or need:
+        return ("partitioned_int8" if quantized else "partitioned"), kernel, image_kernel
+    if cfg.execution in ("partitioned", "partitioned_int8") or need:
         raise Krea2NAGUnsupported(
             "Krea 2 ASAG partitioned execution is unavailable on %s %s (%s); use execution=backend with "
             "text_attention_gain=1 and neutral content/competition weights"
@@ -1211,7 +1232,7 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
     _log_once(owner, ("fallback", str(device), str(dtype)),
               "Krea 2 ASAG execution=auto: no qualified partition kernel on %s %s (%s); backend execution (%s)",
               device, dtype, "; ".join(failures), label)
-    return "backend", None
+    return "backend", None, None
 
 
 def _log_once(owner, key, message, *args):
@@ -1233,6 +1254,7 @@ class _Call:
     schedule: float = 1.0     # sigma-schedule weight
     execution: Optional[str] = None
     kernel: Any = None
+    image_kernel: Any = None  # image-key partition kernel (INT8 for partitioned_int8)
     routes: tuple = ()
 
     @property
@@ -1387,7 +1409,7 @@ class _AttentionOverride:
         log_gain = cfg.log_gain * w if plan.rebalance[block] else 0.0
         corrects = global_coef > 0.0 or concept_coef > 0.0
         residual = call.schedule * plan.residual[block]
-        if call.execution == "partitioned" and (corrects or log_gain):
+        if call.execution in ("partitioned", "partitioned_int8") and (corrects or log_gain):
             out = self._asag_partitioned(func, q, k, v, heads, options, common, block, route,
                                          global_coef, concept_coef, log_gain)
         else:
@@ -1616,9 +1638,14 @@ class _AttentionOverride:
         scale = common.get("scale")
         p, i = call.positive_tokens, call.image_tokens
         qi, ki, vi = q[:, :, p:p + i], k[:, :, p:p + i], v[:, :, p:p + i]
-        image, lse_image = ops.attention_lse(kernel, qi, ki, vi, scale)
+        # The image-key partition is the only one quadratic in image tokens;
+        # partitioned_int8 computes it with the quantized kernel. Every
+        # text-key partition below stays exact, so sign(p - q) is unaffected.
+        image, lse_image = ops.attention_lse(call.image_kernel or kernel, qi, ki, vi, scale)
         text, lse_text = ops.attention_lse(kernel, qi, k[:, :, :p], v[:, :, :p], scale)
         stats.partition_attention_calls += 2
+        if call.image_kernel is not None and call.image_kernel is not kernel:
+            stats.quantized_partition_calls += 1
         b, h, _, d = image.shape
         if route.rectangular:
             # Positive text rows keep the block's own route (text queries only).
@@ -1828,10 +1855,10 @@ def _check_asag_routes(cfg, plans, routes, references) -> None:
                     "execution=backend_key_bias needs a backend that accepts a compact additive text-key bias "
                     "(Comfy Kitchen INT8) on every rebalanced block; this model uses " + ", ".join(unsupported)
                 )
-    if (cfg.execution == "partitioned" and any(p.changes_image_rows for p in plans)
+    if (cfg.execution in ("partitioned", "partitioned_int8") and any(p.changes_image_rows for p in plans)
             and any(r.kind == "sol_krea2" for r in routes)):
         raise Krea2NAGUnsupported(
-            "Krea 2 ASAG execution=partitioned is unavailable with the Sol-Krea2 sparse attention override "
+            f"Krea 2 ASAG execution={cfg.execution} is unavailable with the Sol-Krea2 sparse attention override "
             "(no partition statistics); use execution=backend or auto"
         )
 

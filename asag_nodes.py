@@ -74,7 +74,7 @@ class Krea2ASAGSettings:
                 "text_attention_gain": ("FLOAT", {"default": 1.0, "min": 0.05, "max": 20.0, "step": 0.05,
                     "tooltip": "Multiplies the odds of an image query attending to text: adds log(gain) to every "
                                "image-to-text logit, p' = g p / (1 - p + g p). 1 is native. Needs partitioned "
-                               "execution (exact, PyTorch kernels) or backend_key_bias (Comfy Kitchen INT8). "
+                               "execution (exact, PyTorch kernels; or partitioned_int8) or backend_key_bias (Comfy Kitchen INT8). "
                                "Applies to the positive context and to text references."}),
                 "execution": (list(krea2_asag.EXECUTIONS), {"default": "auto",
                     "tooltip": "backend: every attention context through each block's own attention route "
@@ -85,7 +85,12 @@ class Krea2ASAGSettings:
                                "backend_key_bias: text_attention_gain through the block's route as an additive "
                                "text-key bias (Comfy Kitchen INT8 only; not bitwise equal to partitioned). auto: "
                                "keeps the selected route (backend) unless the operator needs partition statistics "
-                               "or every block uses dense PyTorch attention."}),
+                               "or every block uses dense PyTorch attention; it never selects partitioned_int8. "
+                               "partitioned_int8: partitioned, but the image-key partition (the only one whose "
+                               "cost grows with the square of the image size) uses Comfy Kitchen INT8 attention "
+                               "with log-sum-exp output; text-key partitions stay exact. Needs a Comfy Kitchen "
+                               "build with int8_attention(return_lse=True) on a CUDA GPU, qualified at first use; "
+                               "quantization error, not bitwise equal to partitioned."}),
                 "projection_enabled": ("BOOLEAN", {"default": False,
                     "tooltip": "Split the correction into components parallel and orthogonal to the native "
                                "attention vector of each token before the bound."}),
