@@ -760,6 +760,29 @@ default (`nag_enabled`); saved workflows are unchanged.
 See [Krea 2 NAG](docs/krea2-nag.md) for the equations, parameters, costs,
 compatibility matrix and how to verify that NAG and forecasting are active.
 
+### Adaptive Semantic Attention Guidance (ASAG)
+
+**Krea 2 ASAG Settings (Scale-Locked)** connects to the sampler's optional
+`asag` input (with `nag_enabled` off) and generalizes NAG inside the same
+native blocks:
+
+- References: the image's attention to itself (`image_only`, whose contrast is
+  exactly the prompt's contribution to each image token), a zero text context,
+  or any encoded prompt; optional concept contrast.
+- Bounds on the correction alone (`correction_l1`, `correction_l2`), the
+  legacy NAG bound, or none; `correction_limit` is separate from `strength`.
+- Exact text-attention odds rebalancing (`text_attention_gain`) from
+  partitioned attention with log-sum-exp recombination; no dense matrices.
+- Optional parallel/orthogonal projection of the correction, optional
+  text-stream residual amplification.
+- Block, sigma and stage scheduling. Presets `legacy_nag` (bitwise equal to
+  NAG with a zero negative), `direct_semantic` (default), `semantic_rebalance`,
+  `projected_semantic` and `advanced` resolve to explicit, logged parameters.
+- **Krea 2 ASAG Apply (Native Sampling)** patches a model for stock samplers.
+
+Off by default; existing workflows are unchanged. See
+[Krea 2 ASAG](docs/krea2-asag.md).
+
 ## Resolution Selector (Uncapped)
 
 `Resolution Selector (Uncapped)` (category `utilities`) behaves like ComfyUI's
@@ -937,4 +960,8 @@ What is not implemented yet:
 - `spectral_progressive.py` - spectral noise expansion, time alignment, transition scheduling and spectrum calibration
 - `latent_upscale.py` - completed-latent enlargement backends (`interpolate`, `sesqui_wan21`)
 - `third_party/sesqui_lsr/` - vendored SesquiLSR architecture, Wan 2.1 weights, MIT license and provenance notice
+- `krea2_nag.py` - Krea 2 NAG/ASAG runtime inside the native transformer blocks
+- `krea2_asag.py` - ASAG configuration and presets
+- `krea2_guidance_ops.py` - ASAG operators, scheduling and partitioned attention
+- `asag_nodes.py` - ASAG settings and native-sampling nodes
 - `slrd_core.py` - algorithm core, nested noise, latent resizing, residual locking, trajectory helpers

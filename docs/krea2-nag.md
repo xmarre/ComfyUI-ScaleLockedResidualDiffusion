@@ -111,6 +111,20 @@ pre-checked. After sampling, every pass in scope whose evaluated sigmas all
 missed the window is logged, and a run in which NAG guided no evaluation at
 all fails.
 
+Window membership is decided in FP32, the precision in which Krea 2 carries
+sigmas: `sigma_end <= sigma <= sigma_start` after rounding all three to
+float32. Widget values are double precision and often carry decimal
+round-off (for example `0.5000000000000001` for 0.5), whereas the evaluated
+sigma is the float32 value 0.5. An earlier comparison in double precision
+excluded such an evaluation even though the window was meant to include it.
+
+Behavior change: a window edge that equals an evaluated sigma up to that
+round-off now includes the evaluation. With `planner_final_img2img`, a window
+ending at the img2img start sigma (for example both 0.5) now also guides the
+first evaluation of each refinement pass when the scope includes refinement.
+To guide only the planner, set `nag_stage_scope` to `planner_only` instead of
+relying on the window edge.
+
 ## Implementation
 
 NAG uses the native ComfyUI Krea 2 model; no transformer code is copied and no
