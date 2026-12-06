@@ -58,11 +58,23 @@ def dense_reference(torch, inner, x, timesteps, positive, refs, cfg, weight=1.0)
     def heads_last(t):
         return rearrange(t, "B H L D -> B L (H D)")
 
+    def lse(q, keys):
+        return torch.logsumexp(torch.matmul(q, keys.transpose(-1, -2)) * q.shape[-1] ** -0.5, -1)
+
+    def split(q, kt, vt, ki, vi, lg):
+        """(I, T, rebalanced text mass) per head."""
+        mass = torch.sigmoid(lse(q, kt) - lse(q, ki) + lg).unsqueeze(-1)
+        return attend(q, ki, vi), attend(q, kt, vt), mass
+
+    decompose = cfg.content_strength != 1.0 or cfg.competition_strength != 1.0
+
     def bound(B, C):
         if cfg.projection_enabled:
             coef = (C * B).sum(-1, keepdim=True) / (B * B).sum(-1, keepdim=True)
             par = coef * B
-            C = cfg.orthogonal_retention * (C - par) + cfg.parallel_retention * par
+            side = torch.where(coef > 0, torch.full_like(coef, cfg.expansive_retention),
+                               torch.full_like(coef, cfg.contractive_retention))
+            C = cfg.orthogonal_retention * (C - par) + cfg.parallel_retention * side * par
         if cfg.normalization == "none":
             return B + C
         if cfg.normalization == "legacy_nag":
@@ -102,6 +114,7 @@ def dense_reference(torch, inner, x, timesteps, positive, refs, cfg, weight=1.0)
             return bias
 
         B = heads_last(attend(qi, kp, vp, text_bias(p)))
+        I_, T_, mass_p = split(qi, kp[:, :, :p], vp[:, :, :p], ki, vi, log_gain)
         text_rows = heads_last(attend(qp[:, :, :p], kp, vp))
         new_streams, refs_out = {}, {}
         for kind, rt in streams.items():
@@ -110,6 +123,12 @@ def dense_reference(torch, inner, x, timesteps, positive, refs, cfg, weight=1.0)
             qr, kr, vr, gr = project(attn, (1 + prescale) * block.prenorm(rt) + preshift, rfreqs)
             keys, values = torch.cat((kr, ki), 2), torch.cat((vr, vi), 2)
             refs_out[kind] = heads_last(attend(qi, keys, values, text_bias(n)))
+            if decompose:
+                _, R_, mass_q = split(qi, kr, vr, ki, vi, log_gain)
+                content = (mass_p + mass_q) / 2 * (T_ - R_)
+                competition = (mass_p - mass_q) * ((T_ + R_) / 2 - I_)
+                refs_out[kind] = B - heads_last(cfg.content_strength * content
+                                                + cfg.competition_strength * competition)
             rows = heads_last(attend(qr, keys, values))
             rt = rt + pregate * attn.wo((rows * torch.sigmoid(gr.double())).float())
             rt = rt + postgate * block.mlp((1 + postscale) * block.postnorm(rt) + postshift)
@@ -140,6 +159,7 @@ def parse(spec, blocks):
 
 
 OPS = None
+_MISSING = object()
 
 
 def transformer_checks(torch, comfy, base, model, nag, asag):
@@ -198,15 +218,33 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
                                                      reference=provided, concept=concept, concept_strength=0.5,
                                                      text_attention_gain=0.6, execution="partitioned",
                                                      block_selection="1"),
+        "zero_content_only_auto": dict(reference_mode="zero_conditioning", strength=1.5, content_strength=1.0,
+                                       competition_strength=0.0, execution="auto"),
+        "zero_competition_only": dict(reference_mode="zero_conditioning", strength=1.5, content_strength=0.0,
+                                      competition_strength=1.0, execution="partitioned"),
+        "provided_concept_decomposed_gain": dict(reference_mode="provided_conditioning", strength=0.8,
+                                                 reference=provided, concept=concept, concept_strength=0.6,
+                                                 content_strength=0.5, competition_strength=2.0,
+                                                 text_attention_gain=1.3, execution="partitioned"),
+        "image_only_with_decomposed_concept": dict(reference_mode="image_only", strength=0.7, concept=concept,
+                                                   concept_strength=0.9, content_strength=0.0,
+                                                   competition_strength=1.5, execution="partitioned"),
+        "one_sided_projection_backend": dict(reference_mode="image_only", strength=2.0, projection_enabled=True,
+                                             orthogonal_retention=0.6, parallel_retention=0.8,
+                                             expansive_retention=1.5, contractive_retention=0.2,
+                                             execution="backend"),
+        "provided_unguided_first_partitioned": dict(reference_mode="provided_conditioning", strength=1.0,
+                                                    reference=provided, execution="partitioned",
+                                                    block_selection="1-2"),
     }
     for name, kwargs in cases.items():
         settings = settings_for(**kwargs)
         ours, owner = run(settings)
         refs = {}
-        if settings.asag.uses_global_text_reference:
+        if settings.asag.global_contrast and settings.asag.reference_mode != "image_only":
             refs["global"] = (torch.zeros_like(positive) if settings.asag.reference_mode == "zero_conditioning"
                               else provided.expand(2, -1, -1))
-        if settings.asag.uses_concept:
+        if settings.asag.concept_contrast:
             refs["concept"] = concept.expand(2, -1, -1)
         with torch.no_grad():
             expected = dense_reference(torch, inner, x, timesteps, positive, refs, settings.asag)
@@ -321,6 +359,120 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         assert owner.stats.executions == ("partitioned",), owner.stats.executions
     finally:
         object.__delattr__(block, "comfy_attention")
+
+    # Route fixtures on every block. A square-only backend (Comfy Kitchen Sol
+    # capabilities) rejects unequal query/key lengths and masks; a rectangular
+    # order-sensitive backend (Comfy Kitchen INT8 capabilities) records context
+    # layouts and applies additive key biases with SDPA semantics.
+    pytorch_attention = attention_module.attention_pytorch
+    log = []
+
+    def square_only(q, k, v, heads, **kwargs):
+        if q.shape[2] != k.shape[2] or kwargs.get("mask") is not None:
+            raise AssertionError(f"square-only backend received {tuple(q.shape)} x {tuple(k.shape)}")
+        log.append(("square", q.shape[2]))
+        return pytorch_attention(q, k, v, heads, **kwargs)
+
+    def kitchen_like(q, k, v, heads, **kwargs):
+        opts = kwargs.get("transformer_options") or {}
+        log.append((q.shape[2], k.shape[2], tuple(opts.get("img_slice", ())), kwargs.get("mask") is not None))
+        return pytorch_attention(q, k, v, heads, **kwargs)
+
+    def with_routes(method, fn, body):
+        saved = [b.attn.__dict__.get("comfy_attention", _MISSING) for b in inner.blocks]
+        for b in inner.blocks:
+            object.__setattr__(b.attn, "comfy_attention", _types.SimpleNamespace(function=fn, method=method))
+        try:
+            return body()
+        finally:
+            for b, old in zip(inner.blocks, saved):
+                if old is _MISSING:
+                    object.__delattr__(b.attn, "comfy_attention")
+                else:
+                    object.__setattr__(b.attn, "comfy_attention", old)
+
+    def check_dense(name, kwargs, out):
+        cfg = settings_for(**kwargs).asag
+        refs = {}
+        if cfg.global_contrast and cfg.reference_mode != "image_only":
+            refs["global"] = (torch.zeros_like(positive) if cfg.reference_mode == "zero_conditioning"
+                              else provided.expand(2, -1, -1))
+        if cfg.concept_contrast:
+            refs["concept"] = concept.expand(2, -1, -1)
+        with torch.no_grad():
+            expected = dense_reference(torch, inner, x, timesteps, positive, refs, cfg)
+        error = float((out - expected).abs().max())
+        assert error <= 5e-5 * max(1.0, float(expected.abs().max())), (name, error)
+        return error
+
+    image_tokens = (6 // 2) * (10 // 2)
+    route_results = {}
+    square_cases = {
+        "square_zero_unguided_first": dict(reference_mode="zero_conditioning", strength=1.2, execution="backend",
+                                           block_selection="1-2"),
+        "square_provided_unequal_length": dict(reference_mode="provided_conditioning", strength=0.9,
+                                               reference=provided, execution="backend"),
+        "square_image_only": dict(reference_mode="image_only", strength=1.5, execution="auto"),
+        "square_partitioned_gain": dict(reference_mode="zero_conditioning", strength=1.0, text_attention_gain=1.4,
+                                        execution="auto"),
+    }
+    for name, kwargs in square_cases.items():
+        log.clear()
+        out, owner = with_routes("comfy_kitchen_sol", square_only, lambda: run(settings_for(**kwargs)))
+        owner.verify()
+        route_results[name] = {"error": check_dense(name, kwargs, out), "execution": owner.stats.executions,
+                               "square_calls": len(log), "routes": owner.stats.routes}
+    # Partitioned on a square-only route: positive text rows come from the
+    # partition kernel, so the backend is never called with text queries only.
+    assert route_results["square_partitioned_gain"]["execution"] == ("partitioned",)
+    assert route_results["square_image_only"]["execution"] == ("backend",)
+    # Legacy NAG on a square-only route: both contexts are square.
+    log.clear()
+    legacy_options = {}
+    legacy_owner = nag.install(legacy_options, model, nag.NAGSettings(scale=2.0, tau=3.0, alpha=0.5),
+                               [[torch.zeros_like(pos_entry), {}]], "planner")
+    trans = dict(legacy_options["transformer_options"], sigmas=torch.full((2,), .7), cond_or_uncond=[0])
+
+    def legacy_run():
+        with torch.no_grad():
+            return inner(x, timesteps, positive, transformer_options=dict(trans))
+
+    with_routes("comfy_kitchen_sol", square_only, legacy_run)
+    legacy_owner.verify()
+    assert len(log) == 2 * blocks
+
+    # Order-sensitive rectangular route: every context keeps [text | image].
+    log.clear()
+    with_routes("comfy_kitchen_int8", kitchen_like,
+                lambda: run(settings_for(reference_mode="zero_conditioning", strength=1.0, execution="backend")))
+    for q_len, k_len, img_slice, masked in log:
+        if img_slice and img_slice[0] == 0:
+            assert k_len == image_tokens, ("image-first context on an order-sensitive route", log)
+    # Key-bias execution: matches the exact dense rebalanced operator.
+    key_bias_cases = {
+        "key_bias_image_only": dict(reference_mode="image_only", strength=1.0, text_attention_gain=1.6,
+                                    execution="backend_key_bias"),
+        "key_bias_zero_blocks": dict(reference_mode="zero_conditioning", strength=0.8, text_attention_gain=0.7,
+                                     execution="backend_key_bias", block_selection="1"),
+        "key_bias_rebalance_only": dict(strength=0.0, text_attention_gain=2.0, execution="backend_key_bias"),
+    }
+    for name, kwargs in key_bias_cases.items():
+        log.clear()
+        out, owner = with_routes("comfy_kitchen_int8", kitchen_like, lambda: run(settings_for(**kwargs)))
+        owner.verify()
+        assert owner.stats.executions == ("key_bias",), owner.stats.executions
+        assert all(q_len == image_tokens for q_len, _, _, masked in log if masked), log
+        assert any(masked for *_, masked in log)
+        route_results[name] = {"error": check_dense(name, kwargs, out), "masked_calls":
+                               sum(1 for *_, m in log if m), "calls": len(log)}
+    try:
+        nag.install({}, model, settings_for(strength=0.0, text_attention_gain=2.0, execution="backend_key_bias"),
+                    None, "planner")
+    except nag.Krea2NAGUnsupported as exc:
+        assert "key bias" in str(exc)
+    else:
+        raise AssertionError("backend_key_bias accepted a route without a key bias")
+    results["routes"] = route_results
 
     # Identities: zero strength installs nothing; a zero schedule weight runs the native path.
     assert nag.install({}, model, settings_for(strength=0.0), None, "planner") is None
@@ -562,6 +714,103 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     # Invocation-local: the owner-level counters never advance in native runs.
     assert owner._stats.forwards == 0
     summary["native_node"] = owner.describe_stats(run_stats)
+
+    # Core Model Sparse Attention (BlockSparseAttention) is rejected before
+    # sampling, with dense and sparse token thresholds, in either order.
+    import comfy_extras.nodes_sparse_attention as sparse_nodes
+
+    def sparse(source, min_tokens):
+        return sparse_nodes.apply_block_sparse_attention(
+            source, tau=1.3, topk_ratio=0.0, vsa=False, start_percent=0.2, end_percent=1.0,
+            min_tokens=min_tokens, dense_blocks=set(), sink_conditioning="off", extra_tokens=0, verbose=False)
+
+    direct = build(preset="direct_semantic", sigma_end=0.0)
+    legacy_settings = nag.NAGSettings(scale=2.0, tau=3.0, alpha=0.25)
+    sparse_rejections = []
+    for min_tokens in (0, 10 ** 9):  # threshold below / above every sequence length
+        sparse_model = sparse(model, min_tokens)
+        for settings_, negative_ in ((direct, None), (legacy_settings, negative)):
+            for call in (lambda: nag.preflight(sparse_model, settings_, negative_, positive),
+                         lambda: apply_node.apply(sparse_model, direct),
+                         lambda: sample(sparse_model, asag=direct, **base_kwargs)):
+                calls.clear()
+                try:
+                    call()
+                except ValueError as exc:
+                    assert "BlockSparseAttention" in str(exc), str(exc)
+                    sparse_rejections.append(min_tokens)
+                else:
+                    raise AssertionError("BlockSparseAttention composition accepted")
+                assert calls == [], "sampling started before the sparse rejection"
+    # Sparse applied after ASAG Apply: rejected at sample start, before any evaluation.
+    applied = apply_node.apply(model, direct)[0]
+    late = sparse(applied, 10 ** 9)
+    try:
+        with torch.inference_mode():
+            comfy.sample.sample(late, torch.zeros(1, 16, 12, 14), 2, 1.0, "euler", "simple", positive, negative,
+                                torch.zeros(1, 16, 12, 14), seed=1, disable_pbar=True)
+    except ValueError as exc:
+        assert "BlockSparseAttention" in str(exc)
+    else:
+        raise AssertionError("sparse attention added after ASAG Apply was accepted")
+    summary["sparse_rejections"] = len(sparse_rejections)
+
+    # The explicit Comfy Kitchen INT8 model attention selector (the dense
+    # production route): accepted, reported, and kept by auto unless the
+    # operator needs partition statistics. (Route resolution only: the INT8
+    # kernels are not executed on CPU.)
+    import comfy.ldm.modules.attention as attention_module
+    kitchen_fn = getattr(attention_module, "attention_comfy_kitchen_int8", None)
+    if kitchen_fn is not None and hasattr(model, "set_model_optimized_attention"):
+        kitchen = model.clone()
+        kitchen.set_model_optimized_attention(kitchen_fn)
+        assert nag.describe_backend(kitchen) == "model attention selector: Comfy Kitchen INT8"
+        resolved = {}
+        for label, settings_ in (("direct_auto", direct),
+                                 ("rebalance_auto", build(preset="semantic_rebalance", execution="auto")),
+                                 ("rebalance_key_bias", build(preset="advanced", strength=0.0,
+                                                              text_attention_gain=1.5,
+                                                              execution="backend_key_bias")),
+                                 ("legacy", nag.NAGSettings(scale=2.0, tau=3.0, alpha=0.25))):
+            assert "planner" in nag.preflight(kitchen, settings_, negative, positive)
+            options = comfy.model_patcher.create_model_options_clone(kitchen.model_options)
+            owner = nag.install(options, kitchen, settings_, negative, "planner", positive=positive)
+            routes = nag.block_routes(base.diffusion_model, options["transformer_options"]
+                                      ["optimized_attention_override"])
+            assert {r.kind for r in routes} == {"kitchen_int8"}
+            if settings_.asag is not None:
+                resolved[label] = nag._resolve_execution(owner, routes, torch.device("cpu"), torch.float32)[0]
+        # semantic_rebalance fixes execution=partitioned; auto with a gain also resolves to partitioned.
+        assert resolved == {"direct_auto": "backend", "rebalance_auto": "partitioned",
+                            "rebalance_key_bias": "key_bias"}, resolved
+        summary["kitchen_selector"] = resolved
+
+    # Sol-Krea2 (stand-in override): the planner's restrictions are checked
+    # before sampling, including native Apply's deferred zero reference.
+    def sol_override(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    sol_override._sol_krea2_owner = object()
+    sol_model = model.clone()
+    sol_model.model_options["transformer_options"]["optimized_attention_override"] = sol_override
+    for settings_, text in ((direct, "image_only"),
+                            (build(preset="advanced", reference_mode="zero_conditioning", execution="auto"),
+                             "snapshotted length"),
+                            (build(preset="advanced", reference_mode="zero_conditioning",
+                                   text_attention_gain=1.5), "partition statistics")):
+        try:
+            apply_node.apply(sol_model, settings_)
+        except ValueError as exc:
+            assert text in str(exc), (text, str(exc))
+        else:
+            raise AssertionError(f"Sol composition accepted ({text})")
+    provided_ref = [[torch.randn(1, 4, 32, generator=g), {}]]
+    accepted = apply_node.apply(sol_model, build(preset="matched_prompt", reference_conditioning=provided_ref,
+                                                 execution="backend"))[0]
+    assert nag.OPTIONS_KEY in accepted.model_options["transformer_options"]
+    # Neutral Apply returns the input model: no clone, no preflight.
+    assert apply_node.apply(sol_model, build(preset="advanced", block_selection="all:0")) == (sol_model,)
+    assert apply_node.apply(model, build(strength=0.0)) == (model,)
 
     if spectrum is not None:
         selected = spectrum.apply().apply(model, preset="turbo")[0]
