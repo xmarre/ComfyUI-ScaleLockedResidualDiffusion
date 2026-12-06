@@ -209,8 +209,10 @@ def test_diagnostics_accumulate_without_changing_results():
     traced = ops.apply_correction(base.clone(), (base - other).clone(), spec, diag)
     assert torch.equal(plain, traced)
     d = dict(zip(ops.DIAG_FIELDS, diag.tolist()))
-    assert d["tokens"] == 2 * 33 and d["elements"] == base.numel()
-    assert 0 < d["clipped"] <= d["tokens"]
+    # apply_correction counts only the pooled correction population; the caller counts the baseline.
+    assert d["correction_tokens"] == 2 * 33 and d["correction_elements"] == base.numel()
+    assert d["tokens"] == d["elements"] == d["base_sq"] == 0
+    assert 0 < d["clipped"] <= d["correction_tokens"]
     assert d["correction_sq"] == pytest.approx(float((plain - base).double().square().sum()), rel=1e-6)
 
 

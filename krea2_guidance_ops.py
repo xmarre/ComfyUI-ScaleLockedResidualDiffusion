@@ -459,35 +459,63 @@ ENERGY_FLOOR = 1e-30
 # sums are accumulated from FP32 per-token norms, so no FP64 copy of a chunk
 # is ever materialized.
 DIAG_FIELDS = (
-    "tokens",              # image tokens processed (summed over corrected calls and batch rows)
-    "elements",            # feature elements processed
-    "base_sq",             # sum B^2, B = the selected (possibly rebalanced) baseline
-    "reference_sq",        # sum R_global^2 (global reference attention)
-    "raw_sq",              # sum (B - R_global)^2 (global raw contrast, before weights)
-    "correction_sq",       # sum (bounded FP32 contrastive correction)^2 = sum (out - B)^2 before the cast
-    "clipped",             # tokens whose bound factor < 1
-    "factor_sum",          # sum of bound factors
-    "parallel_sq",         # sum (parallel part of the pre-bound correction)^2
-    "orthogonal_sq",       # sum (orthogonal part of the pre-bound correction)^2
-    "text_mass_native",    # sum over (token, head) of the native text mass
-    "text_mass_adjusted",  # sum over (token, head) of the rebalanced text mass
-    "mass_samples",        # (token, head) samples of text mass
-    "rebalance_sq",        # sum (B_adjusted - B_native)^2
-    "concept_sq",          # sum (B - R_concept)^2
-    "native_sq",           # sum B_native^2 (only with rebalancing)
-    "total_sq",            # sum (out - B_native)^2 before the cast (only with rebalancing)
-    "expansive_sq",        # sum (parallel part with k > 0)^2 before retention
-    "contractive_sq",      # sum (parallel part with k < 0)^2 before retention
+    # Each sum has its own population counter; a mean is only formed over its
+    # own population. Elements count feature elements, tokens count
+    # (batch row, image token) pairs.
+    # Guided population: image rows of every block that corrects or rebalances.
+    "tokens", "elements",
+    "base_sq",             # sum B^2, B = the baseline the correction is applied to (rebalanced where rebalancing acts)
+    # Global contrast population (blocks with a global contrast).
+    "global_elements",
+    "reference_sq",        # sum R_global^2
+    "raw_sq",              # sum (B - R_global)^2 before weights
+    # Concept contrast population.
+    "concept_elements",
+    "concept_sq",          # sum (B - R_concept)^2 before weights
+    # Decomposition population (each decomposed contrast counts once).
+    "decomposed_samples",
     "content_sq",          # sum (content component, unweighted)^2
     "competition_sq",      # sum (competition component, unweighted)^2
-    "content_competition", # sum <content, competition> over (token, head)
-    "decomposed_samples",  # elements of decomposed contrasts
+    "content_competition", # sum <content, competition>
+    # Pooled correction population (blocks where a contrastive correction is injected).
+    "correction_tokens", "correction_elements",
+    "correction_sq",       # sum (bounded pooled FP32 correction)^2 = sum (out - B)^2 before the cast
+    "clipped",             # tokens whose bound factor < 1
+    "factor_sum",          # sum of bound factors
+    "parallel_sq",         # sum (parallel part of the pre-bound pooled correction)^2
+    "orthogonal_sq",       # sum (orthogonal part of the pre-bound pooled correction)^2
+    "expansive_sq",        # sum (parallel part with k > 0)^2 before retention
+    "contractive_sq",      # sum (parallel part with k < 0)^2 before retention
+    # Measured rebalancing population (partitioned execution with rebalancing).
+    "rebalanced_elements",
+    "native_sq",           # sum B_native^2
+    "rebalance_sq",        # sum (B_rebalanced - B_native)^2
+    # Rebalanced rows whose native baseline is not measured (backend_key_bias).
+    "unmeasured_native_elements",
+    # Combined displacement population: every guided element whose native
+    # baseline is known (correction-only blocks and measured rebalancing).
+    "total_elements",
+    "total_sq",            # sum (out - B_native)^2 before the cast
+    # Text mass population: (token, head) samples of partitioned blocks.
+    "mass_samples",
+    "text_mass_native", "text_mass_adjusted",
 )
 DIAG = {name: i for i, name in enumerate(DIAG_FIELDS)}
 
 
 def new_diagnostics(device) -> torch.Tensor:
     return torch.zeros(len(DIAG_FIELDS), dtype=torch.float64, device=device)
+
+
+def diag_baseline(diag: torch.Tensor, base: torch.Tensor, tokens: Optional[int] = None) -> None:
+    """Count ``base`` in the guided population.
+
+    ``tokens`` defaults to the rows of a (..., tokens, features) layout; pass
+    it for a per-head (batch, heads, tokens, head_dim) layout.
+    """
+    diag[DIAG["tokens"]] += base.numel() // max(1, base.shape[-1]) if tokens is None else tokens
+    diag[DIAG["elements"]] += base.numel()
+    diag[DIAG["base_sq"]] += sq_sum(base)
 
 
 def sq_sum(x: torch.Tensor) -> torch.Tensor:
@@ -567,9 +595,8 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
         result = correction.mul_(factor).add_(base)
     if diag is not None:
         tokens = base.numel() // max(1, base.shape[-1])
-        diag[DIAG["tokens"]] += tokens
-        diag[DIAG["elements"]] += base.numel()
-        diag[DIAG["base_sq"]] += sq_sum(base)
+        diag[DIAG["correction_tokens"]] += tokens
+        diag[DIAG["correction_elements"]] += base.numel()
         diag[DIAG["correction_sq"]] += sq_sum(result - base)
         if factor is None:
             diag[DIAG["factor_sum"]] += tokens

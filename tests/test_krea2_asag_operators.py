@@ -137,6 +137,148 @@ def test_block_multipliers_are_bounded_and_composed_coefficients_validated():
         residual.plan(3, "highres")
 
 
+@pytest.mark.parametrize("name,value", [
+    ("correction_limit", 1e39), ("correction_limit", 1e-39), ("correction_limit", 0.0),
+    ("strength", 1e39), ("concept_strength", 31.0), ("text_attention_gain", 1e-39),
+    ("text_attention_gain", 21.0), ("nag_tau", 1e39), ("nag_alpha", 1.5), ("orthogonal_retention", 1e39),
+    ("expansive_retention", -1.0), ("content_strength", 1e39), ("text_residual_strength", 2.0),
+    ("refinement_strength_scale", 1e39),
+])
+def test_runtime_scalar_ranges_reject_fp32_unsafe_values(name, value):
+    with pytest.raises(asag.ASAGUnsupported, match=name + r" .* outside the supported range"):
+        asag.ASAGConfig(**{name: value})
+
+
+def test_linked_widget_values_are_validated_like_widgets():
+    # A linked (non-widget) input bypasses the node's widget bounds; build_config must still reject it.
+    with pytest.raises(asag.ASAGUnsupported, match="correction_limit"):
+        asag.build_config("direct_semantic", correction_limit=1e39)
+    with pytest.raises(asag.ASAGUnsupported, match="strength"):
+        asag.build_config("advanced", strength=float("inf"))
+    for name, (lo, hi) in asag.RANGES.items():
+        for value in (lo, hi):  # both range ends are accepted
+            asag.ASAGConfig(reference_mode="zero_conditioning", concept=torch.zeros(1, 2, 8), **{name: value})
+
+
+@pytest.mark.parametrize("normalization", ["correction_l1", "correction_l2"])
+def test_zero_baseline_correction_is_finite_at_the_largest_limit(normalization):
+    base = torch.zeros(1, 3, 8)
+    base[0, 1] = torch.randn(8)
+    correction = torch.full((1, 3, 8), 1e30)
+    spec = ops.CorrectionSpec(normalization=normalization, limit=asag.RANGES["correction_limit"][1])
+    out = ops.apply_correction(base.clone(), correction, spec)
+    assert torch.isfinite(out).all()
+    # Rows with a zero baseline receive nothing; the bound caps the others.
+    assert torch.equal(out[0, 0], base[0, 0]) and torch.equal(out[0, 2], base[0, 2])
+    assert torch.isfinite(out[0, 1]).all()
+
+
+def test_partitions_are_required_only_by_active_consumers():
+    concept = torch.zeros(1, 2, 8)
+    # image_only global + concept whose content/competition are both 0: the concept contrast is
+    # annihilated and image_only has no reference text, so nothing consumes partition statistics.
+    dormant = asag.ASAGConfig(reference_mode="image_only", concept_strength=1.0, concept=concept,
+                              content_strength=0.0, competition_strength=0.0)
+    assert not dormant.concept_contrast and not dormant.decomposition_active and not dormant.needs_partitions
+    plan = dormant.plan(3, "planner")
+    assert not plan.needs_partitions and not plan.needs_concept and plan.changes_image_rows
+    asag.ASAGConfig(reference_mode="image_only", concept_strength=1.0, concept=concept, content_strength=0.0,
+                    competition_strength=0.0, execution="backend")  # accepted
+    # Residual-only: no image rows change, no partitions.
+    residual = asag.ASAGConfig(strength=0.0, text_residual_strength=0.3, execution="partitioned")
+    plan = residual.plan(3, "planner")
+    assert not plan.needs_partitions and not plan.changes_image_rows
+    # Decomposition on blocks masked to 0 consumes nothing.
+    masked = asag.ASAGConfig(reference_mode="zero_conditioning", content_strength=0.5, block_selection="all:0",
+                             text_residual_strength=0.2)
+    assert masked.needs_partitions and not masked.plan(3, "planner").needs_partitions
+    # Genuinely active decomposition and partitioned rebalancing still require partitions.
+    active = asag.ASAGConfig(reference_mode="zero_conditioning", content_strength=0.5)
+    assert active.decomposition_active and active.plan(3, "planner").needs_partitions
+    with pytest.raises(asag.ASAGUnsupported, match="partition statistics"):
+        asag.ASAGConfig(reference_mode="zero_conditioning", content_strength=0.5, execution="backend")
+    gain = asag.ASAGConfig(text_attention_gain=1.5)
+    assert gain.plan(3, "planner").needs_partitions
+    key_bias = asag.ASAGConfig(text_attention_gain=1.5, execution="backend_key_bias")
+    assert not key_bias.plan(3, "planner").needs_partitions
+
+
+def _execution_owner(cfg, stage="planner"):
+    return types.SimpleNamespace(asag=cfg, plan=cfg.plan(3, stage),
+                                 inner=types.SimpleNamespace(blocks=[types.SimpleNamespace(
+                                     attn=types.SimpleNamespace(headdim=16))]))
+
+
+def test_dormant_features_neither_qualify_kernels_nor_substitute_backends(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ops, "lse_kernel", lambda *a: calls.append(a) or (None, ("unavailable",)))
+    kitchen = nag._route("kitchen", "block", "kitchen_int8")
+    dense = nag._route("pytorch", "global", "pytorch")
+    dev, dt = torch.device("cpu"), torch.float32
+    # Residual-only with explicit partitioned execution: no kernel, backend route kept.
+    residual = asag.ASAGConfig(strength=0.0, text_residual_strength=0.3, execution="partitioned")
+    assert nag._resolve_execution(_execution_owner(residual), (dense,) * 3, dev, dt) == ("backend", None)
+    # image_only + annihilated concept decomposition on a quantized route: backend, no qualification.
+    dormant = asag.ASAGConfig(concept_strength=1.0, concept=torch.zeros(1, 2, 8), content_strength=0.0,
+                              competition_strength=0.0)
+    assert nag._resolve_execution(_execution_owner(dormant), (kitchen,) * 3, dev, dt) == ("backend", None)
+    assert calls == []
+    # An active consumer qualifies a kernel, and its absence is an error.
+    active = asag.ASAGConfig(reference_mode="zero_conditioning", content_strength=0.5)
+    with pytest.raises(nag.Krea2NAGUnsupported, match="partitioned execution is unavailable"):
+        nag._resolve_execution(_execution_owner(active), (kitchen,) * 3, dev, dt)
+    assert len(calls) == 1
+
+
+def _report(**sums):
+    acc = ops.new_diagnostics(torch.device("cpu"))
+    for name, value in sums.items():
+        acc[ops.DIAG[name]] = value
+    return nag.Krea2NAG.describe_diagnostics(None, types.SimpleNamespace(diagnostics=acc))
+
+
+def _field(report, name):
+    return float(report.split(name + "=")[1].split()[0])
+
+
+def test_diagnostics_average_each_metric_over_its_own_population():
+    # 100 guided elements; 25 rebalanced and measured, 40 corrected, 10 decomposed, 60 with known native.
+    report = _report(tokens=10, elements=100, base_sq=400.0, rebalanced_elements=25, native_sq=100.0,
+                     rebalance_sq=25.0, correction_tokens=4, correction_elements=40, correction_sq=40.0,
+                     factor_sum=4.0, decomposed_samples=10, content_sq=90.0, competition_sq=40.0,
+                     global_elements=30, raw_sq=120.0, reference_sq=270.0, concept_elements=10, concept_sq=160.0,
+                     total_elements=60, total_sq=240.0, mass_samples=5, text_mass_native=1.0,
+                     text_mass_adjusted=2.0)
+    assert _field(report, "baseline_rms") == pytest.approx(2.0)
+    assert _field(report, "native_attention_rms") == pytest.approx(2.0)       # sqrt(100 / 25), not / 100
+    assert _field(report, "rebalance_displacement_rms") == pytest.approx(1.0)
+    assert _field(report, "pooled_correction_rms") == pytest.approx(1.0)      # sqrt(40 / 40)
+    assert _field(report, "mean_bound_factor") == pytest.approx(1.0)
+    assert _field(report, "content_rms") == pytest.approx(3.0)                # sqrt(90 / 10)
+    assert _field(report, "competition_rms") == pytest.approx(2.0)
+    assert _field(report, "global_raw_contrast_rms") == pytest.approx(2.0)    # sqrt(120 / 30)
+    assert _field(report, "global_reference_rms") == pytest.approx(3.0)
+    assert _field(report, "concept_raw_contrast_rms") == pytest.approx(4.0)   # sqrt(160 / 10)
+    assert _field(report, "total_displacement_rms") == pytest.approx(2.0)     # sqrt(240 / 60)
+    assert _field(report, "text_mass_native") == pytest.approx(0.2)
+    assert "unmeasured" not in report
+
+
+def test_key_bias_diagnostics_report_unmeasured_quantities_instead_of_estimates():
+    # Rebalance-only key-bias block: no correction, no native baseline, no text mass.
+    report = _report(tokens=4, elements=32, base_sq=32.0, unmeasured_native_elements=32)
+    assert _field(report, "baseline_rms") == pytest.approx(1.0)
+    for absent in ("native_attention_rms", "text_mass_native", "rebalance_displacement_rms",
+                   "total_displacement_rms", "pooled_correction_rms"):
+        assert absent not in report, report
+    assert "unmeasured(backend_key_bias)=native_attention,text_mass" in report and "on 1 of" in report
+    # Correction-only rows of the same run keep a measured total displacement over their own population.
+    mixed = _report(tokens=8, elements=64, base_sq=64.0, unmeasured_native_elements=32, correction_tokens=4,
+                    correction_elements=32, correction_sq=8.0, factor_sum=4.0, total_elements=32, total_sq=8.0)
+    assert _field(mixed, "total_displacement_rms") == pytest.approx(0.5)
+    assert "on 0.5 of" in mixed
+
+
 # ---------------------------------------------------------------------------
 # Effective operator plans
 # ---------------------------------------------------------------------------
@@ -355,7 +497,11 @@ def test_sol_plan_restrictions_are_known_before_sampling():
     masked = asag.ASAGConfig(reference_mode="image_only", block_selection="all:0", text_residual_strength=0.2)
     nag._check_sol_plan(masked, masked.plan(3, "planner"), sol_routes, ())
     with pytest.raises(nag.Krea2NAGUnsupported, match="partitioned"):
-        nag._check_asag_routes(asag.ASAGConfig(execution="partitioned"), (), sol_routes, ())
+        part = asag.ASAGConfig(reference_mode="zero_conditioning", execution="partitioned")
+        nag._check_asag_routes(part, (part.plan(3, "planner"),), sol_routes, ())
+    # A residual-only plan consumes no partitions: explicit partitioned is not an obstacle.
+    residual = asag.ASAGConfig(strength=0.0, text_residual_strength=0.2, execution="partitioned")
+    nag._check_asag_routes(residual, (residual.plan(3, "planner"),), sol_routes, ())
 
 
 def test_key_bias_execution_needs_a_key_bias_route_on_rebalanced_blocks():

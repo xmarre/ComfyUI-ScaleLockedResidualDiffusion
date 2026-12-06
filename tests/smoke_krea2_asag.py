@@ -163,6 +163,7 @@ _MISSING = object()
 
 
 def transformer_checks(torch, comfy, base, model, nag, asag):
+    ops = nag.ops
     inner = base.diffusion_model
     blocks = len(inner.blocks)
     g = torch.Generator().manual_seed(5)
@@ -307,8 +308,13 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         traced, owner = run(settings_for(diagnostics=True, **kwargs))
         assert torch.equal(plain, traced), kwargs
         report = owner.describe_diagnostics()
-        assert "contrastive_correction_rms" in report and "clip_fraction" in report
+        assert "pooled_correction_rms" in report and "clip_fraction" in report
         assert ("text_mass_native" in report) == (kwargs["execution"] == "partitioned"), report
+        d = dict(zip(ops.DIAG_FIELDS, owner.stats.diagnostics.cpu().tolist()))
+        # Every guided element here is corrected and has a measured native baseline.
+        assert d["correction_elements"] == d["total_elements"] == d["global_elements"] == d["elements"] > 0, d
+        assert d["rebalanced_elements"] == (d["elements"] if kwargs.get("text_attention_gain") else 0), d
+        assert d["unmeasured_native_elements"] == 0, d
         results.setdefault("diagnostics", []).append(report)
 
     # Native text rows: block 0 sees identical positive text rows; text residual scales them exactly.
@@ -465,6 +471,17 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         assert any(masked for *_, masked in log)
         route_results[name] = {"error": check_dense(name, kwargs, out), "masked_calls":
                                sum(1 for *_, m in log if m), "calls": len(log)}
+        # Diagnostics: no output change; the native baseline and text mass are reported unmeasured.
+        traced, diag_owner = with_routes("comfy_kitchen_int8", kitchen_like,
+                                         lambda: run(settings_for(diagnostics=True, **kwargs)))
+        assert torch.equal(traced, out), name
+        report = diag_owner.describe_diagnostics()
+        d = dict(zip(ops.DIAG_FIELDS, diag_owner.stats.diagnostics.cpu().tolist()))
+        assert d["unmeasured_native_elements"] == d["elements"] > 0, (name, d)
+        assert d["rebalanced_elements"] == d["mass_samples"] == d["total_elements"] == 0, (name, d)
+        assert "unmeasured(backend_key_bias)" in report and "native_attention_rms" not in report, report
+        assert ("pooled_correction_rms" in report) == (kwargs["strength"] > 0), report
+        route_results[name]["diagnostics"] = report
     try:
         nag.install({}, model, settings_for(strength=0.0, text_attention_gain=2.0, execution="backend_key_bias"),
                     None, "planner")

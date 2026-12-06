@@ -62,6 +62,17 @@ MAX_EFFECTIVE_STRENGTH = 1000.0   # strength (or concept) x content/competition 
 MAX_LOG_ODDS_OFFSET = 30.0        # |log g| x block x stage
 MAX_TEXT_RESIDUAL = 10.0          # text_residual_strength x block x stage
 
+# Runtime ranges of the scalar fields. They equal the node widget ranges and
+# also apply to linked inputs and programmatic configurations: every value in
+# range keeps all intermediates of the FP32 correction finite.
+RANGES = {
+    "strength": (0.0, 30.0), "correction_limit": (0.01, 10.0), "nag_tau": (1.0, 10.0),
+    "nag_alpha": (0.0, 1.0), "text_attention_gain": (0.05, 20.0), "orthogonal_retention": (0.0, 4.0),
+    "parallel_retention": (0.0, 4.0), "expansive_retention": (0.0, 4.0), "contractive_retention": (0.0, 4.0),
+    "content_strength": (0.0, 4.0), "competition_strength": (0.0, 4.0), "concept_strength": (0.0, 30.0),
+    "text_residual_strength": (0.0, 1.0), "refinement_strength_scale": (0.0, 4.0),
+}
+
 _NEUTRAL_DECOMPOSITION = dict(content_strength=1.0, competition_strength=1.0)
 
 # Fields each preset fixes. Every other field comes from the node widgets.
@@ -91,14 +102,12 @@ class ASAGUnsupported(ValueError):
     """A configuration ASAG cannot execute correctly."""
 
 
-def _finite(value, name, lo=None, hi=None, lo_open=False):
+def _finite(value, name, lo=None, hi=None):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ASAGUnsupported(f"{name} must be a finite number")
     value = float(value)
-    if lo is not None and (value <= lo if lo_open else value < lo):
-        raise ASAGUnsupported(f"{name} must be {'>' if lo_open else '>='} {lo:g}")
-    if hi is not None and value > hi:
-        raise ASAGUnsupported(f"{name} must be <= {hi:g}")
+    if (lo is not None and value < lo) or (hi is not None and value > hi):
+        raise ASAGUnsupported(f"{name} {value:g} is outside the supported range [{lo:g}, {hi:g}]")
     return value
 
 
@@ -147,17 +156,8 @@ class ASAGConfig:
         for name in ("projection_enabled", "diagnostics"):
             if type(getattr(self, name)) is not bool:
                 raise ASAGUnsupported(f"{name} must be a boolean")
-        set_("strength", _finite(self.strength, "strength", 0.0))
-        set_("correction_limit", _finite(self.correction_limit, "correction_limit", 0.0, lo_open=True))
-        set_("nag_tau", _finite(self.nag_tau, "nag_tau", 1.0))
-        set_("nag_alpha", _finite(self.nag_alpha, "nag_alpha", 0.0, 1.0))
-        set_("text_attention_gain", _finite(self.text_attention_gain, "text_attention_gain", 0.0, lo_open=True))
-        for name in ("orthogonal_retention", "parallel_retention", "expansive_retention", "contractive_retention",
-                     "content_strength", "competition_strength"):
-            set_(name, _finite(getattr(self, name), name, 0.0, 4.0))
-        set_("concept_strength", _finite(self.concept_strength, "concept_strength", 0.0))
-        set_("text_residual_strength", _finite(self.text_residual_strength, "text_residual_strength", 0.0, 1.0))
-        set_("refinement_strength_scale", _finite(self.refinement_strength_scale, "refinement_strength_scale", 0.0))
+        for name, (lo, hi) in RANGES.items():
+            set_(name, _finite(getattr(self, name), name, lo, hi))
         try:
             ops.parse_block_spec(self.block_selection)
             ops.parse_block_spec(self.text_residual_blocks)
@@ -182,7 +182,7 @@ class ASAGConfig:
                     "contrast; enable zero_conditioning or provided_conditioning with strength > 0, or "
                     "concept_strength > 0 (image_only has no reference text to decompose)"
                 )
-            if self.execution in ("backend", "backend_key_bias"):
+            if self.decomposition_active and self.execution in ("backend", "backend_key_bias"):
                 raise ASAGUnsupported(
                     "content_strength/competition_strength other than 1 need partition statistics: use "
                     "execution=partitioned or auto"
@@ -251,11 +251,22 @@ class ASAGConfig:
         return not self.corrects and not self.rebalances and self.text_residual_strength == 0.0
 
     @property
-    def needs_partitions(self) -> bool:
-        """Whether execution needs partition statistics (``partitioned``)."""
-        if self.decomposes and self.corrects:
-            return True
+    def text_global_contrast(self) -> bool:
+        return self.global_contrast and self.reference_mode != "image_only"
+
+    @property
+    def decomposition_active(self) -> bool:
+        """Non-neutral decomposition weights with a text-reference contrast that consumes them."""
+        return self.decomposes and (self.text_global_contrast or self.concept_contrast)
+
+    @property
+    def rebalance_needs_partitions(self) -> bool:
         return self.rebalances and self.execution != "backend_key_bias"
+
+    @property
+    def needs_partitions(self) -> bool:
+        """Whether some block of a full-strength plan needs partition statistics."""
+        return self.decomposition_active or self.rebalance_needs_partitions
 
     @property
     def correction_spec(self) -> ops.CorrectionSpec:
@@ -282,6 +293,10 @@ class ASAGConfig:
         residual = tuple(self.text_residual_strength * m * scale for m in residual_blocks)
         decomposition = max(self.content_strength, self.competition_strength) if self.decomposes else 1.0
         for index, (weight, res) in enumerate(zip(correction, residual)):
+            composed = (weight, res, self.strength * decomposition * weight,
+                        self.concept_strength * decomposition * weight, abs(self.log_gain) * weight)
+            if not all(math.isfinite(v) for v in composed):
+                raise ASAGUnsupported(f"block {index}: a composed ASAG coefficient is not finite")
             for name, value in (("strength", self.strength), ("concept_strength", self.concept_strength)):
                 if value * decomposition * weight > MAX_EFFECTIVE_STRENGTH:
                     raise ASAGUnsupported(
@@ -309,7 +324,8 @@ class ASAGConfig:
             concept_contrast=tuple(a and self.concept_contrast for a in active),
             rebalance=tuple(a and self.rebalances for a in active),
             text_reference=self.reference_mode != "image_only",
-            partitions=self.needs_partitions,
+            decomposition=self.decomposition_active,
+            partition_rebalance=self.rebalance_needs_partitions,
         )
 
     def stage_scale(self, stage: str) -> float:
@@ -355,7 +371,8 @@ class OperatorPlan:
     concept_contrast: tuple
     rebalance: tuple
     text_reference: bool
-    partitions: bool
+    decomposition: bool          # active content/competition weights (text references)
+    partition_rebalance: bool    # rebalancing through partitions (not a backend key bias)
 
     @property
     def blocks(self) -> int:
@@ -381,10 +398,23 @@ class OperatorPlan:
 
     @property
     def needs_partitions(self) -> bool:
-        """Partition statistics are needed by some block of this stage."""
-        if not self.partitions:
+        """Some block of this stage consumes partition statistics.
+
+        Only active consumers count: rebalanced blocks (unless rebalanced
+        through a backend key bias), and blocks whose text-reference contrast
+        is decomposed. Dormant settings never require partitions.
+        """
+        if self.partition_rebalance and any(self.rebalance):
+            return True
+        if not self.decomposition:
             return False
-        return any(self.rebalance) or any(self.global_contrast) or any(self.concept_contrast)
+        text_global = self.global_contrast if self.text_reference else (False,) * self.blocks
+        return any(g or c for g, c in zip(text_global, self.concept_contrast))
+
+    @property
+    def changes_image_rows(self) -> bool:
+        """Some block of this stage corrects or rebalances image rows."""
+        return any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
 
     def corrects(self, block: int) -> bool:
         return self.global_contrast[block] or self.concept_contrast[block]

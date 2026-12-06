@@ -904,54 +904,72 @@ class Krea2NAG:
     def describe_diagnostics(self, stats: Optional[NAGStats] = None) -> Optional[str]:
         """Compact ASAG diagnostics (one device-to-host transfer), or None.
 
-        ``baseline`` is the attention output the correction is applied to: the
-        rebalanced attention when text-odds rebalancing is active, else the
-        native attention. ``contrastive_correction`` is the bounded FP32
-        correction relative to that baseline before the cast to the model
-        dtype; it excludes the rebalancing displacement.
+        Every RMS is taken over its own population and names it:
+
+        * ``baseline_rms``: all guided image rows (blocks that correct or
+          rebalance); the baseline is the rebalanced attention where
+          rebalancing acts, else the native attention.
+        * ``global_*`` / ``concept_*``: blocks with that contrast, before
+          weights. ``content``/``competition``: decomposed contrasts.
+        * ``pooled_correction_*``: the bounded FP32 sum of the global and
+          concept corrections, relative to the baseline, before the cast;
+          blocks that inject a correction only. Rebalancing is not part of it.
+        * ``native_attention_rms`` / ``rebalance_displacement_rms``: rebalanced
+          rows whose native baseline was measured (partitioned execution).
+        * ``total_displacement_rms``: output minus native attention, over every
+          guided row whose native baseline is known (correction-only blocks
+          and measured rebalancing).
+
+        ``backend_key_bias`` execution does not measure the native baseline or
+        the text mass; those quantities are reported as unmeasured, never
+        estimated.
         """
         stats = self.stats if stats is None else stats
         acc = stats.diagnostics
         if acc is None:
             return None
         d = dict(zip(ops.DIAG_FIELDS, acc.cpu().tolist()))
-        elements, tokens = d["elements"], d["tokens"]
-        if elements <= 0:
+        if d["elements"] <= 0:
             return "no guided image tokens"
 
-        def rms(key):
-            return math.sqrt(max(d[key], 0.0) / elements)
+        def rms(key, count):
+            return f"{math.sqrt(max(d[key], 0.0) / d[count]):.4g}"
 
-        rebalanced = d["native_sq"] > 0
-        parts = [f"baseline_rms={rms('base_sq'):.4g}"
-                 + (" (rebalanced)" if stats.rebalanced_calls else " (native attention)")]
-        if rebalanced:
-            parts.append(f"native_attention_rms={rms('native_sq'):.4g}")
-        if d["reference_sq"] > 0:
-            parts.append(f"reference_rms={rms('reference_sq'):.4g} raw_contrast_rms={rms('raw_sq'):.4g}")
-        if d["concept_sq"] > 0:
-            parts.append(f"concept_contrast_rms={rms('concept_sq'):.4g}")
+        parts = [f"guided_tokens={d['tokens']:.0f}", f"baseline_rms={rms('base_sq', 'elements')}"]
+        if d["global_elements"] > 0:
+            parts.append(f"global_reference_rms={rms('reference_sq', 'global_elements')} "
+                         f"global_raw_contrast_rms={rms('raw_sq', 'global_elements')}")
+        if d["concept_elements"] > 0:
+            parts.append(f"concept_raw_contrast_rms={rms('concept_sq', 'concept_elements')}")
         if d["decomposed_samples"] > 0:
             content, competition = d["content_sq"], d["competition_sq"]
             denom = math.sqrt(max(content, 0.0) * max(competition, 0.0))
             cosine = d["content_competition"] / denom if denom > 0 else 0.0
-            parts.append(f"content_contrast_rms={rms('content_sq'):.4g} "
-                         f"competition_contrast_rms={rms('competition_sq'):.4g} "
+            parts.append(f"content_rms={rms('content_sq', 'decomposed_samples')} "
+                         f"competition_rms={rms('competition_sq', 'decomposed_samples')} "
                          f"content_competition_cosine={cosine:.4g}")
-        parts.append(f"contrastive_correction_rms={rms('correction_sq'):.4g}")
-        if tokens > 0:
-            parts.append(f"clip_fraction={d['clipped'] / tokens:.4g} "
+        if d["correction_elements"] > 0:
+            tokens = d["correction_tokens"]
+            parts.append(f"pooled_correction_rms={rms('correction_sq', 'correction_elements')} "
+                         f"clip_fraction={d['clipped'] / tokens:.4g} "
                          f"mean_bound_factor={d['factor_sum'] / tokens:.4g}")
-        if d["parallel_sq"] > 0 or d["orthogonal_sq"] > 0:
-            parts.append(f"pre_bound_parallel_rms={rms('parallel_sq'):.4g} "
-                         f"(expansive {rms('expansive_sq'):.4g}, contractive {rms('contractive_sq'):.4g}) "
-                         f"pre_bound_orthogonal_rms={rms('orthogonal_sq'):.4g}")
+            if d["parallel_sq"] > 0 or d["orthogonal_sq"] > 0:
+                parts.append(f"pre_bound_parallel_rms={rms('parallel_sq', 'correction_elements')} "
+                             f"(expansive {rms('expansive_sq', 'correction_elements')}, "
+                             f"contractive {rms('contractive_sq', 'correction_elements')}) "
+                             f"pre_bound_orthogonal_rms={rms('orthogonal_sq', 'correction_elements')}")
+        if d["rebalanced_elements"] > 0:
+            parts.append(f"native_attention_rms={rms('native_sq', 'rebalanced_elements')} "
+                         f"rebalance_displacement_rms={rms('rebalance_sq', 'rebalanced_elements')}")
         if d["mass_samples"] > 0:
             parts.append(f"text_mass_native={d['text_mass_native'] / d['mass_samples']:.4g} "
                          f"text_mass_adjusted={d['text_mass_adjusted'] / d['mass_samples']:.4g}")
-        if rebalanced:
-            parts.append(f"rebalance_displacement_rms={rms('rebalance_sq'):.4g} "
-                         f"total_displacement_rms={rms('total_sq'):.4g}")
+        if d["total_elements"] > 0:
+            parts.append(f"total_displacement_rms={rms('total_sq', 'total_elements')}")
+        if d["unmeasured_native_elements"] > 0:
+            share = d["unmeasured_native_elements"] / d["elements"]
+            parts.append(f"unmeasured(backend_key_bias)=native_attention,text_mass,rebalance_displacement,"
+                         f"total_displacement on {share:.4g} of guided elements")
         return " ".join(parts)
 
     def verify(self) -> None:
@@ -1088,6 +1106,17 @@ def _check_sol_plan(cfg, plan, routes, references) -> None:
         )
 
 
+def _diag_contrast(diag, kind, raw, reference) -> None:
+    """Count one unweighted reference contrast in its own (global or concept) population."""
+    if kind == "global":
+        diag[ops.DIAG["global_elements"]] += raw.numel()
+        diag[ops.DIAG["raw_sq"]] += ops.sq_sum(raw)
+        diag[ops.DIAG["reference_sq"]] += ops.sq_sum(reference.float())
+    else:
+        diag[ops.DIAG["concept_elements"]] += raw.numel()
+        diag[ops.DIAG["concept_sq"]] += ops.sq_sum(raw)
+
+
 def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
     """('backend' | 'partitioned' | 'key_bias', kernel) for an ASAG evaluation.
 
@@ -1099,7 +1128,9 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
     cfg = owner.asag
     plan = owner.plan
     label = describe_routes(routes)
-    if cfg.execution == "backend":
+    if cfg.execution == "backend" or not plan.changes_image_rows:
+        # No block of this stage changes image rows (e.g. text residual only):
+        # nothing would consume partition statistics or a key bias.
         return "backend", None
     if cfg.execution == "backend_key_bias":
         unsupported = sorted({r.name for b, r in enumerate(routes)
@@ -1473,14 +1504,23 @@ class _AttentionOverride:
             stats.backend_attention_calls += 1
             references.insert(0, ("global", global_coef, self._check_rows(image, i, features)))
         if references:
-            self._correct_rows(positive[:, p:], references, owner)
+            self._correct_rows(positive[:, p:], references, owner, bool(log_gain))
+        elif log_gain and cfg.diagnostics:
+            # Rebalanced through the key bias only: the native baseline is not measured.
+            diag = self._diagnostics(positive.device)
+            ops.diag_baseline(diag, positive[:, p:].float())
+            diag[ops.DIAG["unmeasured_native_elements"]] += positive[:, p:].numel()
         del references
         if not texts:
             return positive
         return torch.cat((positive,) + tuple(texts), dim=1)
 
-    def _correct_rows(self, base_rows, references, owner):
-        """In place: base_rows <- B + bound(sum coef * (B - R)), chunked FP32."""
+    def _correct_rows(self, base_rows, references, owner, rebalanced=False):
+        """In place: base_rows <- B + bound(sum coef * (B - R)), chunked FP32.
+
+        ``rebalanced``: B is the key-bias rebalanced attention, whose native
+        baseline is not measured (diagnostics report it as unmeasured).
+        """
         spec = owner._spec
         diag = self._diagnostics(base_rows.device) if owner.asag.diagnostics else None
         tokens = base_rows.shape[1]
@@ -1488,17 +1528,23 @@ class _AttentionOverride:
         for s in range(0, tokens, step):
             e = min(tokens, s + step)
             base = base_rows[:, s:e].float()
+            if diag is not None:
+                ops.diag_baseline(diag, base)
             correction = None
             for kind, coef, ref in references:
                 term = base - ref[:, s:e].float()
                 if diag is not None:
-                    slot = "raw_sq" if kind == "global" else "concept_sq"
-                    diag[ops.DIAG[slot]] += ops.sq_sum(term)
-                    if kind == "global":
-                        diag[ops.DIAG["reference_sq"]] += ops.sq_sum(ref[:, s:e].float())
+                    _diag_contrast(diag, kind, term, ref[:, s:e])
                 term.mul_(coef)
                 correction = term if correction is None else correction.add_(term)
             result = ops.apply_correction(base, correction, spec, diag)
+            if diag is not None:
+                if rebalanced:
+                    diag[ops.DIAG["unmeasured_native_elements"]] += base.numel()
+                else:
+                    # B is the native attention: the total displacement is the correction.
+                    diag[ops.DIAG["total_elements"]] += base.numel()
+                    diag[ops.DIAG["total_sq"]] += ops.sq_sum(result - base)
             base_rows[:, s:e] = result.to(base_rows.dtype)
             del base, correction, result
 
@@ -1584,12 +1630,14 @@ class _AttentionOverride:
             base = torch.addcmul(img_c, mass, txt_c - img_c)
             native_base = None
             if diag is not None:
+                ops.diag_baseline(diag, base, b * (e - s))
                 native = ops.text_mass(lse_text[:, :, s:e], lse_i)
                 diag[ops.DIAG["text_mass_native"]] += native.double().sum()
                 diag[ops.DIAG["text_mass_adjusted"]] += mass.double().sum()
                 diag[ops.DIAG["mass_samples"]] += native.numel()
                 if log_gain:
                     native_base = torch.addcmul(img_c, native.unsqueeze(-1), txt_c - img_c)
+                    diag[ops.DIAG["rebalanced_elements"]] += native_base.numel()
                     diag[ops.DIAG["rebalance_sq"]] += ops.sq_sum(base - native_base)
                     diag[ops.DIAG["native_sq"]] += ops.sq_sum(native_base)
                 del native
@@ -1599,8 +1647,7 @@ class _AttentionOverride:
                     # Image-only reference: B - I = p (T - I).
                     term = _heads_last(base - img_c)
                     if diag is not None:
-                        diag[ops.DIAG["raw_sq"]] += ops.sq_sum(term)
-                        diag[ops.DIAG["reference_sq"]] += ops.sq_sum(img_c)
+                        _diag_contrast(diag, kind, term, img_c)
                 else:
                     ref_c = ref[:, :, s:e].float()
                     ref_mass = ops.text_mass(lse_ref[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
@@ -1615,27 +1662,18 @@ class _AttentionOverride:
                     else:
                         raw = term = _heads_last(base - reference)
                     if diag is not None:
-                        slot = "raw_sq" if kind == "global" else "concept_sq"
-                        diag[ops.DIAG[slot]] += ops.sq_sum(raw)
-                        if kind == "global":
-                            diag[ops.DIAG["reference_sq"]] += ops.sq_sum(reference)
+                        _diag_contrast(diag, kind, raw, reference)
                     reference = raw = None
                     del ref_c, ref_mass
                 term.mul_(coef)
                 correction = term if correction is None else correction.add_(term)
             del img_c, txt_c, mass
             base = _heads_last(base)
-            if correction is not None:
-                result = ops.apply_correction(base, correction, spec, diag)
-            else:
-                result = base
-                if diag is not None:
-                    diag[ops.DIAG["tokens"]] += base.numel() // base.shape[-1]
-                    diag[ops.DIAG["elements"]] += base.numel()
-                    diag[ops.DIAG["base_sq"]] += ops.sq_sum(base)
-                    diag[ops.DIAG["factor_sum"]] += base.numel() // base.shape[-1]
-            if native_base is not None:
-                diag[ops.DIAG["total_sq"]] += ops.sq_sum(result - _heads_last(native_base))
+            result = base if correction is None else ops.apply_correction(base, correction, spec, diag)
+            if diag is not None:
+                diag[ops.DIAG["total_elements"]] += result.numel()
+                diag[ops.DIAG["total_sq"]] += ops.sq_sum(
+                    result - (base if native_base is None else _heads_last(native_base)))
             out[:, p + s:p + e] = result.to(out.dtype)
             del base, correction, result, native_base
         return out
@@ -1751,7 +1789,8 @@ def _check_asag_routes(cfg, plans, routes, references) -> None:
                     "execution=backend_key_bias needs a backend that accepts a compact additive text-key bias "
                     "(Comfy Kitchen INT8) on every rebalanced block; this model uses " + ", ".join(unsupported)
                 )
-    if cfg.execution == "partitioned" and any(r.kind == "sol_krea2" for r in routes):
+    if (cfg.execution == "partitioned" and any(p.changes_image_rows for p in plans)
+            and any(r.kind == "sol_krea2" for r in routes)):
         raise Krea2NAGUnsupported(
             "Krea 2 ASAG execution=partitioned is unavailable with the Sol-Krea2 sparse attention override "
             "(no partition statistics); use execution=backend or auto"
