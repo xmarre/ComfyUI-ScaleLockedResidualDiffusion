@@ -1,0 +1,225 @@
+"""ComfyUI nodes for Krea 2 Adaptive Semantic Attention Guidance (ASAG).
+
+``Krea 2 ASAG Settings`` produces a ``KREA2_ASAG`` configuration. Connect it
+to the optional ``asag`` input of ``Krea 2 Turbo Flow-Aligned Regenerate``
+(stage-aware: planner and high-resolution passes) or to ``Krea 2 ASAG Apply
+(Native Sampling)`` for stock samplers. Both use the same runtime as the
+sampler's legacy NAG widgets (``krea2_nag``).
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+import logging
+
+import comfy.patcher_extension
+
+from . import krea2_asag, krea2_nag
+from . import krea2_guidance_ops as ops
+
+logger = logging.getLogger(__name__)
+
+ASAG_TYPE = "KREA2_ASAG"
+_NATIVE_WRAPPER_KEY = "slrd_krea2_asag_native"
+
+
+class Krea2ASAGSettings:
+    """Explicit ASAG configuration; presets resolve to documented parameter values."""
+
+    CATEGORY = "sampling/scale_locked"
+    RETURN_TYPES = (ASAG_TYPE,)
+    RETURN_NAMES = ("asag",)
+    FUNCTION = "build"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "preset": (list(krea2_asag.PRESETS), {"default": "direct_semantic",
+                    "tooltip": "Fixes the operator structure; every field a preset does not fix comes from the "
+                               "widgets below. legacy_nag: zero_conditioning reference, legacy_nag normalization "
+                               "(strength = NAG phi, nag_tau, nag_alpha), backend execution, constant schedule, all "
+                               "blocks: identical to the sampler's NAG widgets with a ConditioningZeroOut negative. "
+                               "direct_semantic: image_only reference, correction_l1, no rebalancing, projection, "
+                               "concept or text residual. semantic_rebalance: direct_semantic plus "
+                               "text_attention_gain 1.5 (partitioned execution). projected_semantic: correction_l1 "
+                               "with projection on (reference_mode zero_conditioning or image_only, retentions from "
+                               "the widgets). advanced: every widget applies."}),
+                "enabled": ("BOOLEAN", {"default": True,
+                    "tooltip": "Off outputs a disabled configuration: the sampler runs without ASAG."}),
+                "strength": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 30.0, "step": 0.05,
+                    "tooltip": "Global contrast strength lambda: correction = lambda * (A - A_ref) before the "
+                               "bound. With legacy_nag normalization this is NAG's phi."}),
+                "reference_mode": (list(krea2_asag.REFERENCE_MODES), {"default": "image_only",
+                    "tooltip": "Global reference attention. image_only: the same image queries attend to image "
+                               "keys/values only, so A - A_ref is the text contribution p * (T - I). "
+                               "zero_conditioning: an internally zeroed copy of the positive prompt (exactly "
+                               "ConditioningZeroOut), processed as its own text stream through every block. "
+                               "provided_conditioning: the reference_conditioning input (e.g. an encoded empty or "
+                               "concept-omitted prompt)."}),
+                "normalization": (list(ops.NORMALIZATIONS), {"default": "correction_l1",
+                    "tooltip": "correction_l1 / correction_l2: out = A + r * C, r = min(1, correction_limit * "
+                               "||A|| / ||C||) per image token over all heads; A keeps coefficient 1. legacy_nag: "
+                               "NAG's bound of the whole guided vector (nag_tau, nag_alpha). none: unbounded "
+                               "A + C (can be unstable at high strength)."}),
+                "correction_limit": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 10.0, "step": 0.01,
+                    "tooltip": "Maximum norm of the injected correction relative to the native attention norm of "
+                               "the same token (correction_l1/l2 only). Independent of strength: strength sets the "
+                               "correction, this clips it."}),
+                "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.05,
+                    "tooltip": "legacy_nag normalization only: bound of ||A + C||_1 / ||A||_1."}),
+                "nag_alpha": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "legacy_nag normalization only: blend toward the normalized guided attention."}),
+                "text_attention_gain": ("FLOAT", {"default": 1.0, "min": 0.05, "max": 20.0, "step": 0.05,
+                    "tooltip": "Multiplies the odds of an image query attending to text: adds log(gain) to every "
+                               "image-to-text logit, p' = g p / (1 - p + g p), exactly. 1 is native. Needs "
+                               "partitioned execution. Applies to the positive context and to text references."}),
+                "execution": (list(krea2_asag.EXECUTIONS), {"default": "auto",
+                    "tooltip": "backend: every attention context through the block's own attention backend (as "
+                               "legacy NAG; image_only costs one extra image attention per guided block). "
+                               "partitioned: image rows from exact key partitions with log-sum-exp statistics "
+                               "(PyTorch fused kernels): one image-key attention per guided block for every "
+                               "reference mode; required for text_attention_gain. auto: partitioned when a verified "
+                               "kernel exists for the device and dtype, otherwise backend."}),
+                "projection_enabled": ("BOOLEAN", {"default": False,
+                    "tooltip": "Split the correction into components parallel and orthogonal to the native "
+                               "attention vector of each token before the bound."}),
+                "orthogonal_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                    "tooltip": "Multiplier of the orthogonal component (projection only)."}),
+                "parallel_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                    "tooltip": "Multiplier of the parallel component (projection only). Both 1: unchanged."}),
+                "concept_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 30.0, "step": 0.05,
+                    "tooltip": "Strength of A - A_concept, where A_concept uses concept_conditioning (e.g. the "
+                               "prompt with the emphasized attribute omitted). 0 or disconnected costs nothing."}),
+                "text_residual_enabled": ("BOOLEAN", {"default": False,
+                    "tooltip": "Scale each selected block's attention residual update of the positive text "
+                               "tokens by (1 + text_residual_strength)."}),
+                "text_residual_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Text residual amplification (0 to 1); multiplied by the sigma and stage weights."}),
+                "text_residual_blocks": ("STRING", {"default": "all",
+                    "tooltip": "Blocks for text residual guidance (same syntax as block_selection)."}),
+                "sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Largest evaluated denoiser sigma that is guided (inclusive, compared in FP32)."}),
+                "sigma_end": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Smallest evaluated denoiser sigma that is guided (inclusive, compared in FP32)."}),
+                "sigma_schedule": (list(ops.SIGMA_SCHEDULES), {"default": "constant",
+                    "tooltip": "Strength over the window, u = (sigma - sigma_end) / (sigma_start - sigma_end): "
+                               "constant 1; linear_decay u; linear_rise 1 - u; smooth_* the smoothstep of u."}),
+                "stage_scope": (list(krea2_nag.STAGE_SCOPES), {"default": "planner_only",
+                    "tooltip": "Scale-Locked sampler passes to guide. planner_only guides the low-resolution "
+                               "planner; its result propagates through the later passes."}),
+                "refinement_strength_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                    "tooltip": "Multiplier of every ASAG strength (and log gain) in high-resolution passes."}),
+                "block_selection": ("STRING", {"default": "all",
+                    "tooltip": "Zero-based native blocks that receive the correction, with optional multipliers: "
+                               "'all', 'early', 'middle', 'late' (depth thirds), 'N', 'N-M', e.g. "
+                               "'early:1.5,19-27:0.5'. Unlisted blocks get no correction, but every reference "
+                               "text stream still advances through them."}),
+                "diagnostics": ("BOOLEAN", {"default": False,
+                    "tooltip": "Accumulate compact on-device statistics and log them once per pass. Adds small "
+                               "reductions; never adds model evaluations."}),
+            },
+            "optional": {
+                "reference_conditioning": ("CONDITIONING", {
+                    "tooltip": "Reference prompt for reference_mode=provided_conditioning."}),
+                "concept_conditioning": ("CONDITIONING", {
+                    "tooltip": "Concept reference prompt for concept_strength (e.g. the prompt without the "
+                               "attribute to emphasize). The positive prompt is unchanged."}),
+            },
+        }
+
+    def build(self, preset, enabled, strength, reference_mode, normalization, correction_limit, nag_tau,
+              nag_alpha, text_attention_gain, execution, projection_enabled, orthogonal_retention,
+              parallel_retention, concept_strength, text_residual_enabled, text_residual_strength,
+              text_residual_blocks, sigma_start, sigma_end, sigma_schedule, stage_scope,
+              refinement_strength_scale, block_selection, diagnostics, reference_conditioning=None,
+              concept_conditioning=None):
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        if not enabled:
+            return (None,)
+        return (build_settings(
+            preset, strength=strength, reference_mode=reference_mode, normalization=normalization,
+            correction_limit=correction_limit, nag_tau=nag_tau, nag_alpha=nag_alpha,
+            text_attention_gain=text_attention_gain, execution=execution,
+            projection_enabled=projection_enabled, orthogonal_retention=orthogonal_retention,
+            parallel_retention=parallel_retention, concept_strength=concept_strength,
+            text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
+            text_residual_blocks=text_residual_blocks, sigma_schedule=sigma_schedule,
+            refinement_strength_scale=refinement_strength_scale, block_selection=block_selection,
+            diagnostics=diagnostics, reference_conditioning=reference_conditioning,
+            concept_conditioning=concept_conditioning, sigma_start=sigma_start, sigma_end=sigma_end,
+            stage_scope=stage_scope),)
+
+
+def build_settings(preset, *, sigma_start, sigma_end, stage_scope, **widgets) -> krea2_nag.NAGSettings:
+    """``NAGSettings`` carrying a resolved ``ASAGConfig``."""
+    try:
+        config = krea2_asag.build_config(preset, **widgets)
+    except krea2_asag.ASAGUnsupported as exc:
+        raise ValueError(f"Krea 2 ASAG: {exc}") from None
+    # scale/tau/alpha mirror the legacy_nag parameters for readers of NAGSettings.
+    return krea2_nag.NAGSettings(scale=config.strength, tau=config.nag_tau, alpha=config.nag_alpha,
+                                 stage_scope=stage_scope, sigma_start=sigma_start, sigma_end=sigma_end,
+                                 asag=config)
+
+
+class _NativeRun:
+    """Outer-sample wrapper: per-run counters, verification and log line."""
+
+    def __init__(self, owner):
+        self.owner = owner
+
+    def __call__(self, executor, *args, **kwargs):
+        owner = self.owner
+        owner._stats = krea2_nag.NAGStats()
+        result = executor(*args, **kwargs)
+        owner.verify()
+        logger.info("Krea 2 ASAG (native sampling): %s", owner.describe_stats())
+        diagnostics = owner.describe_diagnostics()
+        if diagnostics is not None:
+            logger.info("Krea 2 ASAG diagnostics (native sampling): %s", diagnostics)
+        return result
+
+
+class Krea2ASAGApply:
+    """Install ASAG on a MODEL clone for stock samplers (no stage concept)."""
+
+    CATEGORY = "sampling/scale_locked"
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "apply"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "model": ("MODEL", {"tooltip": "Native ComfyUI Krea 2 model."}),
+            "asag": (ASAG_TYPE, {"tooltip": "Krea 2 ASAG Settings. stage_scope and refinement_strength_scale "
+                                            "do not apply: every evaluation in the sigma window is guided."}),
+        }}
+
+    def apply(self, model, asag):
+        if asag is None:
+            return (model,)
+        if not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None:
+            raise ValueError("Krea 2 ASAG Apply needs the output of Krea 2 ASAG Settings")
+        settings = replace(asag, stage_scope="all", asag=replace(asag.asag, refinement_strength_scale=1.0))
+        krea2_nag.preflight(model, settings, None)
+        patched = model.clone()
+        owner = krea2_nag.install(patched.model_options, patched, settings, None, "native")
+        if owner is None:
+            return (patched,)
+        patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, _NATIVE_WRAPPER_KEY,
+                                     _NativeRun(owner))
+        logger.info("Krea 2 ASAG installed for native sampling: %s; attention dispatch: %s",
+                    settings.describe(), krea2_nag.describe_backend(model))
+        return (patched,)
+
+
+NODE_CLASS_MAPPINGS = {
+    "Krea2ASAGSettings": Krea2ASAGSettings,
+    "Krea2ASAGApply": Krea2ASAGApply,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "Krea2ASAGSettings": "Krea 2 ASAG Settings (Scale-Locked)",
+    "Krea2ASAGApply": "Krea 2 ASAG Apply (Native Sampling)",
+}

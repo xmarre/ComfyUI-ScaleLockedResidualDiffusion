@@ -80,7 +80,7 @@ API_VERSION = 1
 MODE_EXPLORER_NAG_API = 1
 OPTIONS_KEY = "krea2_nag_v1"
 STAGE_SCOPES = ("all", "planner_only", "refinement_only")
-STAGES = ("planner", "highres")
+STAGES = ("planner", "highres", "native")
 # Conditioning keys whose native Krea 2 meaning is preserved when the
 # negative text conditioning is used as the NAG context. Krea 2 ignores the
 # pooled output and the text attention mask (text fusion runs unmasked).
@@ -170,6 +170,9 @@ class NAGSettings:
             raise Krea2NAGUnsupported(f"unknown Krea 2 sampling stage {stage!r}")
         if self.stage_scope == "all":
             return True
+        if stage == "native":
+            # Stock samplers have no planner/refinement passes.
+            return False
         return (self.stage_scope == "planner_only") == (stage == "planner")
 
     def contains(self, sigma: float) -> bool:
@@ -798,8 +801,26 @@ class _PostInput:
         return out
 
 
+def _selected_backend(owner: Krea2NAG, previous) -> Optional[str]:
+    """Name of a selected non-default attention backend, or None for plain PyTorch/global dispatch."""
+    if previous is not None:
+        if is_core_attention_backend(previous):
+            from comfy.ldm.modules import attention
+            backend = previous.__closure__[0].cell_contents
+            return None if backend is attention.attention_pytorch else "Comfy Kitchen INT8 (model selector)"
+        return "Sol-Krea2" if getattr(previous, "_sol_krea2_owner", None) is not None else "KJ Sage"
+    methods = sorted({str(getattr(getattr(b.attn, "comfy_attention", None), "method", None))
+                      for b in owner.inner.blocks
+                      if getattr(getattr(b.attn, "comfy_attention", None), "function", None) is not None})
+    return ("per-block ComfyAttention " + ",".join(methods)) if methods else None
+
+
 def _resolve_execution(owner: Krea2NAG, device, dtype, previous):
-    """('backend' | 'partitioned', kernel) for an ASAG evaluation on ``device``."""
+    """('backend' | 'partitioned', kernel) for an ASAG evaluation on ``device``.
+
+    ``auto`` keeps a selected quantized or approximate attention backend
+    (backend execution) unless rebalancing needs partition statistics.
+    """
     cfg = owner.asag
     if cfg.execution == "backend":
         if cfg.needs_partitions:
@@ -807,6 +828,11 @@ def _resolve_execution(owner: Krea2NAG, device, dtype, previous):
                 "text_attention_gain != 1 needs execution=partitioned (exact text-mass rebalancing needs "
                 "attention log-sum-exp statistics, which the block attention backends do not return)"
             )
+        return "backend", None
+    selected = _selected_backend(owner, previous)
+    if cfg.execution == "auto" and selected is not None and not cfg.needs_partitions:
+        _log_once(owner, ("auto", selected),
+                  "Krea 2 ASAG execution=auto keeps the selected attention backend (%s): backend execution", selected)
         return "backend", None
     eligible = previous is None or is_core_attention_backend(previous) or is_kj_loader_sage(previous)
     if not eligible:
@@ -817,13 +843,27 @@ def _resolve_execution(owner: Krea2NAG, device, dtype, previous):
         head_dim = owner.inner.blocks[0].attn.headdim
         kernel, failures = ops.lse_kernel(device, dtype, head_dim)
     if kernel is not None:
+        _log_once(owner, ("partitioned", kernel.name, str(device), str(dtype)),
+                  "Krea 2 ASAG partitioned execution: guided blocks compute image-row attention with %s on %s %s "
+                  "(exact log-sum-exp recombination)%s", kernel.name, device, dtype,
+                  "" if selected is None else "; positive text rows keep " + selected)
         return "partitioned", kernel
     if cfg.execution == "partitioned" or cfg.needs_partitions:
         raise Krea2NAGUnsupported(
             "Krea 2 ASAG partitioned execution is unavailable on %s %s (%s); use execution=backend and "
             "text_attention_gain=1" % (device, dtype, "; ".join(failures) or "no fused LSE kernel")
         )
+    _log_once(owner, ("fallback", str(device), str(dtype)),
+              "Krea 2 ASAG execution=auto: no verified partition kernel on %s %s (%s); backend execution",
+              device, dtype, "; ".join(failures))
     return "backend", None
+
+
+def _log_once(owner, key, message, *args):
+    seen = owner.__dict__.setdefault("_logged", set())
+    if key not in seen:
+        seen.add(key)
+        _LOGGER.info(message, *args)
 
 
 @dataclass
