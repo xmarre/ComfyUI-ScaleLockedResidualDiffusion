@@ -114,6 +114,7 @@ def _node(planned=()):
         "krea2_sa_solver_options": lambda model, **kwargs: kwargs,
         "sa_native_only_scope": lambda enabled: (native_only.append(enabled), nullcontext())[1],
         "krea2_nag": krea2_nag,
+        "ASAG_TYPE": "KREA2_ASAG",
         "krea2_nag_scope": lambda settings: nullcontext(None),
         "SNR_SOLVER_NAMES": frozenset({"er_sde", "sa_solver", "sa_solver_pece"}),
         "ScaleLockConfig": SimpleNamespace,
@@ -201,7 +202,10 @@ def test_existing_widget_slots_and_explicit_defaults():
         "stage_profiling",
         "restart_noise",
         "img2img_step_increment",
+        # Socket-only input (no widget slot): saved widget values keep their positions.
+        "asag",
     ]
+    assert schema["optional"]["asag"][0] == "KREA2_ASAG"
     assert schema["optional"]["highres_sampler_name"][0] == ["same_as_planner", *SAMPLERS]
     assert schema["optional"]["highres_sampler_name"][1]["default"] == "same_as_planner"
     assert schema["optional"]["final_sampler_name"][0] == ["same_as_highres", *SAMPLERS]
@@ -213,7 +217,9 @@ def test_existing_widget_slots_and_explicit_defaults():
     assert schema["optional"]["img2img_step_increment"][1]["default"] == 0
     assert schema["optional"]["nag_enabled"][1]["default"] is False
     assert [schema["optional"][k][1]["default"] for k in NAG_WIDGETS[1:]] == [3.0, 2.5, 0.25, "all", 1.0, 0.0]
-    assert schema["optional"]["nag_stage_scope"][0] == ["all", "planner_only", "refinement_only"]
+    assert schema["optional"]["nag_stage_scope"][0] == [
+        "all", "planner_only", "refinement_only", "intermediate_only", "planner_and_intermediate", "final_only"
+    ]
     assert schema["optional"]["nag_tau"][1]["min"] == 1.0
     assert schema["optional"]["patch_lattice_correction"][0] == ["off", "final_latent"]
     assert schema["optional"]["patch_lattice_correction"][1]["default"] == "off"
@@ -928,6 +934,9 @@ def test_nag_window_outside_base_knots_is_not_rejected_for_refinement_scopes(kwa
           nag_sigma_start=0.65, nag_sigma_end=0.6), "planner_only has no effect"),
     (dict(composition_lock_sigma=0.0, nag_stage_scope="refinement_only"),
      "fully locks every target step.*raise composition_lock_sigma"),
+    # upscale_only denoises only the planner: a wider scope guides only the planner too.
+    (dict(regeneration_mode="planner_final_upscale_only", nag_stage_scope="all",
+          nag_sigma_start=0.65, nag_sigma_end=0.6), r"all has no effect \(the planner is its only active stage\)"),
 ])
 def test_conclusively_ineffective_nag_is_rejected_before_sampling(kwargs, message):
     node, calls, args = _node()
@@ -1187,3 +1196,129 @@ def test_invalid_img2img_step_increment_is_rejected_before_sampling(value):
     with pytest.raises(ValueError, match="img2img_step_increment"):
         node.sample(*args, img2img_step_increment=value)
     assert not calls
+
+
+def _asag_settings_node():
+    # Production ASAG settings node and builder on the standalone runtime modules.
+    source = ast.parse((ROOT / "asag_nodes.py").read_text())
+    body = [n for n in source.body if (isinstance(n, ast.ClassDef) and n.name == "Krea2ASAGSettings")
+            or (isinstance(n, ast.FunctionDef) and n.name == "build_settings")]
+    assert len(body) == 2
+    namespace = {"krea2_asag": krea2_nag.asag_config, "krea2_nag": krea2_nag, "ops": krea2_nag.ops,
+                 "ASAG_TYPE": "KREA2_ASAG"}
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(ROOT / "asag_nodes.py"), "exec"), namespace)
+    return namespace["Krea2ASAGSettings"]()
+
+
+def test_asag_example_workflow_uses_valid_node_inputs(monkeypatch):
+    import json
+    workflow = json.loads((ROOT / "workflows" / "krea2-asag.api.json").read_text())
+    samplers = [n for n in workflow.values() if n["class_type"] == "Krea2TurboFlowAlignedRegenerate"]
+    settings_nodes = {k: n for k, n in workflow.items() if n["class_type"] == "Krea2ASAGSettings"}
+    assert len(samplers) == 1 and len(settings_nodes) == 1
+    inputs = samplers[0]["inputs"]
+    (settings_id, settings_node), = settings_nodes.items()
+    assert inputs["asag"] == [settings_id, 0]
+    assert inputs["nag_enabled"] is False and inputs["cfg"] == 1.0
+
+    asag_node = _asag_settings_node()
+    asag_schema = asag_node.INPUT_TYPES()
+    asag_declared = {**asag_schema["required"], **asag_schema.get("optional", {})}
+    asag_inputs = settings_node["inputs"]
+    assert set(asag_inputs) == set(asag_schema["required"])
+    for name, value in asag_inputs.items():
+        spec = asag_declared[name]
+        if isinstance(spec[0], list):
+            assert value in spec[0], name
+        elif len(spec) > 1 and "min" in spec[1]:
+            assert spec[1]["min"] <= value <= spec[1]["max"], name
+    settings, = asag_node.build(**asag_inputs)
+    assert settings.asag is not None and settings.asag.preset == "direct_semantic"
+    assert settings.stage_scope == "planner_only"
+
+    node, calls, args = _node()
+    schema = node.INPUT_TYPES()
+    declared = {**schema["required"], **schema["optional"]}
+    widgets = {k: v for k, v in inputs.items() if not isinstance(v, list)}
+    assert set(widgets) <= set(declared)
+    for name, value in widgets.items():
+        spec = declared[name]
+        if isinstance(spec[0], list):
+            assert value in spec[0], name
+        elif len(spec) > 1 and "min" in spec[1]:
+            assert spec[1]["min"] <= value <= spec[1]["max"], name
+    monkeypatch.setattr(krea2_nag, "preflight", lambda *a, **k: None)
+    # The stub model has no Krea 2 blocks; every scoped stage is active.
+    monkeypatch.setattr(krea2_nag, "active_stages", lambda model, settings, stages=None:
+                        krea2_nag.scoped_stages(settings, stages))
+    monkeypatch.setattr(krea2_nag, "describe_backend", lambda model: "stub")
+    scoped = []
+    type(node).sample.__globals__["krea2_nag_scope"] = lambda value: (scoped.append(value), nullcontext(None))[1]
+    model, positive, negative, latent = args[:4]
+    for name in ("seed", "planner_megapixels", "coarse_lock_strength", "mid_lock_strength"):
+        widgets.pop(name)
+    node.sample(model, positive, negative, latent, inputs["seed"], inputs["planner_megapixels"],
+                inputs["coarse_lock_strength"], inputs["mid_lock_strength"], asag=settings, **widgets)
+    assert len(calls) == 1
+    assert scoped == [settings]
+
+
+@pytest.mark.parametrize("scope, mode", [("planner_only", None), ("all", "planner_final_upscale_only")])
+@pytest.mark.parametrize("schedule, rejected", [("linear_rise", True), ("smooth_rise", True),
+                                                ("linear_decay", False), ("constant", False)])
+def test_planner_only_window_whose_only_planner_sigma_has_zero_ramp_weight_is_rejected(
+        schedule, rejected, scope, mode, monkeypatch):
+    # The 12-step linear test schedule has knots at k/12; [0.55, 7/12] holds only 7/12, the window's
+    # high-noise edge, where a *_rise schedule has weight 0 (a native evaluation).
+    settings = krea2_nag.NAGSettings(
+        sigma_start=7.0 / 12.0, sigma_end=0.55, stage_scope=scope,
+        asag=krea2_nag.asag_config.ASAGConfig(sigma_schedule=schedule))
+    assert settings.contains(7.0 / 12.0) and not settings.contains(0.5)
+    assert (settings.schedule_weight(7.0 / 12.0) == 0.0) == rejected
+    monkeypatch.setattr(krea2_nag, "preflight", lambda *a, **k: ("planner",))
+    monkeypatch.setattr(krea2_nag, "active_stages", lambda model, settings, stages=None:
+                        krea2_nag.scoped_stages(settings, stages))
+    monkeypatch.setattr(krea2_nag, "describe_backend", lambda model: "stub")
+    node, calls, args = _node()
+    monkeypatch.setitem(type(node).sample.__globals__, "krea2_nag_scope", lambda value: nullcontext(None))
+    extra = {} if mode is None else {"regeneration_mode": mode}
+    if rejected:
+        with pytest.raises(ValueError, match=f"weight 0.*{scope} has no effect"):
+            node.sample(*args, asag=settings, **extra)
+        assert calls == []
+    else:
+        node.sample(*args, asag=settings, **extra)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("scope, mode, stages, expected", [
+    ("intermediate_only", "planner_final_img2img", "2", ("intermediate",)),
+    ("planner_and_intermediate", "planner_final_img2img", "2", ("planner", "intermediate")),
+    ("final_only", "planner_final_img2img", "2", ("final",)),
+    ("final_only", "trajectory", "", ("final",)),
+    ("planner_and_intermediate", "trajectory", "", ("planner",)),
+    ("intermediate_only", "planner_final_native_refine", "", ("intermediate",)),
+    ("intermediate_only", "trajectory", "", None),
+    ("final_only", "planner_final_native_refine", "", None),
+    ("intermediate_only", "planner_final_upscale_only", "2", None),
+    ("final_only", "planner_final_upscale_only", "", None),
+])
+def test_resolution_role_preflight(scope, mode, stages, expected, monkeypatch):
+    node, calls, args = _node()
+    seen = []
+    def preflight(*a, **k):
+        seen.append(k["stages"])
+    monkeypatch.setattr(krea2_nag, "preflight", preflight)
+    monkeypatch.setattr(krea2_nag, "describe_backend", lambda model: "stub")
+    kwargs = dict(nag_enabled=True, nag_stage_scope=scope, regeneration_mode=mode,
+                  stage_megapixels=stages, max_stage_upscale=0.0, composition_lock_sigma=0.7,
+                  img2img_start_sigma=0.6)
+    if mode == "planner_final_native_refine":
+        kwargs["latent_upscale_method"] = "sesqui_wan21"
+    if expected is None:
+        with pytest.raises(ValueError, match="no matching diffusion stage"):
+            node.sample(*args, **kwargs)
+        assert not calls and not seen
+    else:
+        node.sample(*args, **kwargs)
+        assert len(calls) == 1 and seen == [expected]
