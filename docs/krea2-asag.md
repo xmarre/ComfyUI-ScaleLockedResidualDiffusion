@@ -407,7 +407,12 @@ image-token count. In contrast, backend execution of a text-reference
 contrast evaluates the expensive image-key interaction in each full context.
 Partitioned execution uses a qualified fused LSE kernel, not necessarily the
 selected quantized backend, so this reduction in attention work is not a
-wall-clock speedup guarantee. The competition-only operator still needs both
+wall-clock speedup guarantee. `partitioned_int8` computes the image-key
+partition, the only partition whose cost grows with the square of the image
+size, with Comfy Kitchen's INT8 attention, the kernel of the Comfy Kitchen
+INT8 route. A guided block then performs the same quadratic work as one
+native block on that route; the remaining partitions and the combination are
+linear in image tokens. The competition-only operator still needs both
 positive and reference text outputs and their masses. With diagnostics off,
 it does not allocate the unused content term (and vice versa for content-only).
 Do not replace it with uniform text-key odds amplification to save compute;
@@ -470,6 +475,12 @@ ASAG lays out every attention call according to its route:
   kernel on CPU). Positive text rows keep a rectangular block route (else the
   partition kernel). This replaces the selected route's image-row attention.
 - `backend_key_bias`: see [Text-attention rebalancing](#text-attention-rebalancing).
+- `partitioned_int8`: `partitioned`, except that the image-key partition
+  (image queries over image keys) uses Comfy Kitchen INT8 attention with
+  log-sum-exp output. Every text-key partition (positive text, references),
+  every reference text row and the positive text rows on square-only routes
+  stay on the exact kernel. Opt-in only: `auto` never selects it, and no
+  preset uses it. See [Quantized image-key partition](#quantized-image-key-partition).
 - `auto` (default): keeps the selected routes (`backend`) unless the operator
   needs partition statistics (rebalancing, or non-neutral content/competition
   weights), in which case it uses `partitioned`. When every block's route is
@@ -495,6 +506,49 @@ sequence lengths. When no kernel qualifies, `partitioned`, rebalancing and the
 decomposition fail at the first guided evaluation with the reasons; `auto`
 without such needs falls back to `backend`.
 
+### Quantized image-key partition
+
+`partitioned_int8` needs a Comfy Kitchen build whose `int8_attention`
+accepts `return_lse=True` (natural-log LSE of the original logits, with the
+key-stabilization anchor shift restored) on a CUDA GPU, and FP16 or BF16
+activations. The exact kernel must also qualify, because the text-key
+partitions use it.
+
+**Why only the image-key partition.** Let `lse_I` be the image-key LSE of an
+image query, and `lse_T`, `lse_R` the LSEs of the positive and reference text
+keys. The masses are `p = sigmoid(lse_T - lse_I + log g)` and
+`q = sigmoid(lse_R - lse_I + log g)`. An error `e` in `lse_I` is common to
+both. Since `|d log sigmoid'(x)/dx| <= 1`, it scales `p`, `q` and `p - q` by
+factors in `[exp(-|e|), exp(|e|)]`, and `sign(p - q) = sign(lse_T - lse_R)`
+does not depend on `lse_I`. So the competition term
+`(p - q) ((T + R)/2 - I)` cannot change sign through the quantized partition,
+and its coefficient's relative error is at most `exp(|e|) - 1`. Quantizing a
+text-key partition would break this, because errors in `lse_T` and `lse_R`
+are independent: near `p = q` they could reverse the competition. The image
+partition output `I` carries the INT8 attention error, as on the native INT8
+route.
+
+**Qualification.** A separate quantized contract applies, with unchanged
+exact-kernel tolerances. It runs once per process, device, dtype and head
+size, at the first guided evaluation, against an FP64 reference on small
+problems:
+- a short strided key partition;
+- a long key partition with unequal query length;
+- keys with a large common component, where Comfy Kitchen subtracts an anchor
+  key, so an unrestored shift would be off by tens of nats.
+
+Each must satisfy the structural contract and have finite values, LSE error
+at most 0.05 nats and output relative RMS error at most 0.03. Two near-equal
+halves of a key set must then recombine to FP64 joint attention within the
+same bounds, and their partition mass must be within 0.02.
+
+If the build lacks `return_lse`, Comfy Kitchen is unavailable, the device is
+not CUDA, or a probe fails, the first guided evaluation stops with the
+reasons. There is no silent fallback to `partitioned` or `backend`.
+
+Passing establishes conventions and accuracy on small problems only. It says
+nothing about speed, memory use or image quality at production sizes.
+
 **Approximate routes.** With `backend` execution on a quantized or sparse
 route, `B` and each reference are separate approximate attention calls. Their
 approximation errors do not cancel in `B - R`; with `image_only` the
@@ -507,7 +561,7 @@ context, so `B - R_g` equals `p (T - I)` only up to the backend's error.
   order with ASAG or NAG and with any token threshold: it re-installs its own
   attention override at every sampling step. Bypass the node.
 - Sol-Krea2 with `image_only` references, concept guidance, `partitioned`
-  execution, rebalancing or decomposition, or a zero reference without a
+  or `partitioned_int8` execution, rebalancing or decomposition, or a zero reference without a
   snapshotted length (the native Apply node has no positive prompt at
   installation; use `provided_conditioning` there). Sol supports one text
   reference with `backend` execution. Blocks that do not use a reference do not
@@ -551,7 +605,7 @@ blocks `all`.
 | `correction_limit` | 1.0 | 0.01–10 | Maximum correction-to-baseline norm ratio (`correction_*`). |
 | `nag_tau`, `nag_alpha` | 2.5, 0.25 | 1–10, 0–1 | Only for `legacy_nag`. |
 | `text_attention_gain` | 1.0 | 0.05–20 | Odds multiplier `g` for text keys. |
-| `execution` | auto | auto, backend, partitioned, backend_key_bias | See [Execution](#execution-and-backends). |
+| `execution` | auto | auto, backend, partitioned, backend_key_bias, partitioned_int8 | See [Execution](#execution-and-backends). |
 | `projection_enabled` | false | | Enables the projection (all retentions 1: no effect). |
 | `orthogonal_retention`, `parallel_retention` | 1.0 | 0–4 | Projection weights. |
 | `expansive_retention`, `contractive_retention` | 1.0 | 0–4 | Parallel-component weight for `k > 0` / `k < 0`. |
@@ -590,6 +644,7 @@ text tokens `N_r`):
 | `image_only`, `backend` | One image-over-image attention (`N_i x N_i`). |
 | `zero_conditioning` or `provided_conditioning`, `backend` | One image attention over [reference text | image], plus the reference text rows. |
 | any reference, `partitioned` | The native joint attention is replaced by one image-key partition shared by the baseline and all references, plus small text-key partitions (`N_i x N_t`, `N_i x N_r`). |
+| any reference, `partitioned_int8` | As `partitioned`, with the `N_i x N_i` image-key partition on Comfy Kitchen INT8 attention (the quadratic work of one native block on the INT8 route). |
 | rebalancing, `backend_key_bias` | Image and text queries in separate backend calls (positive and each used text reference); no extra image-key work beyond `backend`. |
 | reference unused in a block | Only its text rows advance (`N_r` queries over [reference text | image]; on square-only routes the full context). |
 | concept guidance | One reference text stream and its attention. |
@@ -613,7 +668,8 @@ native_forwards=.. nag_forwards=.. unguided_forwards=.. guided_attention_calls=.
 guided_sigma_range=[..] image_correction_calls=.. rebalanced_calls=..
 text_residual_calls=.. reference_propagations=.. reference_attention_calls=..
 extra_backend_attention_calls=.. partition_attention_calls=..
-execution=backend|partitioned|key_bias routes=.. schedule_weight_range=[..]
+quantized_partition_calls=..
+execution=backend|partitioned|partitioned_int8|key_bias routes=.. schedule_weight_range=[..]
 ```
 
 `guided_attention_calls` counts intercepted native block attention calls (it
@@ -622,7 +678,8 @@ must equal guided evaluations x blocks, or the run fails);
 correction; `rebalanced_calls` blocks whose image rows were rebalanced;
 `reference_propagations` reference text streams advanced through a block;
 `extra_backend_attention_calls` and `partition_attention_calls` the attention
-kernel calls beyond the native ones.
+kernel calls beyond the native ones; `quantized_partition_calls` the
+partition calls that used the INT8 image-key kernel.
 
 With `diagnostics` on (off by default), an additional line reports RMS values.
 Each value is averaged over its own population, which its name states:
@@ -680,6 +737,10 @@ evaluations, and change no output.
 - *"partitioned execution is unavailable on ..."*: no fused log-sum-exp
   kernel passed the self-check for that device and dtype; use
   `execution = backend` and `text_attention_gain = 1`.
+- *"execution=partitioned_int8 is unavailable on ..."*: the reasons name the
+  missing piece: a Comfy Kitchen build without `int8_attention(...,
+  return_lse=True)`, no CUDA device, FP32 activations, or a failed quantized
+  qualification probe. Use `execution = partitioned` for exact partitions.
 - `nag_forwards=0` in the log: the window contains no evaluated sigma of the
   passes in scope; widen the window or change `stage_scope`.
 - Over-saturated or blown-out results: lower `strength`, lower
@@ -745,8 +806,25 @@ initialized model:
   independence, interruption cleanup, repeatability, the native apply node,
   and Spectrum forecasting with constant and ramped schedules.
 
-Not verified: image quality on real Krea 2 checkpoints, any GPU execution
-(the CUDA flash and memory-efficient kernels are guarded by the one-time FP64
-self-check; Comfy Kitchen INT8 key-bias execution and its prepared-mask path
-are not run by these tests), and the performance or memory use of the
-partitioned and key-bias paths relative to the selected backends.
+`partitioned_int8` (CPU, stand-in kernels): it is resolved only when
+requested. Its image-key kernel receives only image-over-image problems. An
+exact stand-in reproduces `partitioned` bitwise. An INT8-like stand-in
+(per-row INT8 Q/K/V, 8-bit probabilities) stays within 0.2% of the output
+scale on the native transformer. A missing kernel is an error. The quantized
+qualification accepts exact and INT8-like kernels, and rejects:
+- base-2 or anchor-shifted LSE;
+- wrong shapes;
+- non-finite values;
+- inaccurate outputs;
+- biased partitions.
+
+The sign and ratio bounds above are checked numerically.
+
+Not verified: image quality on real Krea 2 checkpoints; any GPU execution;
+and the performance or memory use of the partitioned, `partitioned_int8` and
+key-bias paths relative to the selected backends. In particular, these tests
+do not run:
+- the CUDA flash and memory-efficient kernels, which are guarded by the
+  one-time FP64 self-check;
+- Comfy Kitchen INT8 key-bias execution and its prepared-mask path;
+- Comfy Kitchen INT8 attention with `return_lse`.

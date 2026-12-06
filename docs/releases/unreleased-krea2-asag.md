@@ -28,6 +28,15 @@
   - Presets `legacy_nag`, `direct_semantic` (default), `semantic_rebalance`,
     `projected_semantic`, `matched_prompt`, `advanced`. The resolved
     configuration is logged.
+  - `execution = partitioned_int8` (opt-in): partitioned execution whose
+    image-key partition uses Comfy Kitchen INT8 attention with log-sum-exp
+    output, so the quadratic attention work of a guided block matches one
+    native block on the INT8 route. Every text-key partition stays exact, so
+    INT8 error cannot flip the sign of the competition term. It needs a
+    Comfy Kitchen build with `int8_attention(..., return_lse=True)` on CUDA
+    and is qualified at first use against FP64 under a separate quantized
+    contract. When unavailable it is an error, never a silent fallback.
+    `auto`, the presets and saved workflows never select it.
   - Route-aware attention: each block's effective route (override, per-block
     preference or global function) determines the call layout (square-only
     and order-sensitive routes are respected); `execution = auto` keeps the
