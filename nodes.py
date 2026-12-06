@@ -15,6 +15,8 @@ from .resolution import DISPLAY_NAME as RESOLUTION_DISPLAY_NAME, MAX_MEGAPIXELS,
 from .diagnostic_load import SLRDLoadKrea2HandoffDiagnostics
 from .krea2_flow import patch_lattice_metrics, remove_patch_lattice
 from . import krea2_nag
+from .asag_nodes import ASAG_TYPE, NODE_CLASS_MAPPINGS as ASAG_NODE_CLASS_MAPPINGS, \
+    NODE_DISPLAY_NAME_MAPPINGS as ASAG_NODE_DISPLAY_NAME_MAPPINGS
 from .spectral_progressive import CALIBRATION_TYPE, build_calibration, describe_calibration, parse_transition_sigmas
 from .slrd_runtime import (
     LOCK_SCHEDULE_OPTIONS,
@@ -236,13 +238,25 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
     """
     if settings is None:
         return None
+    label = "NAG" if settings.asag is None else "ASAG"
     if settings.identity:
-        logger.info("Krea 2 NAG: nag_scale or nag_alpha is 0, an exact identity; native attention is used")
+        logger.info("Krea 2 %s: the configuration is an exact identity; native attention is used", label)
+        return None
+    try:
+        stages = krea2_nag.active_stages(model, settings)
+    except krea2_nag.Krea2NAGUnsupported:
+        raise
+    except ValueError as exc:  # ASAG configuration errors
+        raise krea2_nag.Krea2NAGUnsupported(str(exc)) from None
+    if not stages:
+        logger.info("Krea 2 %s: the effective operator of every stage in stage_scope=%s is an exact identity "
+                    "(block multipliers, stage multiplier or strengths are zero); nothing is installed",
+                    label, settings.stage_scope)
         return None
     if float(cfg) != 1.0:
         raise ValueError(
-            "Krea 2 NAG requires cfg 1.0. NAG supplies the negative guidance inside attention; "
-            "classifier-free guidance on top of it is not a supported combination"
+            "Krea 2 %s requires cfg 1.0. It supplies its guidance inside attention; "
+            "classifier-free guidance on top of it is not a supported combination" % label
         )
     if regeneration_mode == "planner_final_upscale_only" and settings.stage_scope == "refinement_only":
         raise ValueError(
@@ -282,9 +296,14 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
             "mask the target model still runs, but its output is discarded); choose all or planner_only, or "
             "raise composition_lock_sigma so that target steps below it are released to the refinement model"
         )
-    krea2_nag.preflight(model, settings, negative, positive)
-    logger.info("Krea 2 NAG enabled: %s; attention dispatch: %s",
-                settings.describe(), krea2_nag.describe_backend(model))
+    try:
+        krea2_nag.preflight(model, settings, negative, positive, stages=stages)
+    except krea2_nag.Krea2NAGUnsupported:
+        raise
+    except ValueError as exc:  # ASAG configuration errors
+        raise krea2_nag.Krea2NAGUnsupported(str(exc)) from None
+    logger.info("Krea 2 %s enabled: %s; attention dispatch: %s",
+                label, settings.describe(), krea2_nag.describe_backend(model))
     return settings
 
 
@@ -311,6 +330,9 @@ def _report_krea2_nag(request) -> None:
             continue
         logger.info("Krea 2 NAG pass %d (%s): requested_predictions=%d %s", index, owner.stage,
                     stats.requests, owner.describe_stats())
+        diagnostics = owner.describe_diagnostics() if owner.asag is not None else None
+        if diagnostics is not None:
+            logger.info("Krea 2 ASAG diagnostics pass %d (%s): %s", index, owner.stage, diagnostics)
         if stats.active_forwards == 0:
             logger.warning("Krea 2 NAG pass %d (%s): no evaluated sigma was inside the NAG sigma window",
                            index, owner.stage)
@@ -626,6 +648,9 @@ class Krea2TurboFlowAlignedRegenerate:
                                "retimed, uniformly in flow time from the unchanged img2img_start_sigma to zero. "
                                "The final stage retains the exact native suffix; the forward-noise level is unchanged. "
                                "Inactive in other modes and without intermediate stages."}),
+                "asag": (ASAG_TYPE, {
+                    "tooltip": "Optional Krea 2 ASAG Settings (Adaptive Semantic Attention Guidance). Replaces the "
+                               "nag_* widgets for this run; nag_enabled must be off. Requires cfg 1.0."}),
             },
         }
 
@@ -684,11 +709,21 @@ class Krea2TurboFlowAlignedRegenerate:
         stage_profiling=False,
         restart_noise="coupled",
         img2img_step_increment=0,
+        asag=None,
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
         nag_settings = None
-        if nag_enabled:
+        if asag is not None:
+            if not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None:
+                raise ValueError("the asag input needs the output of Krea 2 ASAG Settings")
+            if nag_enabled:
+                raise ValueError(
+                    "nag_enabled and an enabled asag input are mutually exclusive: ASAG's legacy_nag preset "
+                    "reproduces NAG; turn nag_enabled off or disable the ASAG Settings node"
+                )
+            nag_settings = asag
+        elif nag_enabled:
             nag_settings = krea2_nag.NAGSettings(
                 scale=nag_scale, tau=nag_tau, alpha=nag_alpha, stage_scope=nag_stage_scope,
                 sigma_start=nag_sigma_start, sigma_end=nag_sigma_end,
@@ -2560,6 +2595,7 @@ NODE_CLASS_MAPPINGS = {
     "ScaleLockedDetailerHookProvider": ScaleLockedDetailerHookProvider,
     "SLRDLoadKrea2HandoffDiagnostics": SLRDLoadKrea2HandoffDiagnostics,
     "Krea2SpectralCalibration": Krea2SpectralCalibration,
+    **ASAG_NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2573,5 +2609,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ScaleLockedDetailerHookProvider": "Scale-Locked Detailer Hook Provider",
     "SLRDLoadKrea2HandoffDiagnostics": "Scale-Locked Load Krea 2 Handoff Diagnostics",
     "Krea2SpectralCalibration": "Krea 2 Spectral Calibration (Scale-Locked)",
+    **ASAG_NODE_DISPLAY_NAME_MAPPINGS,
 }
 

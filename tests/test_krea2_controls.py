@@ -114,6 +114,7 @@ def _node(planned=()):
         "krea2_sa_solver_options": lambda model, **kwargs: kwargs,
         "sa_native_only_scope": lambda enabled: (native_only.append(enabled), nullcontext())[1],
         "krea2_nag": krea2_nag,
+        "ASAG_TYPE": "KREA2_ASAG",
         "krea2_nag_scope": lambda settings: nullcontext(None),
         "SNR_SOLVER_NAMES": frozenset({"er_sde", "sa_solver", "sa_solver_pece"}),
         "ScaleLockConfig": SimpleNamespace,
@@ -201,7 +202,10 @@ def test_existing_widget_slots_and_explicit_defaults():
         "stage_profiling",
         "restart_noise",
         "img2img_step_increment",
+        # Socket-only input (no widget slot): saved widget values keep their positions.
+        "asag",
     ]
+    assert schema["optional"]["asag"][0] == "KREA2_ASAG"
     assert schema["optional"]["highres_sampler_name"][0] == ["same_as_planner", *SAMPLERS]
     assert schema["optional"]["highres_sampler_name"][1]["default"] == "same_as_planner"
     assert schema["optional"]["final_sampler_name"][0] == ["same_as_highres", *SAMPLERS]
@@ -1187,3 +1191,68 @@ def test_invalid_img2img_step_increment_is_rejected_before_sampling(value):
     with pytest.raises(ValueError, match="img2img_step_increment"):
         node.sample(*args, img2img_step_increment=value)
     assert not calls
+
+
+def _asag_settings_node():
+    # Production ASAG settings node and builder on the standalone runtime modules.
+    source = ast.parse((ROOT / "asag_nodes.py").read_text())
+    body = [n for n in source.body if (isinstance(n, ast.ClassDef) and n.name == "Krea2ASAGSettings")
+            or (isinstance(n, ast.FunctionDef) and n.name == "build_settings")]
+    assert len(body) == 2
+    namespace = {"krea2_asag": krea2_nag.asag_config, "krea2_nag": krea2_nag, "ops": krea2_nag.ops,
+                 "ASAG_TYPE": "KREA2_ASAG"}
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(ROOT / "asag_nodes.py"), "exec"), namespace)
+    return namespace["Krea2ASAGSettings"]()
+
+
+def test_asag_example_workflow_uses_valid_node_inputs(monkeypatch):
+    import json
+    workflow = json.loads((ROOT / "workflows" / "krea2-asag.api.json").read_text())
+    samplers = [n for n in workflow.values() if n["class_type"] == "Krea2TurboFlowAlignedRegenerate"]
+    settings_nodes = {k: n for k, n in workflow.items() if n["class_type"] == "Krea2ASAGSettings"}
+    assert len(samplers) == 1 and len(settings_nodes) == 1
+    inputs = samplers[0]["inputs"]
+    (settings_id, settings_node), = settings_nodes.items()
+    assert inputs["asag"] == [settings_id, 0]
+    assert inputs["nag_enabled"] is False and inputs["cfg"] == 1.0
+
+    asag_node = _asag_settings_node()
+    asag_schema = asag_node.INPUT_TYPES()
+    asag_declared = {**asag_schema["required"], **asag_schema.get("optional", {})}
+    asag_inputs = settings_node["inputs"]
+    assert set(asag_inputs) == set(asag_schema["required"])
+    for name, value in asag_inputs.items():
+        spec = asag_declared[name]
+        if isinstance(spec[0], list):
+            assert value in spec[0], name
+        elif len(spec) > 1 and "min" in spec[1]:
+            assert spec[1]["min"] <= value <= spec[1]["max"], name
+    settings, = asag_node.build(**asag_inputs)
+    assert settings.asag is not None and settings.asag.preset == "direct_semantic"
+    assert settings.stage_scope == "planner_only"
+
+    node, calls, args = _node()
+    schema = node.INPUT_TYPES()
+    declared = {**schema["required"], **schema["optional"]}
+    widgets = {k: v for k, v in inputs.items() if not isinstance(v, list)}
+    assert set(widgets) <= set(declared)
+    for name, value in widgets.items():
+        spec = declared[name]
+        if isinstance(spec[0], list):
+            assert value in spec[0], name
+        elif len(spec) > 1 and "min" in spec[1]:
+            assert spec[1]["min"] <= value <= spec[1]["max"], name
+    monkeypatch.setattr(krea2_nag, "preflight", lambda *a, **k: None)
+    # The stub model has no Krea 2 blocks; every scoped stage is active.
+    monkeypatch.setattr(krea2_nag, "active_stages", lambda model, settings, stages=None:
+                        krea2_nag.scoped_stages(settings, stages))
+    monkeypatch.setattr(krea2_nag, "describe_backend", lambda model: "stub")
+    scoped = []
+    type(node).sample.__globals__["krea2_nag_scope"] = lambda value: (scoped.append(value), nullcontext(None))[1]
+    model, positive, negative, latent = args[:4]
+    for name in ("seed", "planner_megapixels", "coarse_lock_strength", "mid_lock_strength"):
+        widgets.pop(name)
+    node.sample(model, positive, negative, latent, inputs["seed"], inputs["planner_megapixels"],
+                inputs["coarse_lock_strength"], inputs["mid_lock_strength"], asag=settings, **widgets)
+    assert len(calls) == 1
+    assert scoped == [settings]
