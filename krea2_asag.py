@@ -2,19 +2,24 @@
 
 ASAG generalizes the Scale-Locked Krea 2 NAG runtime (``krea2_nag``). The
 runtime, its stage/sigma window, installation, ModeExplorer and Spectrum
-contracts are shared; this module only defines and validates the ASAG
-operator configuration and its presets. See ``docs/krea2-asag.md``.
+contracts are shared; this module defines and validates the ASAG operator
+configuration, its presets, and the effective per-block operator plan.
+See ``docs/krea2-asag.md``.
 
 Operator, per guided block and image token (features = all heads)::
 
-    B      = baseline attention: native joint attention, or its exact
-             text-odds rebalancing when text_attention_gain != 1
-    R_g    = global reference attention (zero / provided conditioning text,
-             or image-only attention), same image Q/K/V
-    R_c    = concept reference attention (optional conditioning)
-    C      = w * (strength * (B - R_g) + concept_strength * (B - R_c))
-    C      = orthogonal * C_perp + parallel * C_par   (optional, relative to B)
-    out    = B + bound(C)                              (normalization)
+    B_native = native positive attention
+    B        = selected baseline: B_native, or its exact text-odds
+               rebalancing when text_attention_gain != 1
+    R_g      = global reference attention (zero / provided conditioning
+               text, or image-only attention), same image Q/K/V
+    R_c      = concept reference attention (optional conditioning)
+    D_x      = B - R_x, or for a text-bearing reference with non-neutral
+               content/competition weights
+               content_strength * content + competition_strength * competition
+    C        = w * (strength * D_g + concept_strength * D_c)
+    C        = orthogonal * C_perp + parallel * s(k) * C_par    (optional)
+    out      = B + bound(C)                                     (normalization)
 
 ``w`` is the product of the block multiplier, the sigma-schedule weight and
 the stage multiplier. ASAG is a Krea 2-specific adaptation; see the
@@ -43,23 +48,40 @@ except ImportError:  # loaded as a standalone module (tests)
         _spec.loader.exec_module(ops)
 
 REFERENCE_MODES = ("zero_conditioning", "image_only", "provided_conditioning")
-EXECUTIONS = ("auto", "backend", "partitioned")
-PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_semantic", "advanced")
+# backend_key_bias: rebalancing through the block's own attention backend with
+# a compact additive text-key bias (qualified only for Comfy Kitchen INT8).
+EXECUTIONS = ("auto", "backend", "partitioned", "backend_key_bias")
+PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_semantic", "matched_prompt",
+           "advanced")
+
+# Composed-coefficient bounds (see ASAGConfig.plan). Individual widgets have
+# their own ranges; these bound products of valid widgets so that every
+# intermediate of the correction stays far inside FP32 range for attention
+# outputs of BF16/FP16 magnitude.
+MAX_EFFECTIVE_STRENGTH = 1000.0   # strength (or concept) x content/competition x block x stage
+MAX_LOG_ODDS_OFFSET = 30.0        # |log g| x block x stage
+MAX_TEXT_RESIDUAL = 10.0          # text_residual_strength x block x stage
+
+_NEUTRAL_DECOMPOSITION = dict(content_strength=1.0, competition_strength=1.0)
 
 # Fields each preset fixes. Every other field comes from the node widgets.
 PRESET_FIELDS = {
     "legacy_nag": dict(reference_mode="zero_conditioning", normalization="legacy_nag",
                        text_attention_gain=1.0, execution="backend", projection_enabled=False,
                        concept_strength=0.0, text_residual_strength=0.0, sigma_schedule="constant",
-                       block_selection="all", refinement_strength_scale=1.0),
+                       block_selection="all", refinement_strength_scale=1.0, **_NEUTRAL_DECOMPOSITION),
     "direct_semantic": dict(reference_mode="image_only", normalization="correction_l1",
                             text_attention_gain=1.0, projection_enabled=False, concept_strength=0.0,
-                            text_residual_strength=0.0),
+                            text_residual_strength=0.0, **_NEUTRAL_DECOMPOSITION),
     "semantic_rebalance": dict(reference_mode="image_only", normalization="correction_l1",
                                text_attention_gain=1.5, execution="partitioned", projection_enabled=False,
-                               concept_strength=0.0, text_residual_strength=0.0),
+                               concept_strength=0.0, text_residual_strength=0.0, **_NEUTRAL_DECOMPOSITION),
     "projected_semantic": dict(normalization="correction_l1", text_attention_gain=1.0,
-                               projection_enabled=True, concept_strength=0.0, text_residual_strength=0.0),
+                               projection_enabled=True, concept_strength=0.0, text_residual_strength=0.0,
+                               **_NEUTRAL_DECOMPOSITION),
+    # Contrast against a full-context counterfactual prompt (reference_conditioning).
+    "matched_prompt": dict(reference_mode="provided_conditioning", normalization="correction_l1",
+                           text_attention_gain=1.0, projection_enabled=False, text_residual_strength=0.0),
     "advanced": {},
 }
 
@@ -93,6 +115,10 @@ class ASAGConfig:
     projection_enabled: bool = False
     orthogonal_retention: float = 1.0
     parallel_retention: float = 1.0
+    expansive_retention: float = 1.0
+    contractive_retention: float = 1.0
+    content_strength: float = 1.0
+    competition_strength: float = 1.0
     concept_strength: float = 0.0
     text_residual_strength: float = 0.0
     text_residual_blocks: str = "all"
@@ -125,8 +151,9 @@ class ASAGConfig:
         set_("nag_tau", _finite(self.nag_tau, "nag_tau", 1.0))
         set_("nag_alpha", _finite(self.nag_alpha, "nag_alpha", 0.0, 1.0))
         set_("text_attention_gain", _finite(self.text_attention_gain, "text_attention_gain", 0.0, lo_open=True))
-        set_("orthogonal_retention", _finite(self.orthogonal_retention, "orthogonal_retention", 0.0))
-        set_("parallel_retention", _finite(self.parallel_retention, "parallel_retention", 0.0))
+        for name in ("orthogonal_retention", "parallel_retention", "expansive_retention", "contractive_retention",
+                     "content_strength", "competition_strength"):
+            set_(name, _finite(getattr(self, name), name, 0.0, 4.0))
         set_("concept_strength", _finite(self.concept_strength, "concept_strength", 0.0))
         set_("text_residual_strength", _finite(self.text_residual_strength, "text_residual_strength", 0.0, 1.0))
         set_("refinement_strength_scale", _finite(self.refinement_strength_scale, "refinement_strength_scale", 0.0))
@@ -142,6 +169,23 @@ class ASAGConfig:
             )
         if self.concept_strength > 0.0 and self.concept is None:
             raise ASAGUnsupported("concept_strength > 0 needs the concept_conditioning input")
+        if self.execution == "backend" and self.rebalances:
+            raise ASAGUnsupported(
+                "text_attention_gain != 1 needs execution=partitioned, backend_key_bias or auto (exact "
+                "rebalancing needs partition statistics or an additive text-key bias)"
+            )
+        if self.decomposes:
+            if not self.has_text_contrast:
+                raise ASAGUnsupported(
+                    "content_strength/competition_strength other than 1 decompose a text-bearing reference "
+                    "contrast; enable zero_conditioning or provided_conditioning with strength > 0, or "
+                    "concept_strength > 0 (image_only has no reference text to decompose)"
+                )
+            if self.execution in ("backend", "backend_key_bias"):
+                raise ASAGUnsupported(
+                    "content_strength/competition_strength other than 1 need partition statistics: use "
+                    "execution=partitioned or auto"
+                )
 
     # -- derived -------------------------------------------------------------
     @property
@@ -165,20 +209,52 @@ class ASAGConfig:
         return self.text_attention_gain != 1.0
 
     @property
-    def corrects(self) -> bool:
-        """Whether any contrastive correction can be non-zero."""
+    def decomposes(self) -> bool:
+        """Non-neutral content/competition weights."""
+        return self.content_strength != 1.0 or self.competition_strength != 1.0
+
+    @property
+    def has_text_contrast(self) -> bool:
+        return self.uses_global_text_reference or self.uses_concept
+
+    @property
+    def _correction_survives(self) -> bool:
+        """Whether a non-zero contrast can survive the bound and the projection."""
         if self.normalization == "legacy_nag" and self.nag_alpha == 0.0:
             return False
-        return self.strength > 0.0 or self.concept_strength > 0.0
+        return not self.correction_spec.annihilates
+
+    @property
+    def global_contrast(self) -> bool:
+        """Whether the global contrast can be non-zero."""
+        if self.strength <= 0.0 or not self._correction_survives:
+            return False
+        if self.reference_mode == "image_only":
+            return True
+        return self.content_strength > 0.0 or self.competition_strength > 0.0
+
+    @property
+    def concept_contrast(self) -> bool:
+        if self.concept_strength <= 0.0 or not self._correction_survives:
+            return False
+        return self.content_strength > 0.0 or self.competition_strength > 0.0
+
+    @property
+    def corrects(self) -> bool:
+        """Whether any contrastive correction can be non-zero."""
+        return self.global_contrast or self.concept_contrast
 
     @property
     def identity(self) -> bool:
-        """True when ASAG cannot change any model output."""
+        """True when ASAG cannot change any model output (for any block plan)."""
         return not self.corrects and not self.rebalances and self.text_residual_strength == 0.0
 
     @property
     def needs_partitions(self) -> bool:
-        return self.rebalances
+        """Whether execution needs partition statistics (``partitioned``)."""
+        if self.decomposes and self.corrects:
+            return True
+        return self.rebalances and self.execution != "backend_key_bias"
 
     @property
     def correction_spec(self) -> ops.CorrectionSpec:
@@ -186,6 +262,53 @@ class ASAGConfig:
             normalization=self.normalization, limit=self.correction_limit, tau=self.nag_tau,
             alpha=self.nag_alpha, project=self.projection_enabled,
             orthogonal=self.orthogonal_retention, parallel=self.parallel_retention,
+            expansive=self.expansive_retention, contractive=self.contractive_retention,
+        )
+
+    def plan(self, blocks: int, stage: str) -> "OperatorPlan":
+        """The effective operator of every block in ``stage`` (validated).
+
+        Raises ``ASAGUnsupported`` for composed coefficients outside the
+        supported numerical domain, naming the block.
+        """
+        try:
+            correction_blocks = ops.parse_block_spec(self.block_selection, blocks)
+            residual_blocks = ops.parse_block_spec(self.text_residual_blocks, blocks)
+        except ValueError as exc:
+            raise ASAGUnsupported(str(exc)) from None
+        scale = self.stage_scale(stage)
+        correction = tuple(m * scale for m in correction_blocks)
+        residual = tuple(self.text_residual_strength * m * scale for m in residual_blocks)
+        decomposition = max(self.content_strength, self.competition_strength) if self.decomposes else 1.0
+        for index, (weight, res) in enumerate(zip(correction, residual)):
+            for name, value in (("strength", self.strength), ("concept_strength", self.concept_strength)):
+                if value * decomposition * weight > MAX_EFFECTIVE_STRENGTH:
+                    raise ASAGUnsupported(
+                        f"{name} {value:g} x block {index} multiplier {correction_blocks[index]:g} x stage "
+                        f"multiplier {scale:g}" + (f" x decomposition weight {decomposition:g}"
+                                                    if decomposition != 1.0 else "")
+                        + f" exceeds the supported effective strength {MAX_EFFECTIVE_STRENGTH:g}"
+                    )
+            if self.rebalances and abs(self.log_gain) * weight > MAX_LOG_ODDS_OFFSET:
+                raise ASAGUnsupported(
+                    f"text_attention_gain {self.text_attention_gain:g} x block {index} multiplier "
+                    f"{correction_blocks[index]:g} x stage multiplier {scale:g} gives a log-odds offset beyond "
+                    f"+/-{MAX_LOG_ODDS_OFFSET:g}"
+                )
+            if res > MAX_TEXT_RESIDUAL:
+                raise ASAGUnsupported(
+                    f"text_residual_strength {self.text_residual_strength:g} x text_residual_blocks block {index} "
+                    f"multiplier {residual_blocks[index]:g} x stage multiplier {scale:g} exceeds "
+                    f"{MAX_TEXT_RESIDUAL:g}"
+                )
+        active = tuple(w > 0.0 for w in correction)
+        return OperatorPlan(
+            stage=stage, stage_scale=scale, correction=correction, residual=residual,
+            global_contrast=tuple(a and self.global_contrast for a in active),
+            concept_contrast=tuple(a and self.concept_contrast for a in active),
+            rebalance=tuple(a and self.rebalances for a in active),
+            text_reference=self.reference_mode != "image_only",
+            partitions=self.needs_partitions,
         )
 
     def stage_scale(self, stage: str) -> float:
@@ -200,7 +323,10 @@ class ASAGConfig:
             parts.append(f"nag_tau={self.nag_tau:g} nag_alpha={self.nag_alpha:g}")
         parts.append(f"text_attention_gain={self.text_attention_gain:g}")
         if self.projection_enabled:
-            parts.append(f"projection(orthogonal={self.orthogonal_retention:g}, parallel={self.parallel_retention:g})")
+            parts.append(f"projection(orthogonal={self.orthogonal_retention:g}, parallel={self.parallel_retention:g}, "
+                         f"expansive={self.expansive_retention:g}, contractive={self.contractive_retention:g})")
+        if self.decomposes:
+            parts.append(f"content_strength={self.content_strength:g} competition_strength={self.competition_strength:g}")
         if self.concept_strength:
             parts.append(f"concept_strength={self.concept_strength:g}")
         if self.text_residual_strength:
@@ -209,6 +335,58 @@ class ASAGConfig:
         parts.append(f"sigma_schedule={self.sigma_schedule} blocks={self.block_selection} "
                      f"refinement_strength_scale={self.refinement_strength_scale:g} execution={self.execution}")
         return "ASAG " + " ".join(parts)
+
+
+@dataclass(frozen=True)
+class OperatorPlan:
+    """Resolved per-block operator of one stage.
+
+    ``correction[b]`` is the block multiplier times the stage multiplier (the
+    sigma-schedule weight is applied per evaluation); ``residual[b]`` the
+    text-residual coefficient before the sigma weight. ``*_contrast[b]`` and
+    ``rebalance[b]`` state whether block ``b`` can change the image rows.
+    """
+    stage: str
+    stage_scale: float
+    correction: tuple
+    residual: tuple
+    global_contrast: tuple
+    concept_contrast: tuple
+    rebalance: tuple
+    text_reference: bool
+    partitions: bool
+
+    @property
+    def blocks(self) -> int:
+        return len(self.correction)
+
+    @property
+    def identity(self) -> bool:
+        """No block of this stage can change any model output."""
+        return not (any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
+                    or any(r > 0.0 for r in self.residual))
+
+    @property
+    def needs_global_text(self) -> bool:
+        return self.text_reference and any(self.global_contrast)
+
+    @property
+    def needs_image_only(self) -> bool:
+        return not self.text_reference and any(self.global_contrast)
+
+    @property
+    def needs_concept(self) -> bool:
+        return any(self.concept_contrast)
+
+    @property
+    def needs_partitions(self) -> bool:
+        """Partition statistics are needed by some block of this stage."""
+        if not self.partitions:
+            return False
+        return any(self.rebalance) or any(self.global_contrast) or any(self.concept_contrast)
+
+    def corrects(self, block: int) -> bool:
+        return self.global_contrast[block] or self.concept_contrast[block]
 
 
 def conditioning_tensor(conditioning, name: str) -> Optional[torch.Tensor]:
@@ -246,6 +424,11 @@ def build_config(preset: str, **widgets) -> ASAGConfig:
     values.update(PRESET_FIELDS[preset])
     if preset == "projected_semantic" and values.get("reference_mode") == "provided_conditioning":
         raise ASAGUnsupported("projected_semantic uses image_only or zero_conditioning references")
+    if preset == "matched_prompt" and reference is None and values.get("strength", 0.5) > 0.0:
+        raise ASAGUnsupported(
+            "matched_prompt contrasts the positive prompt with the reference_conditioning input; connect an "
+            "encoded prompt that keeps the context and removes or replaces the targeted attribute"
+        )
     return ASAGConfig(preset=preset, reference=reference, concept=concept, **values)
 
 

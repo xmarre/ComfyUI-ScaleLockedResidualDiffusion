@@ -59,6 +59,9 @@ def sigma_values(sigmas: torch.Tensor) -> list:
 # Block selection
 # ---------------------------------------------------------------------------
 DEPTH_NAMES = ("early", "middle", "late")
+# Largest accepted block multiplier. Composed coefficients (strength x block x
+# stage) are bounded separately by krea2_asag.
+MAX_BLOCK_MULTIPLIER = 10.0
 
 
 def depth_ranges(blocks: int) -> dict:
@@ -107,8 +110,10 @@ def parse_block_spec(spec: str, blocks: Optional[int] = None):
                 multiplier = float(mult)
             except ValueError:
                 raise ValueError(f"block multiplier {mult!r} is not a number") from None
-            if not math.isfinite(multiplier) or multiplier < 0.0:
-                raise ValueError("block multipliers must be finite and >= 0")
+            if not math.isfinite(multiplier) or not 0.0 <= multiplier <= MAX_BLOCK_MULTIPLIER:
+                raise ValueError(
+                    f"block multiplier {mult!r} in item {raw!r} must be within [0, {MAX_BLOCK_MULTIPLIER:g}]"
+                )
         if part in ("all",) + DEPTH_NAMES:
             items.append((part, None, multiplier))
             continue
@@ -150,15 +155,17 @@ def sigma_weight(schedule: str, sigma: float, start: float, end: float) -> float
     ``u = (sigma - end) / (start - end)`` is 1 at the window's high-noise
     edge and 0 at its low-noise edge. ``*_decay`` schedules are strongest at
     high noise (weight u), ``*_rise`` at low noise (1 - u); ``smooth_*`` use
-    the smoothstep ``3u^2 - 2u^3``. A one-point window (start == end) has
-    weight 1. The caller checks window membership.
+    the smoothstep ``3u^2 - 2u^3``. A one-point window (``start == end``,
+    for example FP64 boundaries that round to the same FP32 value) has
+    weight 1 for every schedule: it contains a single sigma, so there is no
+    shape to apply. The caller checks window membership.
     """
-    if schedule == "constant":
-        return 1.0
     if schedule not in SIGMA_SCHEDULES:
         raise ValueError(f"unknown sigma schedule {schedule!r}")
     span = start - end
-    u = 1.0 if span <= 0.0 else min(1.0, max(0.0, (sigma - end) / span))
+    if schedule == "constant" or span <= 0.0:
+        return 1.0
+    u = min(1.0, max(0.0, (sigma - end) / span))
     if schedule.startswith("smooth"):
         u = u * u * (3.0 - 2.0 * u)
     return u if schedule.endswith("decay") else 1.0 - u
@@ -230,61 +237,126 @@ def _kernel_candidates(device: torch.device, dtype: torch.dtype):
     return []
 
 
-def _self_check(kernel: LSEKernel, device, dtype, head_dim: int) -> Optional[str]:
-    """Verify output and LSE convention of a fused kernel on this device.
+def check_lse_result(out, lse, q, k, v) -> Optional[str]:
+    """Structural contract of a fused LSE kernel result, or why it fails.
 
-    Runs once per (kernel, device, dtype, head_dim) on a tiny problem against
-    the FP64 definition, so an unexpected LSE convention (base-2, unscaled,
-    padded) can never silently enter a production computation.
+    Checks the exact output shape ``(B, H, Lq, Dv)``, the exact LSE shape
+    ``(B, H, Lq)`` (a broadcastable or padded shape is rejected), the device,
+    and the dtypes (output in the input dtype, LSE in FP32 or FP64). Values
+    are not inspected, so this needs no device synchronization.
+    """
+    expected_out = (q.shape[0], q.shape[1], q.shape[2], v.shape[-1])
+    expected_lse = (q.shape[0], q.shape[1], q.shape[2])
+    if not torch.is_tensor(out) or tuple(out.shape) != expected_out:
+        return f"output shape {tuple(getattr(out, 'shape', ()))} != {expected_out}"
+    if not torch.is_tensor(lse) or tuple(lse.shape) != expected_lse:
+        return f"LSE shape {tuple(getattr(lse, 'shape', ()))} != {expected_lse}"
+    if out.device != q.device or lse.device != q.device:
+        return f"result on {out.device}/{lse.device}, inputs on {q.device}"
+    if out.dtype != q.dtype:
+        return f"output dtype {out.dtype} != input dtype {q.dtype}"
+    if lse.dtype not in (torch.float32, torch.float64):
+        return f"LSE dtype {lse.dtype} is not FP32/FP64"
+    return None
+
+
+def _probe_cases(device, dtype, head_dim: int):
+    """Tiny qualification problems: (q, k, v) in (B, H, L, D) layout.
+
+    1. Contiguous tensors with unequal query and key lengths.
+    2. Token-axis slices of a (B, L, H, D) tensor viewed as (B, H, L, D), the
+       non-contiguous layout of the native Krea 2 attention inputs, with an
+       offset start (as for the image or text partition of a joint sequence).
+    3. A single query against several keys.
     """
     g = torch.Generator(device="cpu").manual_seed(1234)
-    shapes = ((1, 2, 5, head_dim), (1, 2, 7, head_dim))
-    q = torch.randn(*shapes[0], generator=g).to(device=device, dtype=dtype)
-    k = torch.randn(*shapes[1], generator=g).to(device=device, dtype=dtype)
-    v = torch.randn(*shapes[1], generator=g).to(device=device, dtype=dtype)
-    scale = head_dim ** -0.5
-    try:
-        out, lse = kernel.function(q, k, v, scale)
-    except Exception as exc:  # unsupported on this build/device
-        return f"{type(exc).__name__}: {exc}"
-    logits = torch.matmul(q.double(), k.double().transpose(-1, -2)) * scale
-    ref_lse = torch.logsumexp(logits, dim=-1)
-    ref_out = torch.matmul(torch.softmax(logits, dim=-1), v.double())
-    tol = 1e-3 if dtype == torch.float32 else 3e-2
-    if tuple(lse.shape) != tuple(ref_lse.shape):
-        return f"unexpected LSE shape {tuple(lse.shape)}"
-    if float((lse.double().cpu() - ref_lse.cpu()).abs().max()) > tol * 4:
-        return "LSE convention mismatch"
-    if float((out.double().cpu() - ref_out.cpu()).abs().max()) > tol * 4:
-        return "attention output mismatch"
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=g).to(device=device, dtype=dtype)
+
+    yield rand(1, 2, 5, head_dim), rand(1, 2, 7, head_dim), rand(1, 2, 7, head_dim)
+    joint_q, joint_k, joint_v = (rand(2, 13, 3, head_dim).permute(0, 2, 1, 3) for _ in range(3))
+    yield joint_q[:, :, 4:11], joint_k[:, :, 1:13], joint_v[:, :, 1:13]
+    yield rand(1, 2, 1, head_dim), rand(1, 2, 3, head_dim), rand(1, 2, 3, head_dim)
+
+
+def _self_check(kernel: LSEKernel, device, dtype, head_dim: int) -> Optional[str]:
+    """Qualify a fused kernel's output and LSE convention on this device.
+
+    Runs once per (kernel, device, dtype, head_dim) on tiny problems
+    (``_probe_cases``) against the FP64 definition. Rejects any structural
+    mismatch (``check_lse_result``), any non-finite output or LSE value, and
+    any numerical disagreement; comparisons cannot treat NaN as agreement. A
+    passing probe establishes the tested conventions and capability only, not
+    support, speed or memory use at production sequence lengths.
+    """
+    tol = 4e-3 if dtype == torch.float32 else 1.2e-1
+    for case, (q, k, v) in enumerate(_probe_cases(device, dtype, head_dim)):
+        scale = head_dim ** -0.5
+        try:
+            out, lse = kernel.function(q, k, v, scale)
+        except Exception as exc:  # unsupported on this build/device
+            return f"{type(exc).__name__}: {exc}"
+        problem = check_lse_result(out, lse, q, k, v)
+        if problem is not None:
+            return f"probe {case}: {problem}"
+        out64, lse64 = out.detach().double().cpu(), lse.detach().double().cpu()
+        if not bool(torch.isfinite(out64).all()):
+            return f"probe {case}: non-finite attention output"
+        if not bool(torch.isfinite(lse64).all()):
+            return f"probe {case}: non-finite LSE"
+        logits = torch.matmul(q.double().cpu(), k.double().cpu().transpose(-1, -2)) * scale
+        ref_lse = torch.logsumexp(logits, dim=-1)
+        ref_out = torch.matmul(torch.softmax(logits, dim=-1), v.double().cpu())
+        lse_error = float((lse64 - ref_lse).abs().max())
+        out_error = float((out64 - ref_out).abs().max())
+        # Both errors are finite here; ``not <=`` also rejects any NaN.
+        if not lse_error <= tol:
+            return f"probe {case}: LSE convention mismatch (max error {lse_error:.3g})"
+        if not out_error <= tol:
+            return f"probe {case}: attention output mismatch (max error {out_error:.3g})"
     return None
 
 
 def lse_kernel(device: torch.device, dtype: torch.dtype, head_dim: int):
-    """Return ``(kernel, failures)``: the first verified fused LSE kernel."""
+    """Return ``(kernel, failures)``: the first qualified fused LSE kernel.
+
+    Qualification (``_self_check``) runs at the first request for a
+    (device, dtype, head_dim) and is cached for the process.
+    """
     key = (device.type, device.index, dtype, head_dim)
     cached = _KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
     failures = []
     found = None
-    for kernel in _kernel_candidates(device, dtype):
-        problem = _self_check(kernel, device, dtype, head_dim)
-        if problem is None:
-            found = kernel
-            break
-        failures.append(f"{kernel.name}: {problem}")
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        failures.append(f"unsupported dtype {dtype}")
+    else:
+        for kernel in _kernel_candidates(device, dtype):
+            problem = _self_check(kernel, device, dtype, head_dim)
+            if problem is None:
+                found = kernel
+                break
+            failures.append(f"{kernel.name}: {problem}")
     result = (found, tuple(failures))
     _KERNEL_CACHE[key] = result
     return result
 
 
 def attention_lse(kernel: LSEKernel, q, k, v, scale=None):
-    """Attention ``(output, lse)`` with a verified kernel; (B, H, L, D) layout."""
+    """Attention ``(output, lse)`` with a qualified kernel; (B, H, L, D) layout.
+
+    The structural contract is checked on every call (shapes, device and
+    dtypes only; no synchronization). Values are not inspected here.
+    """
     if q.shape[1] != k.shape[1] or k.shape[1] != v.shape[1]:
         raise ValueError("partitioned attention expects expanded (non-grouped) heads")
     scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
     out, lse = kernel.function(q, k, v, scale)
+    problem = check_lse_result(out, lse, q, k, v)
+    if problem is not None:
+        raise RuntimeError(f"Krea 2 ASAG partition kernel {kernel.name} broke its contract: {problem}")
     if lse.dtype != torch.float32:
         lse = lse.float()
     return out, lse
@@ -337,9 +409,17 @@ class CorrectionSpec:
       * ``legacy_nag``: NAG's bound of the whole guided vector,
         ``g = B + C``, ``r = min(1, tau ||B||_1 / ||g||_1)``,
         ``out = (1 - alpha) B + alpha r g``.
-    Projection (``project``) replaces ``C`` by
-    ``orthogonal * C_perp + parallel * C_par`` relative to ``B`` before the
-    bound, so the bound applies to the correction actually injected.
+
+    Projection (``project``), per token relative to ``B`` and before the
+    bound, so the bound applies to the correction actually injected::
+
+        k = <C, B> / ||B||^2            (0 when ||B||^2 <= ENERGY_FLOOR)
+        P = k B,  C_perp = C - P
+        C' = orthogonal * C_perp + parallel * s(k) * P
+        s(k) = expansive (k > 0), contractive (k < 0)
+
+    ``expansive = contractive = 1`` is the symmetric projection
+    ``orthogonal * C_perp + parallel * P``.
     """
     normalization: str = "correction_l1"
     limit: float = 1.0
@@ -348,24 +428,43 @@ class CorrectionSpec:
     project: bool = False
     orthogonal: float = 1.0
     parallel: float = 1.0
+    expansive: float = 1.0
+    contractive: float = 1.0
 
     def __post_init__(self):
         if self.normalization not in NORMALIZATIONS:
             raise ValueError(f"normalization must be one of {', '.join(NORMALIZATIONS)}")
 
     @property
+    def one_sided(self) -> bool:
+        return self.expansive != self.contractive
+
+    @property
     def projection_identity(self) -> bool:
-        return not self.project or (self.orthogonal == 1.0 and self.parallel == 1.0)
+        return not self.project or (self.orthogonal == 1.0 and self.parallel == 1.0
+                                    and self.expansive == 1.0 and self.contractive == 1.0)
+
+    @property
+    def annihilates(self) -> bool:
+        """The projection maps every correction to zero."""
+        return (self.project and self.orthogonal == 0.0
+                and self.parallel * self.expansive == 0.0 and self.parallel * self.contractive == 0.0)
 
 
-# Diagnostic accumulator slots (one FP64 device vector per pass).
+# Squared baseline norms at or below this are treated as a zero baseline by
+# the projection (no parallel direction), keeping k = <C, B> / ||B||^2 finite.
+ENERGY_FLOOR = 1e-30
+
+# Diagnostic accumulator slots (one FP64 device vector per pass). Squared
+# sums are accumulated from FP32 per-token norms, so no FP64 copy of a chunk
+# is ever materialized.
 DIAG_FIELDS = (
     "tokens",              # image tokens processed (summed over corrected calls and batch rows)
     "elements",            # feature elements processed
-    "base_sq",             # sum B^2
+    "base_sq",             # sum B^2, B = the selected (possibly rebalanced) baseline
     "reference_sq",        # sum R_global^2 (global reference attention)
-    "raw_sq",              # sum (B - R_global)^2 (global raw contrast)
-    "correction_sq",       # sum (applied correction)^2 = sum (out - B)^2
+    "raw_sq",              # sum (B - R_global)^2 (global raw contrast, before weights)
+    "correction_sq",       # sum (bounded FP32 contrastive correction)^2 = sum (out - B)^2 before the cast
     "clipped",             # tokens whose bound factor < 1
     "factor_sum",          # sum of bound factors
     "parallel_sq",         # sum (parallel part of the pre-bound correction)^2
@@ -375,6 +474,14 @@ DIAG_FIELDS = (
     "mass_samples",        # (token, head) samples of text mass
     "rebalance_sq",        # sum (B_adjusted - B_native)^2
     "concept_sq",          # sum (B - R_concept)^2
+    "native_sq",           # sum B_native^2 (only with rebalancing)
+    "total_sq",            # sum (out - B_native)^2 before the cast (only with rebalancing)
+    "expansive_sq",        # sum (parallel part with k > 0)^2 before retention
+    "contractive_sq",      # sum (parallel part with k < 0)^2 before retention
+    "content_sq",          # sum (content component, unweighted)^2
+    "competition_sq",      # sum (competition component, unweighted)^2
+    "content_competition", # sum <content, competition> over (token, head)
+    "decomposed_samples",  # elements of decomposed contrasts
 )
 DIAG = {name: i for i, name in enumerate(DIAG_FIELDS)}
 
@@ -383,8 +490,20 @@ def new_diagnostics(device) -> torch.Tensor:
     return torch.zeros(len(DIAG_FIELDS), dtype=torch.float64, device=device)
 
 
+def sq_sum(x: torch.Tensor) -> torch.Tensor:
+    """FP64 sum of squares via FP32 norms over the last axis (no FP64 copy)."""
+    return torch.linalg.vector_norm(x, dim=-1).double().square().sum()
+
+
 def _norm(x: torch.Tensor, order: int) -> torch.Tensor:
     return torch.linalg.vector_norm(x, ord=order, dim=-1, keepdim=True)
+
+
+def _parallel_coefficient(correction: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
+    dot = (correction * base).sum(-1, keepdim=True)
+    energy = (base * base).sum(-1, keepdim=True)
+    live = energy > ENERGY_FLOOR
+    return torch.where(live, dot / torch.where(live, energy, torch.ones_like(energy)), torch.zeros_like(dot))
 
 
 def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: CorrectionSpec,
@@ -393,33 +512,38 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
 
     ``correction`` may be modified in place. Returns the FP32 result. Exact
     identities: a zero correction returns ``base`` exactly for every
-    normalization; ``legacy_nag`` with ``alpha = 0`` returns ``base``.
+    normalization; ``legacy_nag`` with ``alpha = 0`` returns ``base``; the
+    neutral projection leaves ``correction`` unchanged.
     """
-    if not spec.projection_identity:
-        dot = (correction * base).sum(-1, keepdim=True)
-        energy = (base * base).sum(-1, keepdim=True)
-        # coefficient of the base direction; 0 when ||B|| == 0
-        coef = torch.where(energy > 0, dot / energy.clamp_min(_TINY), torch.zeros_like(dot))
-        parallel = base * coef
-        del dot, energy, coef
+    if spec.project and (not spec.projection_identity or diag is not None):
+        coef = _parallel_coefficient(correction, base)
         if diag is not None:
-            diag[DIAG["parallel_sq"]] += parallel.double().square().sum()
-            diag[DIAG["orthogonal_sq"]] += (correction - parallel).double().square().sum()
-        # o * (C - P) + p * P == o * C + (p - o) * P
-        if spec.orthogonal != 1.0:
-            correction.mul_(spec.orthogonal)
-        if spec.parallel != spec.orthogonal:
-            correction.add_(parallel, alpha=spec.parallel - spec.orthogonal)
-        del parallel
-    elif diag is not None and spec.project:
-        # identity projection: report the decomposition without changing C
-        dot = (correction * base).sum(-1, keepdim=True)
-        energy = (base * base).sum(-1, keepdim=True)
-        coef = torch.where(energy > 0, dot / energy.clamp_min(_TINY), torch.zeros_like(dot))
-        parallel = base * coef
-        diag[DIAG["parallel_sq"]] += parallel.double().square().sum()
-        diag[DIAG["orthogonal_sq"]] += (correction - parallel).double().square().sum()
-        del dot, energy, coef, parallel
+            parallel = base * coef
+            diag[DIAG["parallel_sq"]] += sq_sum(parallel)
+            diag[DIAG["orthogonal_sq"]] += sq_sum(correction - parallel)
+            positive = coef > 0
+            diag[DIAG["expansive_sq"]] += sq_sum(parallel * positive)
+            diag[DIAG["contractive_sq"]] += sq_sum(parallel * (coef < 0))
+            del parallel, positive
+        if not spec.projection_identity:
+            o = spec.orthogonal
+            if not spec.one_sided:
+                # o * (C - P) + p * P == o * C + (p - o) * P  (symmetric; unchanged arithmetic)
+                parallel = base * coef
+                p = spec.parallel * spec.expansive
+                if o != 1.0:
+                    correction.mul_(o)
+                if p != o:
+                    correction.add_(parallel, alpha=p - o)
+                del parallel
+            else:
+                # o * C + (s(k) - o) * k * B with s(k) = parallel * (expansive | contractive)
+                scale = torch.where(coef > 0, spec.parallel * spec.expansive, spec.parallel * spec.contractive)
+                if o != 1.0:
+                    correction.mul_(o)
+                correction.addcmul_(base, coef.mul_(scale.sub_(o)))
+                del scale
+        del coef
 
     norm = spec.normalization
     if norm == "legacy_nag":
@@ -445,14 +569,43 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
         tokens = base.numel() // max(1, base.shape[-1])
         diag[DIAG["tokens"]] += tokens
         diag[DIAG["elements"]] += base.numel()
-        diag[DIAG["base_sq"]] += base.double().square().sum()
-        diag[DIAG["correction_sq"]] += (result - base).double().square().sum()
+        diag[DIAG["base_sq"]] += sq_sum(base)
+        diag[DIAG["correction_sq"]] += sq_sum(result - base)
         if factor is None:
             diag[DIAG["factor_sum"]] += tokens
         else:
             diag[DIAG["factor_sum"]] += factor.double().sum()
             diag[DIAG["clipped"]] += (factor < 1.0).sum()
     return result
+
+
+def decomposed_contrast(image: torch.Tensor, text: torch.Tensor, mass: torch.Tensor,
+                        ref_text: torch.Tensor, ref_mass: torch.Tensor,
+                        content: float, competition: float,
+                        diag: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Weighted symmetric decomposition of ``A_pos - A_ref`` per head.
+
+    With image-key attention ``I``, positive and reference text-key attention
+    ``T`` and ``R``, and their joint text masses ``p`` and ``q``::
+
+        A_pos = I + p (T - I),  A_ref = I + q (R - I)
+        content     = m (T - R),        m = (p + q) / 2
+        competition = (p - q) (t - I),  t = (T + R) / 2
+        A_pos - A_ref = content + competition      (exact)
+
+    Returns ``content * content_term + competition * competition_term`` in
+    FP32. Inputs are (B, H, tokens, D) (masses (B, H, tokens, 1)).
+    """
+    content_term = (text - ref_text).mul_(mass.add(ref_mass).mul_(0.5))
+    competition_term = text.add(ref_text).mul_(0.5).sub_(image).mul_(mass - ref_mass)
+    if diag is not None:
+        diag[DIAG["content_sq"]] += sq_sum(content_term)
+        diag[DIAG["competition_sq"]] += sq_sum(competition_term)
+        diag[DIAG["content_competition"]] += (content_term * competition_term).sum(-1).double().sum()
+        diag[DIAG["decomposed_samples"]] += content_term.numel()
+    if content != 1.0:
+        content_term.mul_(content)
+    return content_term.add_(competition_term, alpha=competition)
 
 
 def token_step(per_token_elements: int, chunk_elements: int = CHUNK_ELEMENTS) -> int:
