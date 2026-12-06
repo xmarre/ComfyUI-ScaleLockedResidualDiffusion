@@ -242,6 +242,17 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
     if settings.identity:
         logger.info("Krea 2 %s: the configuration is an exact identity; native attention is used", label)
         return None
+    try:
+        stages = krea2_nag.active_stages(model, settings)
+    except krea2_nag.Krea2NAGUnsupported:
+        raise
+    except ValueError as exc:  # ASAG configuration errors
+        raise krea2_nag.Krea2NAGUnsupported(str(exc)) from None
+    if not stages:
+        logger.info("Krea 2 %s: the effective operator of every stage in stage_scope=%s is an exact identity "
+                    "(block multipliers, stage multiplier or strengths are zero); nothing is installed",
+                    label, settings.stage_scope)
+        return None
     if float(cfg) != 1.0:
         raise ValueError(
             "Krea 2 %s requires cfg 1.0. It supplies its guidance inside attention; "
@@ -286,7 +297,7 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
             "raise composition_lock_sigma so that target steps below it are released to the refinement model"
         )
     try:
-        krea2_nag.preflight(model, settings, negative, positive)
+        krea2_nag.preflight(model, settings, negative, positive, stages=stages)
     except krea2_nag.Krea2NAGUnsupported:
         raise
     except ValueError as exc:  # ASAG configuration errors

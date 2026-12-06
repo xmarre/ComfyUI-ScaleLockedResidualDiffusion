@@ -81,7 +81,8 @@ PRESET_FIELDS = {
                                **_NEUTRAL_DECOMPOSITION),
     # Contrast against a full-context counterfactual prompt (reference_conditioning).
     "matched_prompt": dict(reference_mode="provided_conditioning", normalization="correction_l1",
-                           text_attention_gain=1.0, projection_enabled=False, text_residual_strength=0.0),
+                           text_attention_gain=1.0, projection_enabled=False, concept_strength=0.0,
+                           text_residual_strength=0.0),
     "advanced": {},
 }
 

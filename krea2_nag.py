@@ -189,7 +189,8 @@ class NAGSettings:
     @property
     def constant_operator(self) -> bool:
         """Whether the guided operator is the same at every sigma in the window."""
-        return self.asag is None or self.asag.sigma_schedule == "constant"
+        return (self.asag is None or self.asag.sigma_schedule == "constant"
+                or self._start32 == self._end32)
 
     def describe(self) -> str:
         window = (f"stage_scope={self.stage_scope} "
@@ -877,8 +878,8 @@ class Krea2NAG:
             out.append((kind, text))
         return out
 
-    def describe_stats(self) -> str:
-        s = self.stats
+    def describe_stats(self, stats: Optional[NAGStats] = None) -> str:
+        s = self.stats if stats is None else stats
         window = ""
         if s.active_sigma_max is not None:
             window = f" guided_sigma_range=[{s.active_sigma_min:.4g}, {s.active_sigma_max:.4g}]"
@@ -889,40 +890,68 @@ class Krea2NAG:
             weights = ""
             if s.weight_max is not None:
                 weights = f" schedule_weight_range=[{s.weight_min:.4g}, {s.weight_max:.4g}]"
-            text += (f" corrected_attention_calls={s.corrected_attention_calls}"
-                     f" reference_attention_calls={s.reference_attention_calls}"
-                     f" partition_attention_calls={s.partition_attention_calls}"
+            text += (f" image_correction_calls={s.image_correction_calls}"
+                     f" rebalanced_calls={s.rebalanced_calls}"
                      f" text_residual_calls={s.text_residual_calls}"
-                     f" execution={'+'.join(s.executions) or 'none'}{weights}")
+                     f" reference_propagations={s.reference_propagations}"
+                     f" reference_attention_calls={s.reference_attention_calls}"
+                     f" extra_backend_attention_calls={s.backend_attention_calls}"
+                     f" partition_attention_calls={s.partition_attention_calls}"
+                     f" execution={'+'.join(s.executions) or 'none'}"
+                     f" routes={' | '.join(s.routes) or 'none'}{weights}")
         return text
 
-    def describe_diagnostics(self) -> Optional[str]:
-        """Compact ASAG diagnostics (one device-to-host transfer), or None."""
-        acc = self.stats.diagnostics
+    def describe_diagnostics(self, stats: Optional[NAGStats] = None) -> Optional[str]:
+        """Compact ASAG diagnostics (one device-to-host transfer), or None.
+
+        ``baseline`` is the attention output the correction is applied to: the
+        rebalanced attention when text-odds rebalancing is active, else the
+        native attention. ``contrastive_correction`` is the bounded FP32
+        correction relative to that baseline before the cast to the model
+        dtype; it excludes the rebalancing displacement.
+        """
+        stats = self.stats if stats is None else stats
+        acc = stats.diagnostics
         if acc is None:
             return None
         d = dict(zip(ops.DIAG_FIELDS, acc.cpu().tolist()))
         elements, tokens = d["elements"], d["tokens"]
         if elements <= 0:
-            return "no corrected image tokens"
+            return "no guided image tokens"
 
         def rms(key):
             return math.sqrt(max(d[key], 0.0) / elements)
 
-        parts = [f"native_rms={rms('base_sq'):.4g}"]
+        rebalanced = d["native_sq"] > 0
+        parts = [f"baseline_rms={rms('base_sq'):.4g}"
+                 + (" (rebalanced)" if stats.rebalanced_calls else " (native attention)")]
+        if rebalanced:
+            parts.append(f"native_attention_rms={rms('native_sq'):.4g}")
         if d["reference_sq"] > 0:
             parts.append(f"reference_rms={rms('reference_sq'):.4g} raw_contrast_rms={rms('raw_sq'):.4g}")
         if d["concept_sq"] > 0:
             parts.append(f"concept_contrast_rms={rms('concept_sq'):.4g}")
-        parts.append(f"effective_correction_rms={rms('correction_sq'):.4g}")
-        parts.append(f"clip_fraction={d['clipped'] / tokens:.4g} mean_bound_factor={d['factor_sum'] / tokens:.4g}")
+        if d["decomposed_samples"] > 0:
+            content, competition = d["content_sq"], d["competition_sq"]
+            denom = math.sqrt(max(content, 0.0) * max(competition, 0.0))
+            cosine = d["content_competition"] / denom if denom > 0 else 0.0
+            parts.append(f"content_contrast_rms={rms('content_sq'):.4g} "
+                         f"competition_contrast_rms={rms('competition_sq'):.4g} "
+                         f"content_competition_cosine={cosine:.4g}")
+        parts.append(f"contrastive_correction_rms={rms('correction_sq'):.4g}")
+        if tokens > 0:
+            parts.append(f"clip_fraction={d['clipped'] / tokens:.4g} "
+                         f"mean_bound_factor={d['factor_sum'] / tokens:.4g}")
         if d["parallel_sq"] > 0 or d["orthogonal_sq"] > 0:
             parts.append(f"pre_bound_parallel_rms={rms('parallel_sq'):.4g} "
+                         f"(expansive {rms('expansive_sq'):.4g}, contractive {rms('contractive_sq'):.4g}) "
                          f"pre_bound_orthogonal_rms={rms('orthogonal_sq'):.4g}")
         if d["mass_samples"] > 0:
             parts.append(f"text_mass_native={d['text_mass_native'] / d['mass_samples']:.4g} "
-                         f"text_mass_adjusted={d['text_mass_adjusted'] / d['mass_samples']:.4g} "
-                         f"rebalance_rms={rms('rebalance_sq'):.4g}")
+                         f"text_mass_adjusted={d['text_mass_adjusted'] / d['mass_samples']:.4g}")
+        if rebalanced:
+            parts.append(f"rebalance_displacement_rms={rms('rebalance_sq'):.4g} "
+                         f"total_displacement_rms={rms('total_sq'):.4g}")
         return " ".join(parts)
 
     def verify(self) -> None:
@@ -969,10 +998,11 @@ class _PostInput:
         negative = owner.negative_text(txt.shape[0], txt.device, txt.dtype, options)
         if negative.shape[0] != txt.shape[0] or negative.shape[2] != img.shape[2]:
             raise RuntimeError("Krea 2 NAG negative text features do not match the image stream")
-        call = _Call(owner, txt.shape[1], img.shape[1], negative.shape[1])
         previous = options.get("optimized_attention_override")
         if not attention_override_supported(previous):
             raise Krea2NAGUnsupported("Krea 2 NAG attention override changed to an unverified dispatcher")
+        routes = block_routes(owner.inner, previous)
+        call = _Call(owner, txt.shape[1], img.shape[1], negative.shape[1], routes=routes)
         options["optimized_attention_override"] = _AttentionOverride(call, previous)
         out = dict(data)
         out["img"] = torch.cat((img, negative), dim=1)
@@ -1241,7 +1271,7 @@ class _AttentionOverride:
         positive = self._counted("positive", func, q[:, :, :p + i], k[:, :, :p + i], v[:, :, :p + i], heads,
                                  positive_options, **common)
         negative_options = dict(options)
-        if self.previous is None:
+        if self._zero_copy(call.routes[block]):
             # Native dispatch: [image | negative text] is the zero-copy suffix
             # of the joint sequence. RoPE is already applied, and attention is
             # equivariant to permuting query, key and value rows together, so
@@ -1252,8 +1282,8 @@ class _AttentionOverride:
                                       negative_options, **common)
             negative_image, negative_text = slice(0, i), slice(i, i + n)
         else:
-            # Preserve [text | image] ordering for explicit overrides, including
-            # approximate attention backends with token-block statistics.
+            # Preserve [text | image] ordering for explicit overrides and for
+            # order-sensitive routes (quantization groups, sparse tiles).
             negative_options["img_slice"] = [n, n + i]
             qn = torch.cat((q[:, :, p + i:], q[:, :, p:p + i]), dim=2)
             kn = torch.cat((k[:, :, p + i:], k[:, :, p:p + i]), dim=2)
@@ -1574,16 +1604,16 @@ class _AttentionOverride:
                 else:
                     ref_c = ref[:, :, s:e].float()
                     ref_mass = ops.text_mass(lse_ref[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
-                    if decompose or diag is not None:
+                    reference = None
+                    if not decompose or diag is not None:
                         reference = torch.addcmul(img_c, ref_mass, ref_c - img_c)
-                    if not decompose:
-                        term = _heads_last(base - reference)
-                        raw = term
-                    else:
+                    if decompose:
                         raw = _heads_last(base - reference) if diag is not None else None
                         term = _heads_last(ops.decomposed_contrast(
                             img_c, txt_c, mass, ref_c, ref_mass, cfg.content_strength,
                             cfg.competition_strength, diag))
+                    else:
+                        raw = term = _heads_last(base - reference)
                     if diag is not None:
                         slot = "raw_sq" if kind == "global" else "concept_sq"
                         diag[ops.DIAG[slot]] += ops.sq_sum(raw)
@@ -1615,28 +1645,32 @@ def install(model_options: dict, model_patcher, settings: NAGSettings, negative,
             positive=None) -> Optional[Krea2NAG]:
     """Install NAG into ``model_options`` (mutated; pass a private clone).
 
-    Returns the installed owner, or None when this stage is out of scope or the
-    settings are an exact identity, in which case nothing is installed.
-    ``positive`` is used only by ASAG's zero_conditioning reference (its
-    ConditioningZeroOut snapshot); without it the zero reference is built at
-    the positive prompt's runtime length.
+    Returns the installed owner, or None when this stage is out of scope or its
+    effective operator is an exact identity, in which case nothing is
+    installed (no patch, no override, no appended rows). ``positive`` is used
+    only by ASAG's zero_conditioning reference (its ConditioningZeroOut
+    snapshot); without it the zero reference is built at the positive prompt's
+    runtime length.
     """
     if not isinstance(settings, NAGSettings):
         raise TypeError("settings must be NAGSettings")
     if not settings.stage_enabled(stage) or settings.identity:
         return None
     inner = _diffusion_model(model_patcher)
+    registered = getattr(model_patcher, "wrappers", None)
     if settings.asag is not None:
         cfg = settings.asag
-        if cfg.stage_scale(stage) == 0.0:
+        plan = _plan(cfg, inner, stage)
+        if plan.identity:
             return None
-        references, snapshot = _asag_references(cfg, inner, positive)
-        _check_transformer_options(model_options, getattr(model_patcher, "wrappers", None))
-        _check_asag_model(cfg, inner)
-        owner = Krea2NAG(settings, snapshot, inner, stage, references=references)
+        references, snapshot = _asag_references(cfg, (plan,), inner, positive)
+        _check_transformer_options(model_options, registered, model_patcher)
+        _check_asag_model(plan, inner)
+        _check_asag_routes(cfg, (plan,), block_routes(inner, _override(model_options)), references)
+        owner = Krea2NAG(settings, snapshot, inner, stage, references=references, plan=plan)
     else:
         context = extract_negative_context(negative, inner)
-        _check_transformer_options(model_options, getattr(model_patcher, "wrappers", None))
+        _check_transformer_options(model_options, registered, model_patcher)
         owner = Krea2NAG(settings, context, inner, stage)
     trans = model_options.setdefault("transformer_options", {})
     patches = dict(trans.get("patches", {}) or {})
@@ -1644,6 +1678,17 @@ def install(model_options: dict, model_patcher, settings: NAGSettings, negative,
     trans["patches"] = patches
     trans[OPTIONS_KEY] = owner
     return owner
+
+
+def _override(model_options):
+    return ((model_options or {}).get("transformer_options", {}) or {}).get("optimized_attention_override")
+
+
+def _plan(cfg, inner, stage):
+    try:
+        return cfg.plan(len(inner.blocks), stage)
+    except ValueError as exc:
+        raise Krea2NAGUnsupported(str(exc)) from None
 
 
 def _check_text_tensor(tensor, inner, name):
@@ -1657,11 +1702,14 @@ def _check_text_tensor(tensor, inner, name):
     return tensor
 
 
-def _asag_references(cfg, inner, positive):
-    """((kind, tensor or None), ...) and the ``negative`` snapshot of an ASAG owner."""
+def _asag_references(cfg, plans, inner, positive):
+    """((kind, tensor or None), ...) and the ``negative`` snapshot of an ASAG owner.
+
+    Only reference streams that some block of ``plans`` uses are appended.
+    """
     references = []
     snapshot = None
-    if cfg.uses_global_text_reference:
+    if any(plan.needs_global_text for plan in plans):
         if cfg.reference_mode == "provided_conditioning":
             tensor = _check_text_tensor(cfg.reference, inner, "reference_conditioning")
         else:
@@ -1673,7 +1721,7 @@ def _asag_references(cfg, inner, positive):
                     tensor = None  # multi-entry positive: zeros at its runtime length
         references.append(("global", tensor))
         snapshot = tensor
-    if cfg.uses_concept:
+    if any(plan.needs_concept for plan in plans):
         references.append(("concept", _check_text_tensor(cfg.concept, inner, "concept_conditioning")))
     if snapshot is None:
         # Spectrum and ModeExplorer read ``negative``; an empty text stream
@@ -1682,14 +1730,48 @@ def _asag_references(cfg, inner, positive):
     return references, snapshot
 
 
-def _check_asag_model(cfg, inner):
-    if cfg.text_residual_strength > 0.0:
-        for index, block in enumerate(inner.blocks):
-            if getattr(block.attn.wo, "bias", None) is not None:
+def _check_asag_model(plan, inner):
+    for index, block in enumerate(inner.blocks):
+        if plan.residual[index] > 0.0 and getattr(block.attn.wo, "bias", None) is not None:
+            raise Krea2NAGUnsupported(
+                f"ASAG text residual guidance needs bias-free attention output projections "
+                f"(block {index} has a bias), so that scaling the attention output scales the residual update"
+            )
+
+
+def _check_asag_routes(cfg, plans, routes, references) -> None:
+    """Route restrictions that are known before the first evaluation."""
+    for plan in plans:
+        _check_sol_plan(cfg, plan, routes, references)
+        if cfg.execution == "backend_key_bias":
+            unsupported = sorted({r.name for b, r in enumerate(routes)
+                                  if plan.rebalance[b] and not (r.key_bias and r.rectangular)})
+            if unsupported:
                 raise Krea2NAGUnsupported(
-                    f"ASAG text residual guidance needs bias-free attention output projections "
-                    f"(block {index} has a bias), so that scaling the attention output scales the residual update"
+                    "execution=backend_key_bias needs a backend that accepts a compact additive text-key bias "
+                    "(Comfy Kitchen INT8) on every rebalanced block; this model uses " + ", ".join(unsupported)
                 )
+    if cfg.execution == "partitioned" and any(r.kind == "sol_krea2" for r in routes):
+        raise Krea2NAGUnsupported(
+            "Krea 2 ASAG execution=partitioned is unavailable with the Sol-Krea2 sparse attention override "
+            "(no partition statistics); use execution=backend or auto"
+        )
+
+
+def scoped_stages(settings: NAGSettings, stages=None) -> tuple:
+    """Stages of ``stages`` (default planner and highres) inside the stage scope."""
+    return tuple(s for s in (stages or ("planner", "highres")) if settings.stage_enabled(s))
+
+
+def active_stages(model_patcher, settings: NAGSettings, stages=None) -> tuple:
+    """Scoped stages whose effective operator is not an exact identity."""
+    if settings.identity:
+        return ()
+    scoped = scoped_stages(settings, stages)
+    if settings.asag is None:
+        return scoped
+    inner = _diffusion_model(model_patcher)
+    return tuple(s for s in scoped if not _plan(settings.asag, inner, s).identity)
 
 
 def installed(model_options: dict) -> Optional[Krea2NAG]:
@@ -1698,30 +1780,29 @@ def installed(model_options: dict) -> Optional[Krea2NAG]:
     return owner if isinstance(owner, Krea2NAG) else None
 
 
-def preflight(model_patcher, settings: NAGSettings, negative, positive=None) -> None:
-    """Reject an unsupported NAG configuration before any sampling work."""
+def preflight(model_patcher, settings: NAGSettings, negative, positive=None, stages=None) -> tuple:
+    """Reject an unsupported NAG configuration before any sampling work.
+
+    Returns the stages (of ``stages``, default planner and highres) that will
+    install a non-identity operator; an empty tuple means the configuration
+    is neutral and nothing is installed or checked further.
+    """
     inner = _diffusion_model(model_patcher)
+    active = active_stages(model_patcher, settings, stages)
+    if not active:
+        return ()
     if settings.asag is None:
         extract_negative_context(negative, inner)
     else:
         cfg = settings.asag
-        try:
-            ops.parse_block_spec(cfg.block_selection, len(inner.blocks))
-            ops.parse_block_spec(cfg.text_residual_blocks, len(inner.blocks))
-        except ValueError as exc:
-            raise Krea2NAGUnsupported(str(exc)) from None
-        _asag_references(cfg, inner, positive)
-        _check_asag_model(cfg, inner)
-        override = ((getattr(model_patcher, "model_options", {}) or {}).get("transformer_options", {})
-                    or {}).get("optimized_attention_override")
-        if (cfg.execution == "backend" and cfg.needs_partitions):
-            raise Krea2NAGUnsupported("text_attention_gain != 1 needs execution=partitioned or auto")
-        if (override is not None and getattr(override, "_sol_krea2_owner", None) is not None
-                and (cfg.execution == "partitioned" or cfg.needs_partitions)):
-            raise Krea2NAGUnsupported(
-                "Krea 2 ASAG partitioned execution and text attention rebalancing are unavailable with the "
-                "Sol-Krea2 sparse attention override"
-            )
+        plans = tuple(_plan(cfg, inner, s) for s in active)
+        references, _ = _asag_references(cfg, plans, inner, positive)
+        for plan in plans:
+            _check_asag_model(plan, inner)
+        options = getattr(model_patcher, "model_options", {}) or {}
+        override = _override(options)
+        if attention_override_supported(override) and not is_core_sparse_override(override):
+            _check_asag_routes(cfg, plans, block_routes(inner, override), references)
     for entry in positive or ():
         if (isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], dict)
                 and entry[1].get("reference_latents")):
@@ -1730,22 +1811,33 @@ def preflight(model_patcher, settings: NAGSettings, negative, positive=None) -> 
                 "remove the references from the positive conditioning or disable NAG"
             )
     _check_transformer_options(getattr(model_patcher, "model_options", {}) or {},
-                               getattr(model_patcher, "wrappers", None))
+                               getattr(model_patcher, "wrappers", None), model_patcher)
+    return active
 
 
 def describe_backend(model_patcher) -> str:
-    """The attention dispatch both NAG contexts use (diagnostic only)."""
+    """The effective attention route of every native block (diagnostic only)."""
     inner = _diffusion_model(model_patcher)
-    trans = (getattr(model_patcher, "model_options", {}) or {}).get("transformer_options", {}) or {}
-    override = trans.get("optimized_attention_override")
-    if override is not None:
-        return "Sol-Krea2 attention override" if getattr(override, "_sol_krea2_owner", None) is not None \
-            else getattr(override, "__qualname__", type(override).__name__)
-    methods = sorted({str(getattr(getattr(b.attn, "comfy_attention", None), "method", None))
-                      for b in inner.blocks
-                      if getattr(getattr(b.attn, "comfy_attention", None), "function", None) is not None})
-    if methods:
-        return "per-block ComfyAttention " + ",".join(methods)
-    import comfy.ldm.krea2.model as krea2_model
-    fn = getattr(krea2_model, "optimized_attention_masked", None)
-    return "global " + getattr(fn, "__name__", type(fn).__name__)
+    override = _override(getattr(model_patcher, "model_options", {}) or {})
+    if override is not None and not attention_override_supported(override):
+        return "unverified override " + getattr(override, "__qualname__", type(override).__name__)
+    if is_core_sparse_override(override):
+        return "core BlockSparseAttention override"
+    return describe_routes(block_routes(inner, override))
+
+
+def check_runtime_composition(model_patcher, model_options=None) -> None:
+    """Re-check compositions that can be added after installation (before sampling)."""
+    _check_patcher(model_patcher)
+    if model_options is None:
+        model_options = getattr(model_patcher, "model_options", {}) or {}
+    override = _override(model_options)
+    if is_core_sparse_override(override):
+        raise Krea2NAGUnsupported(
+            "Krea 2 NAG/ASAG cannot be combined with Model Sparse Attention (BlockSparseAttention); bypass or "
+            "remove that node"
+        )
+    if not attention_override_supported(override):
+        raise Krea2NAGUnsupported(
+            "Krea 2 NAG/ASAG: the attention override changed to an unverified dispatcher after installation"
+        )

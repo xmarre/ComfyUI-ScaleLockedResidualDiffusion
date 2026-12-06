@@ -43,7 +43,9 @@ class Krea2ASAGSettings:
                                "concept or text residual. semantic_rebalance: direct_semantic plus "
                                "text_attention_gain 1.5 (partitioned execution). projected_semantic: correction_l1 "
                                "with projection on (reference_mode zero_conditioning or image_only, retentions from "
-                               "the widgets). advanced: every widget applies."}),
+                               "the widgets). matched_prompt: provided_conditioning reference (connect a prompt that "
+                               "keeps the context and removes or replaces the targeted attribute), correction_l1, no "
+                               "rebalancing, projection, concept or text residual. advanced: every widget applies."}),
                 "enabled": ("BOOLEAN", {"default": True,
                     "tooltip": "Off outputs a disabled configuration: the sampler runs without ASAG."}),
                 "strength": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 30.0, "step": 0.05,
@@ -71,25 +73,31 @@ class Krea2ASAGSettings:
                     "tooltip": "legacy_nag normalization only: blend toward the normalized guided attention."}),
                 "text_attention_gain": ("FLOAT", {"default": 1.0, "min": 0.05, "max": 20.0, "step": 0.05,
                     "tooltip": "Multiplies the odds of an image query attending to text: adds log(gain) to every "
-                               "image-to-text logit, p' = g p / (1 - p + g p), exactly. 1 is native. Needs "
-                               "partitioned execution. Applies to the positive context and to text references."}),
+                               "image-to-text logit, p' = g p / (1 - p + g p). 1 is native. Needs partitioned "
+                               "execution (exact, PyTorch kernels) or backend_key_bias (Comfy Kitchen INT8). "
+                               "Applies to the positive context and to text references."}),
                 "execution": (list(krea2_asag.EXECUTIONS), {"default": "auto",
-                    "tooltip": "backend: every attention context through the block's own attention backend (as "
-                               "legacy NAG; image_only costs one extra image attention per guided block). "
-                               "partitioned: image rows from exact key partitions with log-sum-exp statistics "
-                               "(PyTorch fused kernels): one image-key attention per guided block for every "
-                               "reference mode; required for text_attention_gain. auto: partitioned when a verified "
-                               "kernel exists for the device and dtype, otherwise backend."}),
+                    "tooltip": "backend: every attention context through each block's own attention route "
+                               "(override, per-block preference or global function), as legacy NAG; image_only "
+                               "costs one extra image attention per guided block. partitioned: image rows from "
+                               "exact key partitions with log-sum-exp statistics (PyTorch fused kernels, qualified "
+                               "at first use); needed for text_attention_gain and content/competition weights. "
+                               "backend_key_bias: text_attention_gain through the block's route as an additive "
+                               "text-key bias (Comfy Kitchen INT8 only; not bitwise equal to partitioned). auto: "
+                               "keeps the selected route (backend) unless the operator needs partition statistics "
+                               "or every block uses dense PyTorch attention."}),
                 "projection_enabled": ("BOOLEAN", {"default": False,
                     "tooltip": "Split the correction into components parallel and orthogonal to the native "
                                "attention vector of each token before the bound."}),
                 "orthogonal_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
                     "tooltip": "Multiplier of the orthogonal component (projection only)."}),
                 "parallel_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
-                    "tooltip": "Multiplier of the parallel component (projection only). Both 1: unchanged."}),
+                    "tooltip": "Multiplier of the parallel component (projection only). All retentions 1: the "
+                               "projection has no effect."}),
                 "concept_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 30.0, "step": 0.05,
                     "tooltip": "Strength of A - A_concept, where A_concept uses concept_conditioning (e.g. the "
-                               "prompt with the emphasized attribute omitted). 0 or disconnected costs nothing."}),
+                               "prompt with the emphasized attribute omitted). 0 costs nothing; > 0 needs "
+                               "concept_conditioning connected (otherwise an error)."}),
                 "text_residual_enabled": ("BOOLEAN", {"default": False,
                     "tooltip": "Scale each selected block's attention residual update of the positive text "
                                "tokens by (1 + text_residual_strength)."}),
@@ -117,6 +125,22 @@ class Krea2ASAGSettings:
                 "diagnostics": ("BOOLEAN", {"default": False,
                     "tooltip": "Accumulate compact on-device statistics and log them once per pass. Adds small "
                                "reductions; never adds model evaluations."}),
+                "expansive_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                    "tooltip": "Projection only: multiplier of the parallel component when it points along the "
+                               "baseline (k = <C, B> / ||B||^2 > 0, lengthens the token's attention vector). "
+                               "Composes with parallel_retention."}),
+                "contractive_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                    "tooltip": "Projection only: multiplier of the parallel component when it points against the "
+                               "baseline (k < 0, shortens the token's attention vector). Composes with "
+                               "parallel_retention."}),
+                "content_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                    "tooltip": "Weight of the content part m (T - R) of a text-reference contrast (what the image "
+                               "reads from text at matched text mass m = (p + q) / 2). Not 1: partitioned execution; "
+                               "image_only references are not decomposed."}),
+                "competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                    "tooltip": "Weight of the competition part (p - q) ((T + R) / 2 - I) of a text-reference "
+                               "contrast (how much more the image attends to text). Both 1: the undecomposed "
+                               "contrast, exactly."}),
             },
             "optional": {
                 "reference_conditioning": ("CONDITIONING", {
@@ -131,8 +155,9 @@ class Krea2ASAGSettings:
               nag_alpha, text_attention_gain, execution, projection_enabled, orthogonal_retention,
               parallel_retention, concept_strength, text_residual_enabled, text_residual_strength,
               text_residual_blocks, sigma_start, sigma_end, sigma_schedule, stage_scope,
-              refinement_strength_scale, block_selection, diagnostics, reference_conditioning=None,
-              concept_conditioning=None):
+              refinement_strength_scale, block_selection, diagnostics, expansive_retention=1.0,
+              contractive_retention=1.0, content_strength=1.0, competition_strength=1.0,
+              reference_conditioning=None, concept_conditioning=None):
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         if not enabled:
@@ -142,7 +167,9 @@ class Krea2ASAGSettings:
             correction_limit=correction_limit, nag_tau=nag_tau, nag_alpha=nag_alpha,
             text_attention_gain=text_attention_gain, execution=execution,
             projection_enabled=projection_enabled, orthogonal_retention=orthogonal_retention,
-            parallel_retention=parallel_retention, concept_strength=concept_strength,
+            parallel_retention=parallel_retention, expansive_retention=expansive_retention,
+            contractive_retention=contractive_retention, content_strength=content_strength,
+            competition_strength=competition_strength, concept_strength=concept_strength,
             text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
             text_residual_blocks=text_residual_blocks, sigma_schedule=sigma_schedule,
             refinement_strength_scale=refinement_strength_scale, block_selection=block_selection,
@@ -171,13 +198,21 @@ class _NativeRun:
 
     def __call__(self, executor, *args, **kwargs):
         owner = self.owner
-        owner._stats = krea2_nag.NAGStats()
-        result = executor(*args, **kwargs)
-        owner.verify()
-        logger.info("Krea 2 ASAG (native sampling): %s", owner.describe_stats())
-        diagnostics = owner.describe_diagnostics()
-        if diagnostics is not None:
-            logger.info("Krea 2 ASAG diagnostics (native sampling): %s", diagnostics)
+        guider = getattr(executor, "class_obj", None)
+        patcher = getattr(guider, "model_patcher", None)
+        if patcher is not None:
+            # Compositions added after Apply (sparse attention, multi-GPU) are
+            # rejected before any model evaluation.
+            krea2_nag.check_runtime_composition(patcher, getattr(guider, "model_options", None))
+        with owner.run_scope() as stats:
+            # Report-only reference to this run's witnesses (tests, logging).
+            owner.last_run_stats = stats
+            result = executor(*args, **kwargs)
+            owner.verify()
+            logger.info("Krea 2 ASAG (native sampling): %s", owner.describe_stats())
+            diagnostics = owner.describe_diagnostics()
+            if diagnostics is not None:
+                logger.info("Krea 2 ASAG diagnostics (native sampling): %s", diagnostics)
         return result
 
 
@@ -202,11 +237,14 @@ class Krea2ASAGApply:
         if not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None:
             raise ValueError("Krea 2 ASAG Apply needs the output of Krea 2 ASAG Settings")
         settings = replace(asag, stage_scope="all", asag=replace(asag.asag, refinement_strength_scale=1.0))
-        krea2_nag.preflight(model, settings, None)
+        if not krea2_nag.preflight(model, settings, None, stages=("native",)):
+            # Neutral operator: nothing to install, the model is returned unchanged.
+            logger.info("Krea 2 ASAG Apply: the configured operator is an identity; model unchanged")
+            return (model,)
         patched = model.clone()
         owner = krea2_nag.install(patched.model_options, patched, settings, None, "native")
         if owner is None:
-            return (patched,)
+            raise RuntimeError("Krea 2 ASAG Apply: preflight and installation disagree about the operator")
         patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, _NATIVE_WRAPPER_KEY,
                                      _NativeRun(owner))
         logger.info("Krea 2 ASAG installed for native sampling: %s; attention dispatch: %s",

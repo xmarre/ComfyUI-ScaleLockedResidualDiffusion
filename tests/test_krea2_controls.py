@@ -1243,6 +1243,9 @@ def test_asag_example_workflow_uses_valid_node_inputs(monkeypatch):
         elif len(spec) > 1 and "min" in spec[1]:
             assert spec[1]["min"] <= value <= spec[1]["max"], name
     monkeypatch.setattr(krea2_nag, "preflight", lambda *a, **k: None)
+    # The stub model has no Krea 2 blocks; every scoped stage is active.
+    monkeypatch.setattr(krea2_nag, "active_stages", lambda model, settings, stages=None:
+                        krea2_nag.scoped_stages(settings, stages))
     monkeypatch.setattr(krea2_nag, "describe_backend", lambda model: "stub")
     scoped = []
     type(node).sample.__globals__["krea2_nag_scope"] = lambda value: (scoped.append(value), nullcontext(None))[1]

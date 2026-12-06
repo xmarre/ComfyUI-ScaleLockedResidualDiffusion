@@ -218,7 +218,7 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         s = owner.stats
         assert s.forwards == s.active_forwards == 1 and s.guided_attention_calls == blocks, (name, s)
         results[name] = {"max_abs_vs_dense_reference": error, "output_scale": scale,
-                         "execution": s.executions, "corrected": s.corrected_attention_calls,
+                         "execution": s.executions, "corrected": s.image_correction_calls,
                          "reference_calls": s.reference_attention_calls,
                          "partition_calls": s.partition_attention_calls}
     assert results["image_only_backend_l1"]["execution"] == ("backend",)
@@ -257,7 +257,7 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         diag_cfg = asag.build_config("legacy_nag", strength=phi, nag_tau=tau, nag_alpha=alpha, diagnostics=True)
         diag_out, diag_owner = run(nag.NAGSettings(asag=diag_cfg))
         assert torch.equal(diag_out, legacy_out), "diagnostics changed the output"
-        assert "native_rms" in diag_owner.describe_diagnostics()
+        assert "baseline_rms" in diag_owner.describe_diagnostics()
         assert preset_owner.stats.guided_attention_calls == legacy_owner.stats.guided_attention_calls == blocks
     results["legacy_preset_bitwise"] = True
 
@@ -269,7 +269,7 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         traced, owner = run(settings_for(diagnostics=True, **kwargs))
         assert torch.equal(plain, traced), kwargs
         report = owner.describe_diagnostics()
-        assert "effective_correction_rms" in report and "clip_fraction" in report
+        assert "contrastive_correction_rms" in report and "clip_fraction" in report
         assert ("text_mass_native" in report) == (kwargs["execution"] == "partitioned"), report
         results.setdefault("diagnostics", []).append(report)
 
@@ -306,7 +306,8 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         return attention_module.attention_pytorch(q, k, v, heads, **kwargs)
 
     block = inner.blocks[1].attn
-    object.__setattr__(block, "comfy_attention", _types.SimpleNamespace(function=spy, method="spy"))
+    # A rectangular, order-sensitive per-block route (Comfy Kitchen INT8 capabilities).
+    object.__setattr__(block, "comfy_attention", _types.SimpleNamespace(function=spy, method="comfy_kitchen_int8"))
     try:
         image_tokens = (6 // 2) * (10 // 2)
         _, owner = run(settings_for(reference_mode="image_only", strength=1.0, execution="auto"))
@@ -471,8 +472,6 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     # Mutually exclusive with the legacy widgets; CFG must be 1.
     for kwargs, text in ((dict(nag_enabled=True, asag=build()), "mutually exclusive"),
                          (dict(cfg=2.0, asag=build()), "cfg 1.0"),
-                         (dict(asag=build(preset="advanced", text_attention_gain=1.5, execution="backend")),
-                          "partitioned"),
                          (dict(asag=build(preset="advanced", block_selection="0-9")), "names block")):
         try:
             sample(model, **base_kwargs, **kwargs)
@@ -482,7 +481,8 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
             raise AssertionError(f"accepted {kwargs}")
         assert calls == [], "sampling started before validation"
     for changes, text in ((dict(reference_mode="provided_conditioning", preset="advanced"), "reference_conditioning"),
-                          (dict(concept_strength=1.0, preset="advanced"), "concept_conditioning")):
+                          (dict(concept_strength=1.0, preset="advanced"), "concept_conditioning"),
+                          (dict(preset="advanced", text_attention_gain=1.5, execution="backend"), "partitioned")):
         try:
             build(**changes)
         except ValueError as exc:
@@ -557,8 +557,11 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         guided_again = comfy.sample.sample(patched, noise, 4, 1.0, "euler", "simple", positive, negative, latent,
                                            seed=1, disable_pbar=True)
     assert not torch.equal(native_out, guided_out) and torch.equal(guided_out, guided_again)
-    assert owner.stats.forwards == owner.stats.active_forwards == 4, owner.stats
-    summary["native_node"] = owner.describe_stats()
+    run_stats = owner.last_run_stats
+    assert run_stats.forwards == run_stats.active_forwards == 4, run_stats
+    # Invocation-local: the owner-level counters never advance in native runs.
+    assert owner._stats.forwards == 0
+    summary["native_node"] = owner.describe_stats(run_stats)
 
     if spectrum is not None:
         selected = spectrum.apply().apply(model, preset="turbo")[0]

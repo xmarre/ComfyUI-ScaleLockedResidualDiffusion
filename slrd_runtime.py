@@ -715,8 +715,8 @@ def _with_stage_nag(model, model_options: dict, negative, stage: str, positive=N
     options = comfy.model_patcher.create_model_options_clone(model_options)
     owner = krea2_nag.install(options, model, request.settings, negative, stage, positive=positive)
     if owner is None:
-        _LOGGER.info("Krea 2 NAG: stage=%s is outside nag_stage_scope=%s; native attention",
-                     stage, request.settings.stage_scope)
+        _LOGGER.info("Krea 2 NAG: stage=%s is outside nag_stage_scope=%s or its effective operator is an "
+                     "identity; native attention", stage, request.settings.stage_scope)
         return model_options
     request.owners.append(owner)
     return options
