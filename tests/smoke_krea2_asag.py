@@ -519,6 +519,119 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
                                 "partition_attention_calls": (sa.partition_attention_calls,
                                                               sb.partition_attention_calls)}
     results["dual_hybrid_vs_continuous"] = hybrid_counts
+    # (l) anchored_fast_path arms on the same operator and conditioning. A: off (original); B: lse_only
+    # (value-free reference LSE); C: arithmetic_only (shared T - I direction); D: auto (both).
+    # C is bitwise A and D bitwise B (the shared direction holds the same values); B and D change only the
+    # kernel that computes the reference LSE, so they agree with A and the dense reference within FP32 rounding.
+    anchored_competition = dict(content_strength=0.0, competition_strength=1.0)
+    fast_cases = {
+        "production_continuous_anchor_1_l2_projection": (dict(
+            reference_mode="provided_conditioning", reference=provided, strength=2.0, normalization="correction_l2",
+            correction_limit=1.0, projection_enabled=True, competition_basis="continuous", competition_anchor=1.0,
+            **anchored_competition), ("global",)),
+        "anchored_clipped_l1_blocks_gain": (dict(
+            reference_mode="zero_conditioning", strength=1.5, normalization="correction_l1", correction_limit=0.05,
+            text_attention_gain=1.3, block_selection="0,2:0.5", competition_basis="positive_anchored",
+            competition_strength=1.7, content_strength=0.0), ("global",)),
+        "two_anchored_references_legacy": (dict(
+            reference_mode="provided_conditioning", reference=provided, strength=1.0, concept=concept,
+            concept_strength=0.8, competition_basis="positive_anchored", normalization="legacy_nag", nag_tau=1.5,
+            nag_alpha=0.5, **anchored_competition), ("global", "concept")),
+        "anchored_global_with_symmetric_concept_none": (dict(
+            reference_mode="provided_conditioning", reference=provided, strength=1.0, concept=concept,
+            concept_strength=0.6, concept_decomposition="independent", concept_competition_basis="symmetric",
+            concept_content_strength=0.0, competition_basis="positive_anchored", normalization="none",
+            one_sided=None, **anchored_competition), ("global",)),
+        "image_only_with_anchored_concept_one_sided": (dict(
+            reference_mode="image_only", strength=0.7, concept=concept, concept_strength=0.9,
+            concept_decomposition="independent", concept_competition_basis="positive_anchored",
+            concept_content_strength=0.0, concept_competition_strength=1.2, projection_enabled=True,
+            parallel_retention=0.5, expansive_retention=1.5, contractive_retention=0.3), ("concept",)),
+    }
+    fast_results = {}
+    for name, (kwargs, eligible) in fast_cases.items():
+        kwargs = {k: v for k, v in kwargs.items() if k != "one_sided"}
+        arms = {}
+        for arm, mode in (("A", "off"), ("B", "lse_only"), ("C", "arithmetic_only"), ("D", "auto")):
+            out, owner = run(settings_for(execution="partitioned", anchored_fast_path=mode, **kwargs))
+            owner.verify()
+            arms[arm] = (out, owner.stats)
+        (a_out, sa), (b_out, sb), (c_out, sc), (d_out, sd) = (arms[k] for k in "ABCD")
+        assert torch.equal(a_out, c_out), name
+        assert torch.equal(b_out, d_out), name
+        cfg = settings_for(execution="partitioned", **kwargs).asag
+        refs = {}
+        if cfg.global_contrast and cfg.reference_mode != "image_only":
+            refs["global"] = (torch.zeros_like(positive) if cfg.reference_mode == "zero_conditioning"
+                              else provided.expand(2, -1, -1))
+        if cfg.concept_contrast:
+            refs["concept"] = concept.expand(2, -1, -1)
+        with torch.no_grad():
+            expected = dense_reference(torch, inner, x, timesteps, positive, refs, cfg)
+        scale = float(expected.abs().max())
+        a_err = float((a_out - expected).abs().max())
+        b_err = float((b_out - expected).abs().max())
+        ab = float((a_out - b_out).abs().max())
+        assert a_err <= 5e-5 * scale and b_err <= 5e-5 * scale and ab <= 5e-5 * scale, (name, a_err, b_err, ab)
+        guided = [w > 0 for w in parse(cfg.block_selection, blocks)]
+        text_refs = len(refs)
+        calls = {k: sum(guided) for k in eligible}
+        lse_calls = sum(calls.values())
+        for st in (sa, sb, sc, sd):
+            assert (st.reference_propagations, st.reference_attention_calls, st.partition_attention_calls) == (
+                sa.reference_propagations, sa.reference_attention_calls, sa.partition_attention_calls), name
+        assert (sa.reference_lse_only_calls, sa.reference_full_output_calls, sa.shared_direction_terms) == (0, 0, 0)
+        text_calls = text_refs * sum(guided)
+        assert (sb.reference_lse_only_calls, sb.reference_full_output_calls, sb.shared_direction_terms) == (
+            lse_calls, text_calls - lse_calls, 0), (name, sb)
+        assert (sc.reference_lse_only_calls, sc.reference_full_output_calls, sc.shared_direction_terms) == (
+            0, text_calls, lse_calls), (name, sc)
+        assert (sd.reference_lse_only_calls, sd.reference_full_output_calls, sd.shared_direction_terms) == (
+            lse_calls, text_calls - lse_calls, lse_calls), (name, sd)
+        fast_results[name] = {"max_abs_off_vs_lse_only": ab, "off_vs_dense": a_err, "lse_only_vs_dense": b_err,
+                              "output_scale": scale, "lse_only_calls": sd.reference_lse_only_calls,
+                              "full_output_calls": sd.reference_full_output_calls}
+    # Ineligible operators: auto changes nothing (bitwise) and computes every reference with its value output.
+    for kwargs in (dict(competition_basis="symmetric", **anchored_competition),
+                   dict(competition_basis="continuous", competition_anchor=0.875, **anchored_competition),
+                   dict(competition_basis="positive_anchored", content_strength=0.4, competition_strength=1.0),
+                   dict(competition_basis="positive_anchored", diagnostics=True, **anchored_competition),
+                   dict()):
+        common = dict(reference_mode="provided_conditioning", reference=provided, strength=1.0,
+                      execution="partitioned", **kwargs)
+        off_out, _ = run(settings_for(**common))
+        auto_out, auto_owner = run(settings_for(anchored_fast_path="auto", **common))
+        assert torch.equal(off_out, auto_out), kwargs
+        st = auto_owner.stats
+        assert st.reference_lse_only_calls == st.shared_direction_terms == 0, kwargs
+        assert st.reference_full_output_calls == st.reference_attention_calls == blocks, kwargs
+        for strict in ("required", "lse_only", "arithmetic_only"):
+            try:
+                settings_for(anchored_fast_path=strict, **common)
+            except asag.ASAGUnsupported as exc:
+                assert "anchored_fast_path=" + strict in str(exc), exc
+            else:
+                raise AssertionError(f"{strict} accepted an ineligible operator {kwargs}")
+    # Without a qualified LSE-only kernel: auto falls back to the full-output partition (bitwise the
+    # arithmetic_only arm), and the strict modes raise before any output.
+    production = fast_cases["production_continuous_anchor_1_l2_projection"][0]
+    original_lse_only = ops.lse_only_kernel
+    ops.lse_only_kernel = lambda *a, **k: (None, ("stand-in: no LSE-only kernel",))
+    try:
+        fallback, fb_owner = run(settings_for(execution="partitioned", anchored_fast_path="auto", **production))
+        arithmetic, _ = run(settings_for(execution="partitioned", anchored_fast_path="arithmetic_only", **production))
+        assert torch.equal(fallback, arithmetic)
+        assert (fb_owner.stats.reference_lse_only_calls, fb_owner.stats.reference_full_output_calls) == (0, blocks)
+        for strict in ("required", "lse_only"):
+            try:
+                run(settings_for(execution="partitioned", anchored_fast_path=strict, **production))
+            except nag.Krea2NAGUnsupported as exc:
+                assert "no qualified LSE-only reference kernel" in str(exc) and "stand-in" in str(exc), exc
+            else:
+                raise AssertionError(f"{strict} ran without an LSE-only kernel")
+    finally:
+        ops.lse_only_kernel = original_lse_only
+    results["anchored_fast_path"] = fast_results
     results["reference_operator_equivalences"] = "ok"
 
     # Lazy zero reference (no positive at installation) equals the snapshotted one.
@@ -634,6 +747,33 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
             else:
                 assert float((out_b - exact_single).abs().max()) > 10 * diff, (label, diff)
             results.setdefault("int8_dual_vs_single_max_abs", {})[label] = diff
+        # anchored_fast_path arms on partitioned_int8 (production operator: continuous anchor 1,
+        # competition only, L2, neutral projection). The INT8 image-key partition is unchanged by the arms:
+        # same quantized call count, and with the exact stand-in C == A and D == B bitwise.
+        production_int8 = dict(reference_mode="provided_conditioning", reference=provided, strength=2.0,
+                               content_strength=0.0, competition_strength=1.0, competition_basis="continuous",
+                               competition_anchor=1.0, normalization="correction_l2", correction_limit=1.0,
+                               projection_enabled=True, execution="partitioned_int8")
+        for label, kernel in (("exact", ops.LSEKernel("spy_exact", spy)),
+                              ("int8_like", ops.LSEKernel("int8_like", int8_like))):
+            ops.int8_lse_kernel = lambda *a, k_=kernel, **kw: (k_, ())
+            arm_out = {}
+            for arm, mode in (("A", "off"), ("B", "lse_only"), ("C", "arithmetic_only"), ("D", "auto")):
+                seen.clear()
+                out, owner = run(settings_for(anchored_fast_path=mode, **production_int8))
+                st = owner.stats
+                assert st.executions == ("partitioned_int8",) and st.quantized_partition_calls == blocks, (arm, st)
+                assert st.partition_attention_calls == 5 * blocks and st.reference_propagations == blocks, (arm, st)
+                lse_calls = blocks if arm in "BD" else 0
+                assert st.reference_lse_only_calls == lse_calls, (arm, st)
+                assert st.shared_direction_terms == (blocks if arm in "CD" else 0), (arm, st)
+                if label == "exact":
+                    assert seen and all(lq == lk == image_tokens_now for lq, lk in seen), seen
+                arm_out[arm] = out
+            assert torch.equal(arm_out["A"], arm_out["C"]) and torch.equal(arm_out["B"], arm_out["D"]), label
+            difference = float((arm_out["A"] - arm_out["B"]).abs().max())
+            assert difference <= 5e-5 * float(arm_out["A"].abs().max()), (label, difference)
+            results.setdefault("int8_fast_path_off_vs_lse_only_max_abs", {})[label] = difference
         ops.int8_lse_kernel = lambda *a, **k: (None, ("stand-in: no LSE-capable Comfy Kitchen",))
         try:
             run(settings_for(execution="partitioned_int8", **int8_cases[0]))
