@@ -164,3 +164,19 @@ def test_auxiliary_scope_and_generated_image_slice():
             raise RuntimeError("interrupt")
     assert owner.stats is main
     owner.verify()
+
+
+@pytest.mark.parametrize("scope, expected", [
+    ("all", {"planner", "highres", "native", "intermediate", "final"}),
+    ("planner_only", {"planner"}),
+    ("refinement_only", {"highres", "intermediate", "final"}),
+    ("intermediate_only", {"intermediate"}),
+    ("planner_and_intermediate", {"planner", "intermediate"}),
+    ("final_only", {"final"}),
+])
+def test_resolution_role_scope_membership(scope, expected):
+    settings = nag.NAGSettings(stage_scope=scope)
+    assert {stage for stage in nag.STAGES if settings.stage_enabled(stage)} == expected
+    assert nag.scoped_stages(settings, ()) == ()
+    roles = ("planner", "intermediate", "final")
+    assert nag.scoped_stages(settings, roles) == tuple(r for r in roles if r in expected)
