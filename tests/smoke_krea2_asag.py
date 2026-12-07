@@ -657,6 +657,38 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
     legacy_owner.verify()
     assert len(log) == 2 * blocks
 
+    # Identical positive and reference conditioning on a quantizing block route.
+    # On a rectangular route the positive text rows keep the block's own
+    # backend while reference text rows continue on exact partitions, so the
+    # two streams match bitwise only up to the first guided block. The
+    # contrast is exactly zero there and non-zero in later blocks (backend
+    # divergence, not a reference contrast).
+    def quantize_rows(t):
+        step = t.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127.0
+        return (t / step).round().clamp(-127, 127) * step
+
+    def int8_route(q, k, v, heads, **kwargs):
+        return pytorch_attention(quantize_rows(q), quantize_rows(k), quantize_rows(v), heads, **kwargs)
+
+    def identity_rms(blocks_spec, route):
+        kwargs = dict(reference_mode="provided_conditioning", reference=pos_entry, strength=1.0,
+                      execution="partitioned", normalization="none", diagnostics=True,
+                      block_selection=blocks_spec, content_strength=0.0, competition_strength=1.0)
+        body = lambda: run(settings_for(**kwargs))  # noqa: E731
+        _, owner = with_routes("comfy_kitchen_int8", int8_route, body) if route else body()
+        d = dict(zip(ops.DIAG_FIELDS, owner.stats.diagnostics.cpu().tolist()))
+        return math.sqrt(d["correction_sq"] / d["correction_elements"]), math.sqrt(d["base_sq"] / d["elements"])
+
+    first, _ = identity_rms("0", route=True)
+    assert first == 0.0, first
+    exact_later, base_rms = identity_rms("1-2", route=False)
+    routed_later, _ = identity_rms("1-2", route=True)
+    assert exact_later <= 1e-5 * base_rms, exact_later
+    assert routed_later > 100.0 * max(exact_later, 1e-12 * base_rms), (routed_later, exact_later)
+    route_results["identical_reference_divergence"] = {
+        "first_block_rms": first, "exact_route_later_rms": exact_later,
+        "quantized_route_later_rms": routed_later, "baseline_rms": base_rms}
+
     # Order-sensitive rectangular route: every context keeps [text | image].
     log.clear()
     with_routes("comfy_kitchen_int8", kitchen_like,

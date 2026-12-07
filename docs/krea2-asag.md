@@ -204,6 +204,15 @@ correction is disabled, so a reference at block N is the same as in a fully
 guided run. They read the shared image state and never write it. References
 are snapshotted when sampling starts.
 
+The positive and reference text streams need not share arithmetic. With
+`partitioned` or `partitioned_int8` on a rectangular block route (for example
+Comfy Kitchen INT8), positive text rows use that route while reference text
+rows use exact key partitions. Identical positive and reference conditioning
+therefore gives a zero contrast at the first guided block but not in later
+blocks, and the guided baseline is not the native joint call. Identical
+conditioning measures this backend divergence; it does not reproduce native
+sampling on such routes.
+
 ### Normalization (bound)
 
 The bound limits the injected correction relative to the baseline of the same
@@ -302,8 +311,10 @@ parts per head, before the strengths, projection and bound. Values other
 than 1 need partition statistics (`partitioned`, `partitioned_int8`, or
 `auto`), are evaluated per head in FP32 chunks, and apply to text references
 only: an `image_only` reference keeps its direct contrast `p (T - I)` (it has
-no reference text), and a configuration in which no text reference consumes
-the global weights rejects non-neutral weights. With both weights 1 the
+no reference text), and an enabled `image_only` global contrast (`strength`
+above 0) whose weights no inheriting concept contrast consumes rejects
+non-neutral weights. With `strength` 0 the global weights are dormant and
+accepted, for example to study an independent concept operator alone. With both weights 1 the
 decomposition is not computed, so the basis has no effect.
 
 **Bases.** Both bases split the same contrast exactly; they differ in where
@@ -854,10 +865,11 @@ evaluations, and change no output.
   encoded prompt.
 - *"text_attention_gain != 1 needs execution=partitioned, backend_key_bias or
   auto"*: rebalancing was combined with `execution = backend`.
-- *"content_strength/competition_strength other than 1 ..."*: the
-  decomposition needs a text reference that uses the global operator (a
-  global text reference, or a concept contrast with
-  `concept_decomposition = inherit`) and partition statistics.
+- *"content_strength/competition_strength other than 1 ..."*: an enabled
+  `image_only` global contrast has no reference text to decompose. Use a
+  text reference, a concept contrast with `concept_decomposition = inherit`,
+  or `strength` 0 (the global weights are then dormant). With a text
+  reference, the decomposition also needs partition statistics.
 - *"concept content/competition weights other than 1 need partition
   statistics"*: an independent (or inherited) decomposed concept contrast
   was combined with `execution = backend` or `backend_key_bias`.

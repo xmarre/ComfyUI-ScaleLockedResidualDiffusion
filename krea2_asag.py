@@ -230,14 +230,18 @@ class ASAGConfig:
                 "text_attention_gain != 1 needs execution=partitioned, partitioned_int8, backend_key_bias or auto (exact "
                 "rebalancing needs partition statistics or an additive text-key bias)"
             )
-        if self.decomposes:
-            if not (self.uses_global_text_reference or (self.uses_concept and self.concept_inherits)):
-                raise ASAGUnsupported(
-                    "content_strength/competition_strength other than 1 decompose a text-bearing reference "
-                    "contrast; enable zero_conditioning or provided_conditioning with strength > 0, or "
-                    "concept_strength > 0 with concept_decomposition=inherit (image_only has no reference "
-                    "text to decompose)"
-                )
+        # Global weights are rejected only where an enabled global contrast can
+        # never consume them: image_only with strength > 0 and no concept
+        # contrast that inherits them. With strength 0 the global contrast is
+        # disabled and its weights are dormant (no stream, no partitions).
+        if (self.decomposes and self.uses_image_only
+                and not (self.uses_concept and self.concept_inherits)):
+            raise ASAGUnsupported(
+                "content_strength/competition_strength other than 1 decompose a text-bearing reference "
+                "contrast; use zero_conditioning or provided_conditioning, concept_strength > 0 with "
+                "concept_decomposition=inherit, or strength 0 to disable the global contrast (image_only has "
+                "no reference text to decompose)"
+            )
         if self.decomposition_active and self.execution in ("backend", "backend_key_bias"):
             names = ("content_strength/competition_strength" if self.global_decomposition_active else
                      "concept content/competition weights")

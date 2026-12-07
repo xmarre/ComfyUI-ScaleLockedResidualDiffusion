@@ -367,6 +367,21 @@ def test_global_weights_need_a_consumer_and_partition_statistics():
         asag.ASAGConfig(reference_mode="image_only", content_strength=0.0, concept_strength=1.0, concept=CONCEPT,
                         concept_decomposition="independent")
     asag.ASAGConfig(reference_mode="image_only", content_strength=0.0, concept_strength=1.0, concept=CONCEPT)
+    # A disabled global contrast (strength 0) leaves its weights dormant: accepted, no global stream,
+    # and partitions only for the independent concept operator.
+    for mode in asag.REFERENCE_MODES:
+        isolated = asag.ASAGConfig(reference_mode=mode, strength=0.0, content_strength=0.0, competition_strength=1.0,
+                                   concept_strength=1.0, concept=CONCEPT, concept_decomposition="independent",
+                                   concept_content_strength=1.0, concept_competition_strength=0.0)
+        assert not isolated.global_contrast and not isolated.global_decomposition_active
+        plan = isolated.plan(3, "planner")
+        assert plan.global_operator is None and not plan.needs_global_text and not plan.needs_image_only
+        assert plan.concept_operator == asag.ReferenceOperator("symmetric", 1.0, 0.0) and plan.needs_partitions
+        neutral_concept = asag.ASAGConfig(reference_mode=mode, strength=0.0, content_strength=0.0,
+                                          concept_strength=1.0, concept=CONCEPT,
+                                          concept_decomposition="independent", execution="backend")
+        assert not neutral_concept.plan(3, "planner").needs_partitions
+        assert asag.ASAGConfig(reference_mode=mode, strength=0.0, content_strength=0.0).identity
     with pytest.raises(asag.ASAGUnsupported, match="concept content/competition weights other than 1 need partition"):
         asag.ASAGConfig(reference_mode="image_only", concept_strength=1.0, concept=CONCEPT, execution="backend",
                         concept_decomposition="independent", concept_content_strength=0.0)

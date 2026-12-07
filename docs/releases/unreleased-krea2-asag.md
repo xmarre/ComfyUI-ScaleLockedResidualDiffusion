@@ -28,7 +28,9 @@
     `concept_competition_basis`, `concept_content_strength`,
     `concept_competition_strength`). The default `inherit` keeps the concept
     contrast on the global operator. The global and concept contrasts share
-    one image-key partition per block. The new widgets follow the
+    one image-key partition per block. With global `strength` 0, non-neutral
+    global weights are dormant and accepted, so a concept operator can be
+    studied alone. The new widgets follow the
     conditioning sockets; existing widget slots and saved workflows are
     unchanged.
   - Per-reference diagnostics: signed `p - q` statistics, component RMS,

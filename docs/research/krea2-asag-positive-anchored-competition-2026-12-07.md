@@ -29,6 +29,13 @@ Other observations:
 - Zero-conditioned competition guidance at strength 1.0, combined with an extra concept-conditioned competition correction, also gave unwanted duplication and yellow lighting.
 - A concept-only configuration (global strength 0, concept strength 1) gave the same image as the provided-reference-only configuration with the same conditioning. Section 6 states the exact equivalence behind this.
 
+Later operator-reported observations, made with the symmetric basis before positive-anchored testing:
+- Provided appearance references at higher strength gave cleaner backgrounds and less widescreen subject duplication.
+- Skin texture varied between runs.
+- The preferred reference is now an extended appearance prompt (section 8), used at strength 2.0.
+
+These reports have no per-seed record. They do not establish a strength recommendation.
+
 **Limits of these observations.** They are operator-reported and come from a few prompts and seeds. There is no blinded comparison and no archive or success rate. Reference prompts differ in length and attention mass as well as in meaning (section 8).
 
 They motivate the following hypotheses. None is established:
@@ -151,13 +158,18 @@ The configuration of interest for hypothesis 4: anchored competition against a z
 - **Partitions.** One quadratic image-key partition per guided block, shared by the baseline and every reference, global and concept. The smoke test counts partition calls for mixed operators and confirms this.
 - **No extra work.** No extra forwards, host synchronizations, CPU transfers or host scalar reads. Diagnostics accumulate on the device and are read once per pass.
 - **Anchored competition-only.** It needs the reference text partition's log-sum-exp (for `q`), not its value output. The reference partition is still evaluated by the same fused kernel, which returns both. No LSE-only kernel was added. Without diagnostics, the reference value rows are not converted to FP32 for the correction, and the unused content term is not formed.
+- **Text-stream arithmetic.** On a rectangular block route the positive text rows use the block's own backend (for example Comfy Kitchen INT8). Reference text rows use exact key partitions on every route. Under `partitioned_int8`, only the image-key partition of the image rows is quantized. A reference stream therefore evolves with different arithmetic than the positive stream, even from identical conditioning. The contrast of every text reference includes this backend-divergence component after the first guided block. The routing is unchanged by this work; quantizing reference rows to match would change cost and qualification.
 - **Inactive references.** A reference with strength 0, zero weights, or an undecomposed (neutral) operator adds no decomposition or partition requirement.
 - **Diagnostics cost.** With diagnostics on, each decomposed contribution also forms the other basis's competition direction, for the cosine and RMS comparison only. That is elementwise work proportional to the reference's contrast, and it is never applied.
 - **`partitioned_int8`.** Only the image-key partition is quantized. In the CPU stand-ins, the exact stand-in reproduces exact partitioned execution bitwise for both new operators. The INT8-like stand-in deviates by at most 0.28% of the output scale. This is not GPU evidence.
 
 ## 8. Experimental protocol
 
-**Primary control:** the successful provided-reference competition-only configuration (section 1), on `partitioned_int8`. Use exact `partitioned` only as a targeted numerical control if a discrepancy needs explaining.
+**Primary control:** provided-reference competition-only guidance at strength 2.0, `correction_l2` with limit 1, on `partitioned_int8` (configuration in section 9). It uses the extended appearance reference:
+
+> Warm yellow color grading, orange color cast, golden ambient lighting, amber highlights, artificial studio illumination, cinematic color filters, excessive beauty retouching, airbrushed textures, waxy surface rendering, overly polished photographic aesthetics.
+
+Use exact `partitioned` only as a targeted numerical control if a discrepancy needs explaining.
 
 **Hold fixed:**
 - expanded positive conditioning, reference conditioning and seed;
@@ -181,7 +193,14 @@ B: competition_basis=positive_anchored  content_strength=0 competition_strength=
 5. Encoded empty text.
 6. A semantically unrelated reference.
 7. A matched full-context reference (the positive prompt with the target attribute removed or replaced).
-8. Identical positive and reference conditioning: a numerical control, which must reproduce native sampling up to rounding.
+8. Identical positive and reference conditioning. This control measures backend divergence; it does not test parity with native sampling (section 7). The expected behavior depends on the route:
+   - The contrast is exactly zero at the first guided block.
+   - It is zero up to rounding in later blocks only when the block route is exact dense attention.
+   - On a block route such as Comfy Kitchen INT8, later blocks receive a non-zero correction, because the positive text stream carries that backend's arithmetic and the reference stream does not.
+   - The output also differs from native sampling on such a route, because the guided baseline is a partitioned recombination rather than the native joint call.
+
+   Report this condition's `weighted_correction_rms` as the size of the backend-divergence contrast that every other condition also contains.
+9. The extended appearance reference of the primary control.
 
 **Secondary arm** (hypothesis 4): B plus an independent content-only concept correction (`concept_decomposition=independent`, `concept_content_strength=1`, `concept_competition_strength=0`, `concept_strength` around 0.5–1). Compare against the observed failure of a stacked concept competition correction. The basis matters even for content only: symmetric content is weighted by `m = (p + q)/2`, anchored content by `q`. Fix one basis per series.
 
@@ -197,6 +216,8 @@ B: competition_basis=positive_anchored  content_strength=0 competition_strength=
 - *Length and mass.* Reference prompts differ in token count and attention mass, and both change `q`. Where possible add length-matched variants. Equal token count does not imply equal attention statistics, so compare `q_mean` and `p - q` statistics from the diagnostics too.
 - *Magnitude.* A and B differ in correction magnitude as well as direction. If differences may come from magnitude, add a secondary comparison at matched measured weighted-correction RMS, by adjusting `strength`. Do not change the production operator's normalization for this.
 - *Bound activity.* With `correction_l2` at limit 1, check `clip_fraction` and `mean_bound_factor`. Where clipping is active, strength is not proportional to displacement.
+
+**Evaluation criteria** (per seed, planner preview and final output): subject duplication, background coherence, skin texture, environmental clutter, high-frequency artifacts, positive-prompt adherence, composition variety.
 
 **Questions:**
 - Does B reduce sensitivity to structural references (conditions 3 and 4)?
@@ -246,6 +267,33 @@ concept_competition_strength: 0.0
 # concept_conditioning: an encoded concept prompt
 ```
 
+Primary control (arm A; arm B changes only `competition_basis`):
+
+```yaml
+preset: advanced
+enabled: true
+strength: 2.0
+reference_mode: provided_conditioning   # the extended appearance reference (section 8)
+normalization: correction_l2
+correction_limit: 1.0
+text_attention_gain: 1.0
+execution: partitioned_int8
+projection_enabled: false               # or enabled with all retentions 1 (neutral)
+content_strength: 0.0
+competition_strength: 1.0
+competition_basis: symmetric            # arm B: positive_anchored
+concept_strength: 0.0
+concept_decomposition: inherit
+sigma_start: 1.0
+sigma_end: 0.5
+sigma_schedule: constant
+stage_scope: all
+refinement_strength_scale: 1.0
+block_selection: all
+```
+
+A concept contrast can be studied in isolation with `concept_decomposition: independent` and global `strength: 0`. The global content/competition weights are then dormant and may keep any value.
+
 ## 10. Verified, and still needed
 
 **Verified on CPU (no GPU):**
@@ -261,6 +309,11 @@ concept_competition_strength: 0.0
 - Bitwise equality with the earlier implementation.
 - The real ComfyUI Krea 2 transformer (small random weights) against a dense FP64 block-by-block reference, for the new operators.
 - Per-reference partition requirements, rejection on unsupported routes, saved-workflow widget slots, the native Apply node and Scale-Locked integration.
+- Identical conditioning on a quantizing stand-in for a Kitchen INT8 block route, with exact reference continuation:
+  - the first guided block's correction is exactly zero;
+  - later blocks receive a non-zero correction, several thousand times the exact-route rounding level on the small test model.
+
+  The magnitude on real checkpoints and real INT8 kernels is not measured.
 
 **Needed:**
 - GPU execution of both bases on the exact and Comfy Kitchen INT8 partitioned routes. Wall time and peak memory are expected to equal symmetric execution, and anchored competition-only to be slightly cheaper in elementwise work. That is not measured.
