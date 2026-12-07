@@ -1118,7 +1118,7 @@ class _PostInput:
         routes = block_routes(owner.inner, previous)
         _check_sol_plan(owner.asag, owner.plan, routes, owner.references)
         execution, kernel, image_kernel = _resolve_execution(owner, routes, txt.device, txt.dtype)
-        lse_only = _resolve_lse_only(owner, execution, txt.device, txt.dtype)
+        lse_only = _resolve_lse_only(owner, execution, kernel, txt.device, txt.dtype)
         stats.note_execution(execution)
         if describe_routes(routes) not in stats.routes:
             stats.routes = stats.routes + (describe_routes(routes),)
@@ -1366,12 +1366,16 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
     return "backend", None, None
 
 
-def _resolve_lse_only(owner: Krea2NAG, execution, device, dtype):
+def _resolve_lse_only(owner: Krea2NAG, execution, text_kernel, device, dtype):
     """Value-free reference LSE kernel for anchored_fast_path, or None (full-output partitions).
 
     Requested by ``auto``, ``required`` and ``lse_only`` for partitioned
-    executions with an eligible reference. ``auto`` falls back to the
-    full-output reference partition (logged); the strict modes raise.
+    executions with an eligible reference. The kernel is qualified together
+    with ``text_kernel``, the full-output kernel of the positive text and
+    reference text-row partitions. ``auto`` falls back to the full-output
+    reference partition (logged); the strict modes raise. Only selection and
+    qualification fall back: an error raised by a later production-shape
+    launch propagates.
     """
     cfg = owner.asag
     if not cfg.lse_only_requested or execution not in ("partitioned", "partitioned_int8"):
@@ -1381,7 +1385,7 @@ def _resolve_lse_only(owner: Krea2NAG, execution, device, dtype):
                for kind in cfg.fast_path_references):
         return None
     head_dim = owner.inner.blocks[0].attn.headdim
-    kernel, failures = ops.lse_only_kernel(device, dtype, head_dim)
+    kernel, failures = ops.lse_only_kernel(device, dtype, head_dim, text_kernel=text_kernel)
     if kernel is None:
         if cfg.anchored_fast_path in ("required", "lse_only"):
             raise Krea2NAGUnsupported(
@@ -1393,11 +1397,12 @@ def _resolve_lse_only(owner: Krea2NAG, execution, device, dtype):
                   "eligible references use the full-output reference partition", device, dtype,
                   "; ".join(failures) or "none available")
         return None
-    _log_once(owner, ("lse_only", kernel.name, str(device), str(dtype)),
+    _log_once(owner, ("lse_only", kernel.name, text_kernel.name, str(device), str(dtype)),
               "Krea 2 ASAG anchored_fast_path=%s: positive-anchored competition-only references compute their "
-              "image-query reference partition as log-sum-exp only with %s on %s %s (qualified against FP64: "
-              "error <= %g nats; no value output); reference text rows are unchanged",
-              cfg.anchored_fast_path, kernel.name, device, dtype, ops.LSE_ONLY_TOLERANCE)
+              "image-query reference partition as log-sum-exp only with %s on %s %s (qualified against FP64 within "
+              "%g nats and against %s within %g nats on small probes; no value output); reference text rows are "
+              "unchanged", cfg.anchored_fast_path, kernel.name, device, dtype, ops.LSE_ONLY_TOLERANCE,
+              text_kernel.name, ops.LSE_PAIR_TOLERANCE)
     return kernel
 
 

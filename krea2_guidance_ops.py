@@ -699,13 +699,16 @@ def reference_lse_math(q, k, scale=None, chunk_elements: int = CHUNK_ELEMENTS):
     b, h, lq, _ = q.shape
     lk = k.shape[2]
     lse = torch.empty(b, h, lq, dtype=torch.float32, device=q.device)
-    kf = k.float().transpose(-1, -2)
-    step = max(1, chunk_elements // max(1, b * h * lk))
-    for s in range(0, lq, step):
-        e = min(lq, s + step)
-        logits = torch.matmul(q[:, :, s:e].float(), kf).mul_(scale)
-        lse[:, :, s:e] = torch.logsumexp(logits, dim=-1)
-        del logits
+    # FP32 inputs alone do not keep an active autocast region from running the
+    # matmul in a lower precision; disable it for the reduction.
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        kf = k.float().transpose(-1, -2)
+        step = max(1, chunk_elements // max(1, b * h * lk))
+        for s in range(0, lq, step):
+            e = min(lq, s + step)
+            logits = torch.matmul(q[:, :, s:e].float(), kf).mul_(scale)
+            lse[:, :, s:e] = torch.logsumexp(logits, dim=-1)
+            del logits
     return lse
 
 
@@ -738,22 +741,27 @@ def _triton_lse_kernel():
                   BLOCK_D: tl.constexpr, PRECISION: tl.constexpr):
         pid_m = tl.program_id(0)
         pid_bh = tl.program_id(1)
-        b = pid_bh // heads
-        h = pid_bh % heads
+        # Per-program base offsets in 64-bit: batch, head and query-row strides
+        # of the native token-major layout exceed 2**31 elements at large
+        # sizes. Offsets inside a tile stay 32-bit (bounded by the launcher).
+        b = (pid_bh // heads).to(tl.int64)
+        h = (pid_bh % heads).to(tl.int64)
         kh = h // kv_group
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        row0 = pid_m * BLOCK_M
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
         offs_d = tl.arange(0, BLOCK_D)
-        mask_m = offs_m < m_total
+        mask_m = (row0 + offs_m) < m_total
         mask_d = offs_d < HEAD_DIM
-        q = tl.load(Q + b * sqb + h * sqh + offs_m[:, None] * sqm + offs_d[None, :] * sqd,
+        q_base = Q + b * sqb + h * sqh + row0.to(tl.int64) * sqm
+        q = tl.load(q_base + offs_m[:, None] * sqm + offs_d[None, :] * sqd,
                     mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+        k_ptrs = K + b * skb + kh * skh + offs_n[None, :] * skn + offs_d[:, None] * skd
         m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
         l_i = tl.zeros([BLOCK_M], tl.float32)
         for start in range(0, n_total, BLOCK_N):
-            offs_n = start + tl.arange(0, BLOCK_N)
-            mask_n = offs_n < n_total
-            kt = tl.load(K + b * skb + kh * skh + offs_n[None, :] * skn + offs_d[:, None] * skd,
-                         mask=mask_d[:, None] & mask_n[None, :], other=0.0)
+            mask_n = (start + offs_n) < n_total
+            kt = tl.load(k_ptrs, mask=mask_d[:, None] & mask_n[None, :], other=0.0)
             if PRECISION == 2:
                 s = tl.dot(q, kt, input_precision="ieee")
             elif PRECISION == 1:
@@ -764,7 +772,10 @@ def _triton_lse_kernel():
             m_new = tl.maximum(m_i, tl.max(s, 1))
             l_i = l_i * tl.exp(m_i - m_new) + tl.sum(tl.exp(s - m_new[:, None]), 1)
             m_i = m_new
-        tl.store(OUT + b * sob + h * soh + offs_m * som, m_i + tl.log(l_i), mask=mask_m)
+            # Advance the 64-bit pointers by one tile (no start * stride product).
+            k_ptrs += BLOCK_N * skn
+        o_base = OUT + b * sob + h * soh + row0.to(tl.int64) * som
+        tl.store(o_base + offs_m * som, m_i + tl.log(l_i), mask=mask_m)
 
     _TRITON_LSE["kernel"] = (triton, _lse_only)
     return _TRITON_LSE["kernel"]
@@ -785,6 +796,16 @@ def triton_reference_lse(q, k, scale=None, block_m: int = 64, block_n: int = 64)
     out = torch.empty(b, h, lq, dtype=torch.float32, device=q.device)
     block_d = max(16, triton.next_power_of_2(d))
     grid = (triton.cdiv(lq, block_m), b * h)
+    # Launch limits: the (batch x head) grid axis, and 32-bit offsets inside a
+    # tile (base offsets are 64-bit in the kernel). Checked before launch.
+    if b * h > 65535:
+        raise ValueError(f"reference LSE supports at most 65535 batch x head programs, got {b * h}")
+    if min(q.stride() + k.stride()) < 0:
+        raise ValueError("reference LSE expects non-negative strides")
+    tile = max(block_m * q.stride(2) + block_d * q.stride(3), block_n * k.stride(2) + block_d * k.stride(3),
+               block_m * out.stride(2))
+    if tile >= 2 ** 31:
+        raise ValueError(f"reference LSE tile offsets ({tile} elements) exceed 32-bit indexing")
     # Launch on the tensors' device (Triton uses the current CUDA device).
     with (torch.cuda.device(q.device) if q.device.type == "cuda" else contextlib.nullcontext()):
         kernel[grid](q, k, out, *q.stride(), *k.stride(), *out.stride(), h, h // hk, lq, lk, scale,
@@ -845,6 +866,148 @@ def _self_check_lse_only(kernel: LSEOnlyKernel, device, dtype, head_dim: int) ->
     return None
 
 
+# Agreement of an LSE-only kernel with the selected full-output kernel (nats).
+# Two kernels each within LSE_ONLY_TOLERANCE of FP64 agree within twice that.
+# The original path computes the positive and reference LSEs with one kernel,
+# so an error common to both cancels in p - q; replacing only the reference
+# LSE removes that cancellation. Agreement with the full-output kernel on the
+# reference partition bounds the change of p - q by LSE_PAIR_TOLERANCE / 4.
+LSE_PAIR_TOLERANCE = 2.0 * LSE_ONLY_TOLERANCE
+# Signed mass difference: LSE_PAIR_TOLERANCE / 4 plus FP32 rounding.
+MASS_DIFFERENCE_TOLERANCE = LSE_PAIR_TOLERANCE / 4.0 + 1e-6
+# Weight of the anchored competition term in the pair probe (the production
+# strength with competition weight 1).
+PAIR_PROBE_STRENGTH = 2.0
+
+
+def _lse_only_pair_probes(device, dtype, head_dim: int):
+    """Pair-qualification problems in the native layout.
+
+    Yields ``(name, q, image, text, references, factor, log_gain)``: image
+    queries and ``(k, v)`` partitions sliced from joint (B, L, H, D) tensors
+    ``[text | references | image]`` viewed as (B, H, L, D), as the runtime
+    slices them. References: identical keys and values to the positive text
+    (equal masses, p - q = 0), a 1e-3 perturbation (near-equal masses), and
+    an independent prompt of another length (77 against 48 tokens). 130
+    image queries cross 64-query tiles. The second problem uses 6x logits
+    and a text-attention gain of 1.7.
+    """
+    g = torch.Generator(device="cpu").manual_seed(8642)
+    nt, nr, ni = 48, 77, 130
+    heads = 2
+    for name, factor, log_gain in (("unit_logits", 1.0, 0.0), ("large_logits_gain", 6.0, math.log(1.7))):
+        total = nt + nt + nt + nr + ni
+        joint = [torch.randn(1, total, heads, head_dim, generator=g) for _ in range(3)]
+        q_joint, k_joint, v_joint = joint
+        k_joint[:, :nt] *= 1.5
+        offset = torch.randn(1, 1, heads, head_dim, generator=g) * 0.5
+        v_joint[:, :total - ni] = v_joint[:, :total - ni] * 0.5 + offset
+        # Reference 0: copy of the positive text; reference 1: perturbed copy.
+        k_joint[:, nt:2 * nt] = k_joint[:, :nt]
+        v_joint[:, nt:2 * nt] = v_joint[:, :nt]
+        k_joint[:, 2 * nt:3 * nt] = k_joint[:, :nt] + torch.randn(1, nt, heads, head_dim, generator=g) * 1e-3
+        k_joint[:, 3 * nt:3 * nt + nr] *= 1.5
+        q_dev, k_dev, v_dev = (t.to(device=device, dtype=dtype).permute(0, 2, 1, 3) for t in joint)
+        img = slice(total - ni, total)
+        part = lambda a, b: (k_dev[:, :, a:b], v_dev[:, :, a:b])  # noqa: E731
+        references = (("identical", *part(nt, 2 * nt)), ("near_equal", *part(2 * nt, 3 * nt)),
+                      ("independent_77", *part(3 * nt, 3 * nt + nr)))
+        yield (name, q_dev[:, :, img], (k_dev[:, :, img], v_dev[:, :, img]), part(0, nt), references,
+               factor, log_gain)
+
+
+def _check_lse_only_pair(kernel: LSEOnlyKernel, text_kernel: LSEKernel, device, dtype,
+                         head_dim: int) -> Optional[str]:
+    """Qualify the deployed combination: LSE-only reference with the selected full-output kernel.
+
+    The original path computes ``p`` and ``q`` from the full-output kernel's
+    LSEs; the replacement computes ``q`` from the LSE-only kernel. On every
+    pair probe the reference LSEs of both kernels must agree within
+    ``LSE_PAIR_TOLERANCE``; the signed mass difference with the replaced
+    reference LSE must stay within ``MASS_DIFFERENCE_TOLERANCE`` of the
+    original's (sign preserved beyond it, and ``|p - q|`` within it for
+    identical references), and no further from the FP64 value than the
+    original's beyond that tolerance; the same holds for the weighted
+    anchored competition term ``s (p - q)(T - I)``, formed as the runtime
+    forms it, against the original decomposition and against FP64
+    coefficients on the observed ``T`` and ``I``.
+    """
+    for name, q, (ki, vi), (kt, vt), references, factor, log_gain in _lse_only_pair_probes(
+            device, dtype, head_dim):
+        scale = head_dim ** -0.5 * factor
+        try:
+            image, lse_i = text_kernel.function(q, ki, vi, scale)
+            text, lse_t = text_kernel.function(q, kt, vt, scale)
+        except Exception as exc:
+            return f"{name}: full-output kernel {text_kernel.name} failed: {type(exc).__name__}: {exc}"
+        for out, lse, k, v in ((image, lse_i, ki, vi), (text, lse_t, kt, vt)):
+            problem = check_lse_result(out, lse, q, k, v)
+            if problem is not None:
+                return f"{name}: full-output kernel {text_kernel.name}: {problem}"
+        lse_i, lse_t = lse_i.float(), lse_t.float()
+        image_f, text_f = image.float(), text.float()
+        exact_i = torch.logsumexp(torch.matmul(q.double().cpu(), ki.double().cpu().transpose(-1, -2)) * scale, -1)
+        exact_t = torch.logsumexp(torch.matmul(q.double().cpu(), kt.double().cpu().transpose(-1, -2)) * scale, -1)
+        mass = text_mass(lse_t, lse_i, log_gain).unsqueeze(-1)
+        direction64 = (text_f.double() - image_f.double()).cpu()
+        scale_direction = float(direction64.abs().max())
+        for ref_name, kr, vr in references:
+            label = f"{name}/{ref_name}"
+            try:
+                lse_new = kernel.function(q, kr, scale)
+                ref_out, lse_old = text_kernel.function(q, kr, vr, scale)
+            except Exception as exc:
+                return f"{label}: {type(exc).__name__}: {exc}"
+            problem = check_lse_only_result(lse_new, q) or check_lse_result(ref_out, lse_old, q, kr, vr)
+            if problem is not None:
+                return f"{label}: {problem}"
+            lse_old = lse_old.float()
+            if not bool(torch.isfinite(lse_new).all()):
+                return f"{label}: non-finite LSE"
+            agreement = float((lse_new.double() - lse_old.double()).abs().max())
+            if not agreement <= LSE_PAIR_TOLERANCE:
+                return (f"{label}: reference LSE differs from {text_kernel.name} by {agreement:.3g} > "
+                        f"{LSE_PAIR_TOLERANCE:g} nats")
+            d_new = text_mass_difference(lse_t, lse_new, lse_i, log_gain)
+            d_old = text_mass_difference(lse_t, lse_old, lse_i, log_gain)
+            exact_r = torch.logsumexp(torch.matmul(q.double().cpu(), kr.double().cpu().transpose(-1, -2)) * scale,
+                                      -1)
+            d_exact = torch.sigmoid(exact_t - exact_i + log_gain) - torch.sigmoid(exact_r - exact_i + log_gain)
+            d_new64, d_old64 = d_new.double().cpu(), d_old.double().cpu()
+            shift = float((d_new64 - d_old64).abs().max())
+            if not shift <= MASS_DIFFERENCE_TOLERANCE:
+                return f"{label}: p - q differs from the full-output path by {shift:.3g}"
+            if ref_name == "identical" and not float(d_new64.abs().max()) <= MASS_DIFFERENCE_TOLERANCE:
+                return f"{label}: p - q {float(d_new64.abs().max()):.3g} at equal masses"
+            decided = d_old64.abs() > MASS_DIFFERENCE_TOLERANCE
+            if not bool((torch.sign(d_new64[decided]) == torch.sign(d_old64[decided])).all()):
+                return f"{label}: sign of p - q differs from the full-output path"
+            err_new = float((d_new64 - d_exact).abs().max())
+            err_old = float((d_old64 - d_exact).abs().max())
+            if not err_new <= err_old + MASS_DIFFERENCE_TOLERANCE:
+                return f"{label}: p - q error {err_new:.3g} against FP64 exceeds the full-output path's {err_old:.3g}"
+            # Weighted anchored competition: the runtime's shared-direction form
+            # with the replaced LSE, and the original decomposition.
+            c_new = (text_f - image_f).mul(d_new.unsqueeze(-1)).mul_(PAIR_PROBE_STRENGTH).double().cpu()
+            c_old = decomposed_contrast(
+                image_f, text_f, mass, ref_out.float(), text_mass(lse_old, lse_i, log_gain).unsqueeze(-1),
+                0.0, PAIR_PROBE_STRENGTH, mass_difference=d_old.unsqueeze(-1),
+                basis="positive_anchored").double().cpu()
+            c_exact = PAIR_PROBE_STRENGTH * d_exact.unsqueeze(-1) * direction64
+            bound = PAIR_PROBE_STRENGTH * MASS_DIFFERENCE_TOLERANCE * scale_direction
+            if not bool(torch.isfinite(c_new).all()):
+                return f"{label}: non-finite anchored correction"
+            c_shift = float((c_new - c_old).abs().max())
+            if not c_shift <= bound:
+                return f"{label}: anchored correction differs from the full-output path by {c_shift:.3g} > {bound:.3g}"
+            c_err_new = float((c_new - c_exact).abs().max())
+            c_err_old = float((c_old - c_exact).abs().max())
+            if not c_err_new <= c_err_old + bound:
+                return (f"{label}: anchored correction error {c_err_new:.3g} against FP64 coefficients exceeds the "
+                        f"full-output path's {c_err_old:.3g}")
+    return None
+
+
 def check_lse_only_result(lse, q) -> Optional[str]:
     expected = (q.shape[0], q.shape[1], q.shape[2])
     if not torch.is_tensor(lse) or tuple(lse.shape) != expected:
@@ -856,12 +1019,22 @@ def check_lse_only_result(lse, q) -> Optional[str]:
     return None
 
 
-def lse_only_kernel(device: torch.device, dtype: torch.dtype, head_dim: int, candidates=None):
+def lse_only_kernel(device: torch.device, dtype: torch.dtype, head_dim: int,
+                    text_kernel: Optional[LSEKernel] = None, candidates=None):
     """Return ``(kernel, failures)``: the first qualified LSE-only kernel, cached per process.
 
-    ``candidates`` replaces the built-in list (tests).
+    A candidate must pass the FP64 check (``_self_check_lse_only``) and the
+    pair check with the full-output kernel that computes the positive text
+    and image partitions (``_check_lse_only_pair``). ``text_kernel`` is that
+    kernel (default: the qualified ``lse_kernel`` for the device, dtype and
+    head size); it is part of the cache key. ``candidates`` replaces the
+    built-in list (tests; not cached).
     """
-    key = (device.type, device.index, dtype, head_dim)
+    if text_kernel is None and dtype in (torch.float16, torch.bfloat16, torch.float32):
+        text_kernel, text_failures = lse_kernel(device, dtype, head_dim)
+    else:
+        text_failures = ()
+    key = (device.type, device.index, dtype, head_dim, text_kernel)
     if candidates is None:
         cached = _LSE_ONLY_CACHE.get(key)
         if cached is not None:
@@ -870,9 +1043,12 @@ def lse_only_kernel(device: torch.device, dtype: torch.dtype, head_dim: int, can
     found = None
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         failures.append(f"unsupported dtype {dtype}")
+    elif text_kernel is None:
+        failures.append("no qualified full-output kernel to pair with: " + ("; ".join(text_failures) or "none"))
     else:
         for kernel in (_lse_only_candidates(device, dtype) if candidates is None else candidates):
-            problem = _self_check_lse_only(kernel, device, dtype, head_dim)
+            problem = (_self_check_lse_only(kernel, device, dtype, head_dim)
+                       or _check_lse_only_pair(kernel, text_kernel, device, dtype, head_dim))
             if problem is None:
                 found = kernel
                 break

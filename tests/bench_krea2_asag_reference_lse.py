@@ -15,7 +15,7 @@ happens only here, not in the production path.
 
 Usage (from the repository root)::
 
-    python tests/bench_krea2_asag_reference_lse.py [--dtype bf16] [--reps 20] [--json out.json]
+    python tests/bench_krea2_asag_reference_lse.py [--dtype fp16|bf16] [--reps 20] [--json out.json]
 """
 from __future__ import annotations
 
@@ -161,7 +161,7 @@ def bench_arithmetic(args, device, dtype):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--dtype", choices=("bf16", "fp16"), default="bf16")
+    parser.add_argument("--dtype", choices=("bf16", "fp16"), default="fp16")
     parser.add_argument("--reps", type=int, default=20)
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
