@@ -1094,8 +1094,9 @@ initialized model:
   kernel.
   Through the transformer, `arithmetic_only` is bitwise `off` and `auto`
   bitwise `lse_only`; `lse_only` differs from `off` by at most 3.8e-6 at
-  output scale about 8 (1.9e-6 on `partitioned_int8` stand-ins), with mixed
-  anchored and symmetric references, `legacy_nag`, projection and gain. An
+  output scale about 8 (at most 2.9e-6 on `partitioned_int8` stand-ins;
+  the values vary by about 1e-6 between CPU hosts), with mixed anchored and
+  symmetric references, `legacy_nag`, projection and gain. An
   ineligible operator under `auto` is bitwise `off`.
 - Diagnostic populations, and unmeasured key-bias quantities.
 - Native Apply: patches added through `ModelPatcher` methods after Apply
