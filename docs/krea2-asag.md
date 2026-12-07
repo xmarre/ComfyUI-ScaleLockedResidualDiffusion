@@ -815,7 +815,7 @@ resolved operator and strength:
 | `content_rms`, `competition_rms` | Unweighted components in the reference's basis (decomposed contributions). |
 | `<other basis>_competition_rms`, `competition_<other basis>_cosine` | The competition direction the other basis would have used, for comparison only; it is never applied. |
 | `weighted_correction_rms(pre_projection,pre_bound)` | The reference's weighted contrast including strength and schedule weights, before the sum, projection and bound. |
-| `extrapolated_coefficient(...)_range`, `outside_unit_interval_fraction` | `positive_anchored` competition only: range of `p + c (p - q)` with `c` = strength x weight x block x sigma x stage, and the fraction of samples outside `[0, 1]`, before projection and bound. |
+| `extrapolated_coefficient(...)_range`, `outside_unit_interval_fraction` | `positive_anchored` basis with a non-zero competition weight: range of `p + c (p - q)`, the coefficient of `T - I` in `B` plus the weighted competition term, with `c` = strength x competition weight x block x sigma x stage, and the fraction of (token, head) samples outside `[0, 1]`, before projection and bound. A weighted content term `q (T - R)` is added separately. |
 
 With both references active, `joint_references(pre_projection,pre_bound)`
 reports their weighted RMS, `concept_to_global_rms_ratio` and

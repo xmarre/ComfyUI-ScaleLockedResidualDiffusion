@@ -1021,8 +1021,6 @@ class Krea2NAG:
                          f"concept_to_global_rms_ratio={ratio} weighted_cosine={cosine}")
         return " ".join(parts)
 
-
-
     def verify(self) -> None:
         """Fail if a guided forward did not reach every native block."""
         s = self.stats
