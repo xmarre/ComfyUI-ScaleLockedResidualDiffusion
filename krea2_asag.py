@@ -15,8 +15,11 @@ Operator, per guided block and image token (features = all heads)::
                text, or image-only attention), same image Q/K/V
     R_c      = concept reference attention (optional conditioning)
     D_x      = B - R_x, or for a text-bearing reference with non-neutral
-               content/competition weights
-               content_strength * content + competition_strength * competition
+               content/competition weights of that reference's operator
+               content_weight * content + competition_weight * competition
+               in its basis (symmetric or positive_anchored; see
+               krea2_guidance_ops.decomposed_contrast). The concept
+               reference inherits the global operator or has its own.
     C        = w * (strength * D_g + concept_strength * D_c)
     C        = orthogonal * C_perp + parallel * s(k) * C_par    (optional)
     out      = B + bound(C)                                     (normalization)
@@ -54,6 +57,8 @@ REFERENCE_MODES = ("zero_conditioning", "image_only", "provided_conditioning")
 # partition quadratic in image tokens) uses Comfy Kitchen INT8 attention with
 # log-sum-exp output; every text-key partition stays on the exact kernel.
 EXECUTIONS = ("auto", "backend", "partitioned", "backend_key_bias", "partitioned_int8")
+COMPETITION_BASES = ops.COMPETITION_BASES
+CONCEPT_DECOMPOSITIONS = ("inherit", "independent")
 PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_semantic", "matched_prompt",
            "advanced")
 
@@ -61,7 +66,7 @@ PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_sem
 # their own ranges; these bound products of valid widgets so that every
 # intermediate of the correction stays far inside FP32 range for attention
 # outputs of BF16/FP16 magnitude.
-MAX_EFFECTIVE_STRENGTH = 1000.0   # strength (or concept) x content/competition x block x stage
+MAX_EFFECTIVE_STRENGTH = 1000.0   # strength (or concept) x its content/competition weight x block x stage
 MAX_LOG_ODDS_OFFSET = 30.0        # |log g| x block x stage
 MAX_TEXT_RESIDUAL = 10.0          # text_residual_strength x block x stage
 
@@ -74,9 +79,15 @@ RANGES = {
     "parallel_retention": (0.0, 4.0), "expansive_retention": (0.0, 4.0), "contractive_retention": (0.0, 4.0),
     "content_strength": (0.0, 4.0), "competition_strength": (0.0, 4.0), "concept_strength": (0.0, 30.0),
     "text_residual_strength": (0.0, 1.0), "refinement_strength_scale": (0.0, 4.0),
+    "concept_content_strength": (0.0, 4.0), "concept_competition_strength": (0.0, 4.0),
 }
 
-_NEUTRAL_DECOMPOSITION = dict(content_strength=1.0, competition_strength=1.0)
+# Defaults of the reference-operator fields: the symmetric basis, and a
+# concept contrast that inherits the global operator.
+_DEFAULT_REFERENCE_OPERATORS = dict(competition_basis="symmetric", concept_decomposition="inherit",
+                                    concept_competition_basis="symmetric", concept_content_strength=1.0,
+                                    concept_competition_strength=1.0)
+_NEUTRAL_DECOMPOSITION = dict(content_strength=1.0, competition_strength=1.0, **_DEFAULT_REFERENCE_OPERATORS)
 
 # Fields each preset fixes. Every other field comes from the node widgets.
 PRESET_FIELDS = {
@@ -94,15 +105,46 @@ PRESET_FIELDS = {
                                projection_enabled=True, concept_strength=0.0, text_residual_strength=0.0,
                                **_NEUTRAL_DECOMPOSITION),
     # Contrast against a full-context counterfactual prompt (reference_conditioning).
+    # Its global content/competition weights and basis come from the widgets.
     "matched_prompt": dict(reference_mode="provided_conditioning", normalization="correction_l1",
                            text_attention_gain=1.0, projection_enabled=False, concept_strength=0.0,
-                           text_residual_strength=0.0),
+                           text_residual_strength=0.0, concept_decomposition="inherit",
+                           concept_competition_basis="symmetric", concept_content_strength=1.0,
+                           concept_competition_strength=1.0),
     "advanced": {},
 }
 
 
 class ASAGUnsupported(ValueError):
     """A configuration ASAG cannot execute correctly."""
+
+
+@dataclass(frozen=True)
+class ReferenceOperator:
+    """Decomposition of one text-reference contrast: basis and weights.
+
+    Neutral weights (1, 1) are the undecomposed contrast ``B - B_R`` in
+    either basis; it is evaluated without the decomposition.
+    """
+    basis: str
+    content: float
+    competition: float
+
+    @property
+    def neutral(self) -> bool:
+        return self.content == 1.0 and self.competition == 1.0
+
+    @property
+    def zero(self) -> bool:
+        return self.content <= 0.0 and self.competition <= 0.0
+
+    @property
+    def weight(self) -> float:
+        """Largest weight a strength is multiplied by (1 when neutral)."""
+        return 1.0 if self.neutral else max(self.content, self.competition)
+
+    def describe(self) -> str:
+        return f"basis={self.basis} content={self.content:g} competition={self.competition:g}"
 
 
 def _finite(value, name, lo=None, hi=None):
@@ -132,7 +174,12 @@ class ASAGConfig:
     contractive_retention: float = 1.0
     content_strength: float = 1.0
     competition_strength: float = 1.0
+    competition_basis: str = "symmetric"
     concept_strength: float = 0.0
+    concept_decomposition: str = "inherit"
+    concept_competition_basis: str = "symmetric"
+    concept_content_strength: float = 1.0
+    concept_competition_strength: float = 1.0
     text_residual_strength: float = 0.0
     text_residual_blocks: str = "all"
     sigma_schedule: str = "constant"
@@ -156,6 +203,11 @@ class ASAGConfig:
             raise ASAGUnsupported(f"sigma_schedule must be one of {', '.join(ops.SIGMA_SCHEDULES)}")
         if self.preset not in PRESETS:
             raise ASAGUnsupported(f"preset must be one of {', '.join(PRESETS)}")
+        for name in ("competition_basis", "concept_competition_basis"):
+            if getattr(self, name) not in COMPETITION_BASES:
+                raise ASAGUnsupported(f"{name} must be one of {', '.join(COMPETITION_BASES)}")
+        if self.concept_decomposition not in CONCEPT_DECOMPOSITIONS:
+            raise ASAGUnsupported(f"concept_decomposition must be one of {', '.join(CONCEPT_DECOMPOSITIONS)}")
         for name in ("projection_enabled", "diagnostics"):
             if type(getattr(self, name)) is not bool:
                 raise ASAGUnsupported(f"{name} must be a boolean")
@@ -179,17 +231,20 @@ class ASAGConfig:
                 "rebalancing needs partition statistics or an additive text-key bias)"
             )
         if self.decomposes:
-            if not self.has_text_contrast:
+            if not (self.uses_global_text_reference or (self.uses_concept and self.concept_inherits)):
                 raise ASAGUnsupported(
                     "content_strength/competition_strength other than 1 decompose a text-bearing reference "
                     "contrast; enable zero_conditioning or provided_conditioning with strength > 0, or "
-                    "concept_strength > 0 (image_only has no reference text to decompose)"
+                    "concept_strength > 0 with concept_decomposition=inherit (image_only has no reference "
+                    "text to decompose)"
                 )
-            if self.decomposition_active and self.execution in ("backend", "backend_key_bias"):
-                raise ASAGUnsupported(
-                    "content_strength/competition_strength other than 1 need partition statistics: use "
-                    "execution=partitioned, partitioned_int8 or auto"
-                )
+        if self.decomposition_active and self.execution in ("backend", "backend_key_bias"):
+            names = ("content_strength/competition_strength" if self.global_decomposition_active else
+                     "concept content/competition weights")
+            raise ASAGUnsupported(
+                f"{names} other than 1 need partition statistics: use execution=partitioned, "
+                "partitioned_int8 or auto"
+            )
 
     # -- derived -------------------------------------------------------------
     @property
@@ -213,9 +268,25 @@ class ASAGConfig:
         return self.text_attention_gain != 1.0
 
     @property
+    def concept_inherits(self) -> bool:
+        return self.concept_decomposition == "inherit"
+
+    @property
+    def global_operator(self) -> ReferenceOperator:
+        """Decomposition of a text global reference (unused by image_only)."""
+        return ReferenceOperator(self.competition_basis, self.content_strength, self.competition_strength)
+
+    @property
+    def concept_operator(self) -> ReferenceOperator:
+        if self.concept_inherits:
+            return self.global_operator
+        return ReferenceOperator(self.concept_competition_basis, self.concept_content_strength,
+                                 self.concept_competition_strength)
+
+    @property
     def decomposes(self) -> bool:
-        """Non-neutral content/competition weights."""
-        return self.content_strength != 1.0 or self.competition_strength != 1.0
+        """Non-neutral global content/competition weights."""
+        return not self.global_operator.neutral
 
     @property
     def has_text_contrast(self) -> bool:
@@ -235,13 +306,13 @@ class ASAGConfig:
             return False
         if self.reference_mode == "image_only":
             return True
-        return self.content_strength > 0.0 or self.competition_strength > 0.0
+        return not self.global_operator.zero
 
     @property
     def concept_contrast(self) -> bool:
         if self.concept_strength <= 0.0 or not self._correction_survives:
             return False
-        return self.content_strength > 0.0 or self.competition_strength > 0.0
+        return not self.concept_operator.zero
 
     @property
     def corrects(self) -> bool:
@@ -258,9 +329,19 @@ class ASAGConfig:
         return self.global_contrast and self.reference_mode != "image_only"
 
     @property
+    def global_decomposition_active(self) -> bool:
+        """A text global contrast with non-neutral weights."""
+        return self.text_global_contrast and not self.global_operator.neutral
+
+    @property
+    def concept_decomposition_active(self) -> bool:
+        """A concept contrast with non-neutral weights (its own or inherited)."""
+        return self.concept_contrast and not self.concept_operator.neutral
+
+    @property
     def decomposition_active(self) -> bool:
-        """Non-neutral decomposition weights with a text-reference contrast that consumes them."""
-        return self.decomposes and (self.text_global_contrast or self.concept_contrast)
+        """Some text-reference contrast consumes non-neutral decomposition weights."""
+        return self.global_decomposition_active or self.concept_decomposition_active
 
     @property
     def rebalance_needs_partitions(self) -> bool:
@@ -294,12 +375,12 @@ class ASAGConfig:
         scale = self.stage_scale(stage)
         correction = tuple(m * scale for m in correction_blocks)
         residual = tuple(self.text_residual_strength * m * scale for m in residual_blocks)
-        # Decomposition weights scale text-reference contrasts only; an
+        # Each contrast is validated with the weights it is applied with: a
+        # text reference with its own (or inherited) decomposition weights; an
         # image_only global contrast keeps its direct coefficient.
-        decomposition = max(self.content_strength, self.competition_strength) if self.decomposes else 1.0
-        global_decomposition = decomposition if self.reference_mode != "image_only" else 1.0
+        global_decomposition = self.global_operator.weight if self.reference_mode != "image_only" else 1.0
         contrasts = (("strength", self.strength, global_decomposition),
-                     ("concept_strength", self.concept_strength, decomposition))
+                     ("concept_strength", self.concept_strength, self.concept_operator.weight))
         for index, (weight, res) in enumerate(zip(correction, residual)):
             composed = (weight, res, abs(self.log_gain) * weight,
                         *(value * factor * weight for _, value, factor in contrasts))
@@ -332,7 +413,8 @@ class ASAGConfig:
             concept_contrast=tuple(a and self.concept_contrast for a in active),
             rebalance=tuple(a and self.rebalances for a in active),
             text_reference=self.reference_mode != "image_only",
-            decomposition=self.decomposition_active,
+            global_operator=self.global_operator if self.global_decomposition_active else None,
+            concept_operator=self.concept_operator if self.concept_decomposition_active else None,
             partition_rebalance=self.rebalance_needs_partitions,
         )
 
@@ -350,10 +432,16 @@ class ASAGConfig:
         if self.projection_enabled:
             parts.append(f"projection(orthogonal={self.orthogonal_retention:g}, parallel={self.parallel_retention:g}, "
                          f"expansive={self.expansive_retention:g}, contractive={self.contractive_retention:g})")
-        if self.decomposes:
-            parts.append(f"content_strength={self.content_strength:g} competition_strength={self.competition_strength:g}")
+        if self.decomposes or self.competition_basis != "symmetric":
+            parts.append(f"content_strength={self.content_strength:g} competition_strength={self.competition_strength:g}"
+                         f" competition_basis={self.competition_basis}")
         if self.concept_strength:
             parts.append(f"concept_strength={self.concept_strength:g}")
+            if not self.concept_inherits:
+                parts.append(f"concept_decomposition=independent "
+                             f"concept_competition_basis={self.concept_competition_basis} "
+                             f"concept_content_strength={self.concept_content_strength:g} "
+                             f"concept_competition_strength={self.concept_competition_strength:g}")
         if self.text_residual_strength:
             parts.append(f"text_residual_strength={self.text_residual_strength:g} "
                          f"text_residual_blocks={self.text_residual_blocks}")
@@ -379,7 +467,10 @@ class OperatorPlan:
     concept_contrast: tuple
     rebalance: tuple
     text_reference: bool
-    decomposition: bool          # active content/competition weights (text references)
+    # Decomposition of each text-reference contrast, or None for the
+    # undecomposed contrast (neutral weights, or no such text contrast).
+    global_operator: Optional[ReferenceOperator]
+    concept_operator: Optional[ReferenceOperator]
     partition_rebalance: bool    # rebalancing through partitions (not a backend key bias)
 
     @property
@@ -405,19 +496,28 @@ class OperatorPlan:
         return any(self.concept_contrast)
 
     @property
+    def decomposition(self) -> bool:
+        """Some text-reference contrast is decomposed."""
+        return self.global_operator is not None or self.concept_operator is not None
+
+    def operator(self, kind: str) -> Optional[ReferenceOperator]:
+        """Decomposition of the ``"global"`` or ``"concept"`` contrast, or None (undecomposed)."""
+        return self.global_operator if kind == "global" else self.concept_operator
+
+    @property
     def needs_partitions(self) -> bool:
         """Some block of this stage consumes partition statistics.
 
         Only active consumers count: rebalanced blocks (unless rebalanced
         through a backend key bias), and blocks whose text-reference contrast
-        is decomposed. Dormant settings never require partitions.
+        is decomposed, per reference. Dormant settings never require
+        partitions.
         """
         if self.partition_rebalance and any(self.rebalance):
             return True
-        if not self.decomposition:
-            return False
-        text_global = self.global_contrast if self.text_reference else (False,) * self.blocks
-        return any(g or c for g, c in zip(text_global, self.concept_contrast))
+        if self.global_operator is not None and self.text_reference and any(self.global_contrast):
+            return True
+        return self.concept_operator is not None and any(self.concept_contrast)
 
     @property
     def changes_image_rows(self) -> bool:

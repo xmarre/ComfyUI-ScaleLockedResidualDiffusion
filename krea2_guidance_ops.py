@@ -822,12 +822,69 @@ DIAG_FIELDS = (
     # Text mass population: (token, head) samples of partitioned blocks.
     "mass_samples",
     "text_mass_native", "text_mass_adjusted",
+) + tuple(
+    # Reference-specific populations, prefixed "global_ref_" / "concept_ref_".
+    # Each counts only evaluations in which that reference contributes.
+    prefix + name for prefix in ("global_ref_", "concept_ref_") for name in (
+        "contributions",      # guided blocks in which the reference contributes
+        "tokens",             # sum of reference text tokens over those blocks (text references)
+        # Mass population: (token, head) samples of partitioned blocks (text references).
+        "mass_samples",
+        "p_sum", "q_sum",     # positive / reference joint text mass (as used, i.e. rebalanced)
+        "diff_sum", "diff_sq",  # p - q (cancellation-free)
+        "diff_positive", "diff_negative", "diff_zero",
+        # Decomposition population: feature elements of decomposed contrasts.
+        "decomposed_elements",
+        "content_sq", "competition_sq",  # unweighted terms of the reference's own basis
+        # Diagnostic-only basis comparison: competition direction of the other basis.
+        "alternate_competition_sq", "competition_alternate_dot",
+        # Weighted population: elements of the reference's correction strength x w x weighted contrast.
+        "weighted_elements", "weighted_sq",
+        # positive_anchored competition: extrapolated coefficient p + c (p - q) per (token, head),
+        # c = strength x w x competition weight, before projection and bound.
+        "coefficient_samples", "coefficient_outside", "coefficient_min", "coefficient_max",
+    )
+) + (
+    # Joint population: elements where both references contribute (pre-projection, pre-bound).
+    "joint_elements", "joint_global_sq", "joint_concept_sq", "joint_dot",
 )
 DIAG = {name: i for i, name in enumerate(DIAG_FIELDS)}
+_DIAG_MIN = tuple(DIAG[p + "coefficient_min"] for p in ("global_ref_", "concept_ref_"))
+_DIAG_MAX = tuple(DIAG[p + "coefficient_max"] for p in ("global_ref_", "concept_ref_"))
+
+COMPETITION_BASES = ("symmetric", "positive_anchored")
 
 
 def new_diagnostics(device) -> torch.Tensor:
-    return torch.zeros(len(DIAG_FIELDS), dtype=torch.float64, device=device)
+    diag = torch.zeros(len(DIAG_FIELDS), dtype=torch.float64, device=device)
+    diag[list(_DIAG_MIN)] = math.inf
+    diag[list(_DIAG_MAX)] = -math.inf
+    return diag
+
+
+def diag_masses(diag: torch.Tensor, prefix: str, mass: torch.Tensor, ref_mass: torch.Tensor,
+                difference: torch.Tensor) -> None:
+    """Count one reference's (token, head) masses in its own mass population."""
+    diag[DIAG[prefix + "mass_samples"]] += difference.numel()
+    diag[DIAG[prefix + "p_sum"]] += mass.double().sum()
+    diag[DIAG[prefix + "q_sum"]] += ref_mass.double().sum()
+    diag[DIAG[prefix + "diff_sum"]] += difference.double().sum()
+    diag[DIAG[prefix + "diff_sq"]] += difference.double().square().sum()
+    diag[DIAG[prefix + "diff_positive"]] += (difference > 0).sum()
+    diag[DIAG[prefix + "diff_negative"]] += (difference < 0).sum()
+    diag[DIAG[prefix + "diff_zero"]] += (difference == 0).sum()
+
+
+def diag_coefficient(diag: torch.Tensor, prefix: str, mass: torch.Tensor, difference: torch.Tensor,
+                     coefficient: float) -> None:
+    """Range of the extrapolated mixture coefficient ``p + c (p - q)`` (positive_anchored)."""
+    a = difference.mul(coefficient).add_(mass)
+    diag[DIAG[prefix + "coefficient_samples"]] += a.numel()
+    diag[DIAG[prefix + "coefficient_outside"]] += ((a < 0) | (a > 1)).sum()
+    index = DIAG[prefix + "coefficient_min"]
+    diag[index] = torch.minimum(diag[index], a.amin().double())
+    index = DIAG[prefix + "coefficient_max"]
+    diag[index] = torch.maximum(diag[index], a.amax().double())
 
 
 def diag_baseline(diag: torch.Tensor, base: torch.Tensor, tokens: Optional[int] = None) -> None:
@@ -987,38 +1044,74 @@ def decomposed_contrast(image: torch.Tensor, text: torch.Tensor, mass: torch.Ten
                         ref_text: torch.Tensor, ref_mass: torch.Tensor,
                         content: float, competition: float,
                         diag: Optional[torch.Tensor] = None,
-                        mass_difference: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """Weighted symmetric decomposition of ``A_pos - A_ref`` per head.
+                        mass_difference: Optional[torch.Tensor] = None,
+                        basis: str = "symmetric", diag_prefix: Optional[str] = None) -> torch.Tensor:
+    """Weighted decomposition of ``A_pos - A_ref`` per head in a chosen basis.
 
     With image-key attention ``I``, positive and reference text-key attention
     ``T`` and ``R``, and their joint text masses ``p`` and ``q``::
 
         A_pos = I + p (T - I),  A_ref = I + q (R - I)
-        content     = m (T - R),        m = (p + q) / 2
-        competition = (p - q) (t - I),  t = (T + R) / 2
-        A_pos - A_ref = content + competition      (exact)
+
+        symmetric:          content     = m (T - R),  m = (p + q) / 2
+                            competition = (p - q) ((T + R) / 2 - I)
+        positive_anchored:  content     = q (T - R)
+                            competition = (p - q) (T - I)
+
+        A_pos - A_ref = content + competition      (exact, either basis)
+
+    The positive-anchored competition term contains no reference value
+    output ``R`` (it still depends on the reference through ``q``).
 
     Returns ``content * content_term + competition * competition_term`` in
     FP32. Inputs are (B, H, tokens, D) (masses (B, H, tokens, 1)).
     ``mass_difference`` replaces ``mass - ref_mass`` (same shape as the
     masses); pass ``text_mass_difference`` to keep the competition
-    coefficient's relative accuracy for nearly equal masses.
+    coefficient's relative accuracy for nearly equal masses. ``ref_text`` is
+    not read when the result does not depend on it (positive-anchored
+    competition only, without diagnostics); it may then be None. With
+    ``diag``, the pooled decomposition fields and, with ``diag_prefix``, the
+    reference's own fields (including the other basis's competition
+    direction, diagnostics only) are accumulated.
     """
+    if basis not in COMPETITION_BASES:
+        raise ValueError(f"basis must be one of {', '.join(COMPETITION_BASES)}")
+    anchored = basis == "positive_anchored"
     difference = mass - ref_mass if mass_difference is None else mass_difference
+
+    def content_weight():
+        return ref_mass if anchored else mass.add(ref_mass).mul_(0.5)
+
+    def competition_feature(positive_anchored):
+        if positive_anchored:
+            return text - image
+        return text.add(ref_text).mul_(0.5).sub_(image)
+
     # Without diagnostics, do not allocate or evaluate the unused full-size
-    # feature term. Both text partitions are still needed for competition.
+    # feature term. Both text partitions are still needed for symmetric
+    # competition; positive-anchored competition needs only T and I.
     if diag is None:
         if content == 0.0:
-            return text.add(ref_text).mul_(0.5).sub_(image).mul_(difference).mul_(competition)
+            return competition_feature(anchored).mul_(difference).mul_(competition)
         if competition == 0.0:
-            return (text - ref_text).mul_(mass.add(ref_mass).mul_(0.5)).mul_(content)
-    content_term = (text - ref_text).mul_(mass.add(ref_mass).mul_(0.5))
-    competition_term = text.add(ref_text).mul_(0.5).sub_(image).mul_(difference)
+            return (text - ref_text).mul_(content_weight()).mul_(content)
+    content_term = (text - ref_text).mul_(content_weight())
+    competition_term = competition_feature(anchored).mul_(difference)
     if diag is not None:
-        diag[DIAG["content_sq"]] += sq_sum(content_term)
-        diag[DIAG["competition_sq"]] += sq_sum(competition_term)
+        content_sq, competition_sq = sq_sum(content_term), sq_sum(competition_term)
+        diag[DIAG["content_sq"]] += content_sq
+        diag[DIAG["competition_sq"]] += competition_sq
         diag[DIAG["content_competition"]] += (content_term * competition_term).sum(-1).double().sum()
         diag[DIAG["decomposed_samples"]] += content_term.numel()
+        if diag_prefix is not None:
+            diag[DIAG[diag_prefix + "decomposed_elements"]] += content_term.numel()
+            diag[DIAG[diag_prefix + "content_sq"]] += content_sq
+            diag[DIAG[diag_prefix + "competition_sq"]] += competition_sq
+            alternate = competition_feature(not anchored).mul_(difference)
+            diag[DIAG[diag_prefix + "alternate_competition_sq"]] += sq_sum(alternate)
+            diag[DIAG[diag_prefix + "competition_alternate_dot"]] += (
+                (alternate * competition_term).sum(-1).double().sum())
+            del alternate
     if content != 1.0:
         content_term.mul_(content)
     return content_term.add_(competition_term, alpha=competition)

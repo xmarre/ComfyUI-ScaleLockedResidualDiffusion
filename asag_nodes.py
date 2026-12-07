@@ -140,13 +140,15 @@ class Krea2ASAGSettings:
                                "baseline (k < 0, shortens the token's attention vector). Composes with "
                                "parallel_retention."}),
                 "content_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
-                    "tooltip": "Weight of the content part m (T - R) of a text-reference contrast (what the image "
-                               "reads from text at matched text mass m = (p + q) / 2). Not 1: partitioned execution; "
+                    "tooltip": "Weight of the content part of the global text-reference contrast (what the image "
+                               "reads from text at a fixed text mass): m (T - R), m = (p + q) / 2, in the symmetric "
+                               "basis; q (T - R) in the positive_anchored basis. Not 1: partitioned execution; "
                                "image_only references are not decomposed."}),
                 "competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
-                    "tooltip": "Weight of the competition part (p - q) ((T + R) / 2 - I) of a text-reference "
-                               "contrast (how much more the image attends to text). Both 1: the undecomposed "
-                               "contrast, exactly."}),
+                    "tooltip": "Weight of the competition part of the global text-reference contrast (how much "
+                               "more the image attends to text): (p - q) ((T + R) / 2 - I) in the symmetric basis; "
+                               "(p - q) (T - I) in the positive_anchored basis. Both 1: the undecomposed contrast, "
+                               "exactly, in either basis."}),
             },
             "optional": {
                 "reference_conditioning": ("CONDITIONING", {
@@ -154,6 +156,28 @@ class Krea2ASAGSettings:
                 "concept_conditioning": ("CONDITIONING", {
                     "tooltip": "Concept reference prompt for concept_strength (e.g. the prompt without the "
                                "attribute to emphasize). The positive prompt is unchanged."}),
+                # Appended widgets: optional, so saved and API workflows without them keep the defaults
+                # (symmetric basis, concept inherits the global operator).
+                "competition_basis": (list(krea2_asag.COMPETITION_BASES), {"default": "symmetric",
+                    "tooltip": "Exact decomposition of the global text-reference contrast B - B_R. symmetric: "
+                               "content ((p + q) / 2) (T - R), competition (p - q) ((T + R) / 2 - I); competition "
+                               "contains the reference value output R. positive_anchored (experimental): content "
+                               "q (T - R), competition (p - q) (T - I); competition has no reference value term "
+                               "(the reference still sets q and its text stream). Both weights 1: identical "
+                               "undecomposed contrast."}),
+                "concept_decomposition": (list(krea2_asag.CONCEPT_DECOMPOSITIONS), {"default": "inherit",
+                    "tooltip": "inherit: the concept contrast uses competition_basis, content_strength and "
+                               "competition_strength (previous behavior). independent: it uses the concept_* "
+                               "basis and weights below."}),
+                "concept_competition_basis": (list(krea2_asag.COMPETITION_BASES), {"default": "symmetric",
+                    "tooltip": "concept_decomposition=independent only: decomposition basis of the concept "
+                               "contrast (see competition_basis)."}),
+                "concept_content_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                    "tooltip": "concept_decomposition=independent only: weight of the concept contrast's content "
+                               "part. Not 1 (with concept_competition_strength): partitioned execution."}),
+                "concept_competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                    "tooltip": "concept_decomposition=independent only: weight of the concept contrast's "
+                               "competition part. Both concept weights 1: the undecomposed concept contrast."}),
             },
         }
 
@@ -163,7 +187,9 @@ class Krea2ASAGSettings:
               text_residual_blocks, sigma_start, sigma_end, sigma_schedule, stage_scope,
               refinement_strength_scale, block_selection, diagnostics, expansive_retention=1.0,
               contractive_retention=1.0, content_strength=1.0, competition_strength=1.0,
-              reference_conditioning=None, concept_conditioning=None):
+              reference_conditioning=None, concept_conditioning=None, competition_basis="symmetric",
+              concept_decomposition="inherit", concept_competition_basis="symmetric",
+              concept_content_strength=1.0, concept_competition_strength=1.0):
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         if not enabled:
@@ -175,7 +201,11 @@ class Krea2ASAGSettings:
             projection_enabled=projection_enabled, orthogonal_retention=orthogonal_retention,
             parallel_retention=parallel_retention, expansive_retention=expansive_retention,
             contractive_retention=contractive_retention, content_strength=content_strength,
-            competition_strength=competition_strength, concept_strength=concept_strength,
+            competition_strength=competition_strength, competition_basis=competition_basis,
+            concept_strength=concept_strength, concept_decomposition=concept_decomposition,
+            concept_competition_basis=concept_competition_basis,
+            concept_content_strength=concept_content_strength,
+            concept_competition_strength=concept_competition_strength,
             text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
             text_residual_blocks=text_residual_blocks, sigma_schedule=sigma_schedule,
             refinement_strength_scale=refinement_strength_scale, block_selection=block_selection,

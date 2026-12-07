@@ -1006,7 +1006,22 @@ class Krea2NAG:
             share = d["unmeasured_native_elements"] / d["elements"]
             parts.append(f"unmeasured(backend_key_bias)=native_attention,text_mass,rebalance_displacement,"
                          f"total_displacement unmeasured_fraction={share:.4g}")
+        for kind in ("global", "concept"):
+            text = _reference_diagnostics(getattr(self, "asag", None), kind, d, rms)
+            if text is not None:
+                parts.append(text)
+        if d["joint_elements"] > 0:
+            g, c = d["joint_global_sq"], d["joint_concept_sq"]
+            denom = math.sqrt(max(g, 0.0) * max(c, 0.0))
+            cosine = f"{d['joint_dot'] / denom:.4g}" if denom > 0 else "undefined(zero_norm)"
+            ratio = f"{math.sqrt(c / g):.4g}" if g > 0 else "undefined(zero_global)"
+            parts.append(f"joint_references(pre_projection,pre_bound)[elements={d['joint_elements']:.0f}]: "
+                         f"global_weighted_rms={rms('joint_global_sq', 'joint_elements')} "
+                         f"concept_weighted_rms={rms('joint_concept_sq', 'joint_elements')} "
+                         f"concept_to_global_rms_ratio={ratio} weighted_cosine={cosine}")
         return " ".join(parts)
+
+
 
     def verify(self) -> None:
         """Fail if a guided forward did not reach every native block."""
@@ -1140,6 +1155,97 @@ def _check_sol_plan(cfg, plan, routes, references) -> None:
             "Krea 2 ASAG with the Sol-Krea2 sparse override supports one snapshotted text reference "
             "(zero_conditioning or provided_conditioning) with backend execution: " + "; ".join(problems)
         )
+
+
+_DIAG_PREFIX = {"global": "global_ref_", "concept": "concept_ref_"}
+
+
+def _reference_diagnostics(cfg, kind, d, rms) -> Optional[str]:
+    """One reference's own populations, labelled with its resolved operator."""
+    prefix = _DIAG_PREFIX[kind]
+
+    def get(name):
+        return d[prefix + name]
+
+    if get("contributions") <= 0:
+        return None
+    basis = None
+    if cfg is None:
+        strength, label = float("nan"), "operator=unknown"
+    elif kind == "global":
+        strength = cfg.strength
+        if cfg.reference_mode == "image_only":
+            label = "image_only"
+        else:
+            operator = cfg.global_operator
+            basis = operator.basis
+            label = operator.describe() + (" (undecomposed)" if operator.neutral else "")
+    else:
+        strength = cfg.concept_strength
+        operator = cfg.concept_operator
+        basis = operator.basis
+        label = (f"{cfg.concept_decomposition} " + operator.describe()
+                 + (" (undecomposed)" if operator.neutral else ""))
+    items = [f"{kind}_reference[{label} strength={strength:g}]:",
+             f"contributions={get('contributions'):.0f}"]
+    if get("tokens") > 0:
+        items.append(f"mean_reference_tokens={get('tokens') / get('contributions'):.4g}")
+    samples = get("mass_samples")
+    if samples > 0:
+        items.append(f"p_mean={get('p_sum') / samples:.4g} q_mean={get('q_sum') / samples:.4g} "
+                     f"mass_difference_mean={get('diff_sum') / samples:.4g} "
+                     f"mass_difference_rms={math.sqrt(max(get('diff_sq'), 0.0) / samples):.4g} "
+                     f"positive_fraction={get('diff_positive') / samples:.4g} "
+                     f"negative_fraction={get('diff_negative') / samples:.4g} "
+                     f"zero_fraction={get('diff_zero') / samples:.4g}")
+    if get("decomposed_elements") > 0:
+        content, competition = get("content_sq"), get("competition_sq")
+        alternate = get("alternate_competition_sq")
+        denom = math.sqrt(max(competition, 0.0) * max(alternate, 0.0))
+        cosine = f"{get('competition_alternate_dot') / denom:.4g}" if denom > 0 else "undefined(zero_norm)"
+        other = "symmetric" if basis == "positive_anchored" else "positive_anchored"
+        items.append(f"content_rms={rms(prefix + 'content_sq', prefix + 'decomposed_elements')} "
+                     f"competition_rms={rms(prefix + 'competition_sq', prefix + 'decomposed_elements')} "
+                     f"{other}_competition_rms={rms(prefix + 'alternate_competition_sq', prefix + 'decomposed_elements')} "
+                     f"competition_{other}_cosine={cosine}")
+    if get("weighted_elements") > 0:
+        items.append(f"weighted_correction_rms(pre_projection,pre_bound)="
+                     f"{rms(prefix + 'weighted_sq', prefix + 'weighted_elements')}")
+    if get("coefficient_samples") > 0:
+        items.append(f"extrapolated_coefficient(p+c(p-q),pre_projection,pre_bound)_range="
+                     f"[{get('coefficient_min'):.4g}, {get('coefficient_max'):.4g}] "
+                     f"outside_unit_interval_fraction="
+                     f"{get('coefficient_outside') / get('coefficient_samples'):.4g}")
+    return " ".join(items)
+
+
+def _diag_contributions(diag, references, streams) -> None:
+    """Count each contributing reference once per guided block (and its text tokens)."""
+    tokens = {kind: n for kind, _, n in streams}
+    for reference in references:
+        kind = reference[0]
+        prefix = _DIAG_PREFIX[kind]
+        diag[ops.DIAG[prefix + "contributions"]] += 1
+        # An image_only reference (no reference rows) has no text tokens.
+        if reference[2] is not None:
+            diag[ops.DIAG[prefix + "tokens"]] += tokens.get(kind, 0)
+
+
+def _diag_weighted(diag, kind, term, previous) -> None:
+    """Count one weighted correction; with ``previous`` = (kind, term) of the other reference, their joint statistics.
+
+    Must run before ``term`` is added to ``previous``.
+    """
+    prefix = _DIAG_PREFIX[kind]
+    diag[ops.DIAG[prefix + "weighted_elements"]] += term.numel()
+    diag[ops.DIAG[prefix + "weighted_sq"]] += ops.sq_sum(term)
+    if previous is not None:
+        other_kind, other = previous
+        g, c = (other, term) if other_kind == "global" else (term, other)
+        diag[ops.DIAG["joint_elements"]] += term.numel()
+        diag[ops.DIAG["joint_global_sq"]] += ops.sq_sum(g)
+        diag[ops.DIAG["joint_concept_sq"]] += ops.sq_sum(c)
+        diag[ops.DIAG["joint_dot"]] += (g * c).sum(-1).double().sum()
 
 
 def _diag_contrast(diag, kind, raw, reference) -> None:
@@ -1579,6 +1685,11 @@ class _AttentionOverride:
         """
         spec = owner._spec
         diag = self._diagnostics(base_rows.device) if owner.asag.diagnostics else None
+        if diag is not None:
+            # Backend references carry their image rows; image_only has no text tokens.
+            image_only = not owner.plan.text_reference
+            _diag_contributions(diag, [(kind, coef, None if kind == "global" and image_only else ref)
+                                       for kind, coef, ref in references], self._krea2_nag_call.streams)
         tokens = base_rows.shape[1]
         step = ops.token_step(base_rows.shape[0] * base_rows.shape[2])
         for s in range(0, tokens, step):
@@ -1587,11 +1698,15 @@ class _AttentionOverride:
             if diag is not None:
                 ops.diag_baseline(diag, base)
             correction = None
+            previous = None
             for kind, coef, ref in references:
                 term = base - ref[:, s:e].float()
                 if diag is not None:
                     _diag_contrast(diag, kind, term, ref[:, s:e])
                 term.mul_(coef)
+                if diag is not None:
+                    _diag_weighted(diag, kind, term, previous)
+                    previous = (kind, term)
                 correction = term if correction is None else correction.add_(term)
             result = ops.apply_correction(base, correction, spec, diag)
             if diag is not None:
@@ -1682,8 +1797,10 @@ class _AttentionOverride:
                 references.append((kind, coef, ref, lse_ref))
         stats.reference_attention_calls += len(references)
         diag = self._diagnostics(out.device) if cfg.diagnostics else None
+        if diag is not None:
+            _diag_contributions(diag, references, call.streams)
         spec = owner._spec
-        decompose = cfg.decomposes
+        plan = owner.plan
         step = ops.token_step(b * h * d * 4)
         for s in range(0, i, step):
             e = min(i, s + step)
@@ -1706,6 +1823,7 @@ class _AttentionOverride:
                     diag[ops.DIAG["native_sq"]] += ops.sq_sum(native_base)
                 del native
             correction = None
+            previous = None
             for kind, coef, ref, lse_ref in references:
                 if ref is None:
                     # Image-only reference: B - I = p (T - I).
@@ -1713,27 +1831,43 @@ class _AttentionOverride:
                     if diag is not None:
                         _diag_contrast(diag, kind, term, img_c)
                 else:
-                    ref_c = ref[:, :, s:e].float()
-                    ref_mass = ops.text_mass(lse_ref[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
+                    # This reference's resolved decomposition (None: undecomposed B - B_R).
+                    operator = plan.operator(kind)
+                    lse_r = lse_ref[:, :, s:e]
+                    ref_mass = ops.text_mass(lse_r, lse_i, log_gain).unsqueeze(-1)
+                    # Positive-anchored competition alone does not read the reference
+                    # value output R: skip its FP32 copy (the kernel still returns it).
+                    reads_reference = (operator is None or diag is not None or operator.content != 0.0
+                                       or operator.basis != "positive_anchored")
+                    ref_c = ref[:, :, s:e].float() if reads_reference else None
+                    difference = None
+                    if diag is not None or (operator is not None and operator.competition != 0.0):
+                        difference = ops.text_mass_difference(
+                            lse_text[:, :, s:e], lse_r, lse_i, log_gain).unsqueeze(-1)
                     reference = None
-                    if not decompose or diag is not None:
+                    if operator is None or diag is not None:
                         reference = torch.addcmul(img_c, ref_mass, ref_c - img_c)
-                    if decompose:
+                    if operator is not None:
                         raw = _heads_last(base - reference) if diag is not None else None
-                        difference = (ops.text_mass_difference(
-                            lse_text[:, :, s:e], lse_ref[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
-                            if cfg.competition_strength != 0.0 or diag is not None else None)
                         term = _heads_last(ops.decomposed_contrast(
-                            img_c, txt_c, mass, ref_c, ref_mass, cfg.content_strength,
-                            cfg.competition_strength, diag, mass_difference=difference))
-                        del difference
+                            img_c, txt_c, mass, ref_c, ref_mass, operator.content, operator.competition, diag,
+                            mass_difference=difference, basis=operator.basis,
+                            diag_prefix=None if diag is None else _DIAG_PREFIX[kind]))
                     else:
                         raw = term = _heads_last(base - reference)
                     if diag is not None:
+                        prefix = _DIAG_PREFIX[kind]
                         _diag_contrast(diag, kind, raw, reference)
-                    reference = raw = None
+                        ops.diag_masses(diag, prefix, mass, ref_mass, difference)
+                        if (operator is not None and operator.basis == "positive_anchored"
+                                and operator.competition != 0.0):
+                            ops.diag_coefficient(diag, prefix, mass, difference, coef * operator.competition)
+                    reference = raw = difference = None
                     del ref_c, ref_mass
                 term.mul_(coef)
+                if diag is not None:
+                    _diag_weighted(diag, kind, term, previous)
+                    previous = (kind, term)
                 correction = term if correction is None else correction.add_(term)
             del img_c, txt_c, mass
             base = _heads_last(base)
