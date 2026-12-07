@@ -115,6 +115,8 @@ def test_triton_kernel_rejects_invalid_shapes():
         ops.triton_reference_lse(q, torch.randn(1, 6, 5, 32))   # head dims differ
     with pytest.raises(ValueError):
         ops.triton_reference_lse(q, torch.randn(1, 6, 0, 64))   # no keys
+    with pytest.raises(ValueError):
+        ops.triton_reference_lse(q, torch.randn(1, 6, 5, 64, dtype=torch.float64))   # dtypes differ
 
 
 @needs_triton

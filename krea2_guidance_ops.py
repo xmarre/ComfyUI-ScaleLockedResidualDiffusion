@@ -19,6 +19,7 @@ Arithmetic is FP32 in bounded token chunks.
 """
 from __future__ import annotations
 
+import contextlib
 import inspect
 import math
 import struct
@@ -779,12 +780,16 @@ def triton_reference_lse(q, k, scale=None, block_m: int = 64, block_n: int = 64)
         raise ValueError("reference LSE expects matching batch and head dims and query heads divisible by key heads")
     if lq == 0 or lk == 0:
         raise ValueError("reference LSE needs at least one query and one key")
+    if k.device != q.device or k.dtype != q.dtype:
+        raise ValueError("reference LSE expects queries and keys on one device with one dtype")
     out = torch.empty(b, h, lq, dtype=torch.float32, device=q.device)
     block_d = max(16, triton.next_power_of_2(d))
     grid = (triton.cdiv(lq, block_m), b * h)
-    kernel[grid](q, k, out, *q.stride(), *k.stride(), *out.stride(), h, h // hk, lq, lk, scale,
-                 HEAD_DIM=d, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_D=block_d,
-                 PRECISION=2 if q.dtype == torch.float32 else (1 if q.dtype == torch.bfloat16 else 0))
+    # Launch on the tensors' device (Triton uses the current CUDA device).
+    with (torch.cuda.device(q.device) if q.device.type == "cuda" else contextlib.nullcontext()):
+        kernel[grid](q, k, out, *q.stride(), *k.stride(), *out.stride(), h, h // hk, lq, lk, scale,
+                     HEAD_DIM=d, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_D=block_d,
+                     PRECISION=2 if q.dtype == torch.float32 else (1 if q.dtype == torch.bfloat16 else 0))
     return out
 
 
