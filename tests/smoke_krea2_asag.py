@@ -67,7 +67,13 @@ def dense_reference(torch, inner, x, timesteps, positive, refs, cfg, weight=1.0)
         mass = torch.sigmoid(lse(q, kt) - lse(q, ki) + lg).unsqueeze(-1)
         return attend(q, ki, vi), attend(q, kt, vt), mass
 
-    decompose = cfg.content_strength != 1.0 or cfg.competition_strength != 1.0
+    # Each text reference's decomposition, read from the raw fields (not the
+    # production resolution): the concept inherits the global one unless
+    # concept_decomposition is independent.
+    global_op = (cfg.competition_basis, cfg.content_strength, cfg.competition_strength)
+    operators = {"global": global_op,
+                 "concept": global_op if cfg.concept_decomposition == "inherit" else
+                 (cfg.concept_competition_basis, cfg.concept_content_strength, cfg.concept_competition_strength)}
 
     def bound(B, C):
         if cfg.projection_enabled:
@@ -124,12 +130,16 @@ def dense_reference(torch, inner, x, timesteps, positive, refs, cfg, weight=1.0)
             qr, kr, vr, gr = project(attn, (1 + prescale) * block.prenorm(rt) + preshift, rfreqs)
             keys, values = torch.cat((kr, ki), 2), torch.cat((vr, vi), 2)
             refs_out[kind] = heads_last(attend(qi, keys, values, text_bias(n)))
-            if decompose:
+            basis, content_w, competition_w = operators[kind]
+            if (content_w, competition_w) != (1.0, 1.0):
                 _, R_, mass_q = split(qi, kr, vr, ki, vi, log_gain)
-                content = (mass_p + mass_q) / 2 * (T_ - R_)
-                competition = (mass_p - mass_q) * ((T_ + R_) / 2 - I_)
-                refs_out[kind] = B - heads_last(cfg.content_strength * content
-                                                + cfg.competition_strength * competition)
+                if basis == "positive_anchored":
+                    content = mass_q * (T_ - R_)
+                    competition = (mass_p - mass_q) * (T_ - I_)
+                else:
+                    content = (mass_p + mass_q) / 2 * (T_ - R_)
+                    competition = (mass_p - mass_q) * ((T_ + R_) / 2 - I_)
+                refs_out[kind] = B - heads_last(content_w * content + competition_w * competition)
             rows = heads_last(attend(qr, keys, values))
             rt = rt + pregate * attn.wo((rows * torch.sigmoid(gr.double())).float())
             rt = rt + postgate * block.mlp((1 + postscale) * block.postnorm(rt) + postshift)
@@ -238,6 +248,36 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         "provided_unguided_first_partitioned": dict(reference_mode="provided_conditioning", strength=1.0,
                                                     reference=provided, execution="partitioned",
                                                     block_selection="1-2"),
+        # Positive-anchored basis and independent concept operators.
+        "provided_anchored_competition_only_l2": dict(
+            reference_mode="provided_conditioning", strength=1.0, reference=provided,
+            normalization="correction_l2", correction_limit=1.0, execution="partitioned",
+            competition_basis="positive_anchored", content_strength=0.0, competition_strength=1.0),
+        "zero_anchored_mixed_gain_projection": dict(
+            reference_mode="zero_conditioning", strength=1.2, competition_basis="positive_anchored",
+            content_strength=0.5, competition_strength=1.5, text_attention_gain=1.3, execution="partitioned",
+            projection_enabled=True, parallel_retention=0.4, expansive_retention=1.5, contractive_retention=0.3),
+        "anchored_competition_with_independent_concept_content": dict(
+            reference_mode="provided_conditioning", strength=1.0, reference=provided,
+            competition_basis="positive_anchored", content_strength=0.0, competition_strength=1.0,
+            concept=concept, concept_strength=0.25, concept_decomposition="independent",
+            concept_competition_basis="symmetric", concept_content_strength=1.0,
+            concept_competition_strength=0.0, normalization="correction_l2", execution="partitioned"),
+        "image_only_with_independent_anchored_concept_l1": dict(
+            reference_mode="image_only", strength=0.7, concept=concept, concept_strength=0.9,
+            concept_decomposition="independent", concept_competition_basis="positive_anchored",
+            concept_content_strength=0.7, concept_competition_strength=1.2, execution="partitioned",
+            block_selection="0,2:0.5"),
+        "decomposed_global_with_neutral_independent_concept": dict(
+            reference_mode="zero_conditioning", strength=1.1, content_strength=0.0, competition_strength=1.0,
+            concept=concept, concept_strength=0.8, concept_decomposition="independent",
+            concept_competition_basis="positive_anchored", execution="partitioned",
+            normalization="legacy_nag", nag_tau=2.0, nag_alpha=0.5),
+        "neutral_global_with_decomposed_independent_concept_auto": dict(
+            reference_mode="provided_conditioning", strength=0.6, reference=provided, concept=concept,
+            concept_strength=0.7, concept_decomposition="independent",
+            concept_competition_basis="positive_anchored", concept_content_strength=0.0,
+            concept_competition_strength=2.0, execution="auto", text_attention_gain=0.8),
     }
     for name, kwargs in cases.items():
         settings = settings_for(**kwargs)
@@ -266,6 +306,105 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
     # Backend image_only: one positive and one image-only call per block, nothing appended.
     assert results["image_only_backend_l1"]["reference_calls"] == blocks
     assert results["image_only_backend_l1"]["partition_calls"] == 0
+
+    # Reference operators: runtime equivalences of the basis and concept controls.
+    anchored = dict(competition_basis="positive_anchored", content_strength=0.0, competition_strength=1.0)
+    provided_ref = dict(reference_mode="provided_conditioning", reference=provided)
+    # (a) The basis changes the competition-only operator (it is not a relabeling).
+    sym_out, _ = run(settings_for(strength=1.0, execution="partitioned", content_strength=0.0, **provided_ref))
+    anc_out, anc_owner = run(settings_for(strength=1.0, execution="partitioned", **provided_ref, **anchored))
+    assert float((sym_out - anc_out).abs().max()) > 1e-4 * float(sym_out.abs().max())
+    # (b) Neutral weights: both bases are the undecomposed contrast, bitwise.
+    for kwargs in (dict(strength=1.0, **provided_ref), dict(reference_mode="zero_conditioning", strength=1.4,
+                                                            concept=concept, concept_strength=0.6)):
+        neutral_sym, so = run(settings_for(execution="partitioned", **kwargs))
+        neutral_anc, ao = run(settings_for(execution="partitioned", competition_basis="positive_anchored",
+                                           concept_decomposition="independent",
+                                           concept_competition_basis="positive_anchored", **kwargs))
+        assert torch.equal(neutral_sym, neutral_anc), kwargs
+        assert so.plan.global_operator is None and ao.plan.global_operator is None
+    # (c) Independent concept fields equal to the inherited ones reproduce inherit, bitwise.
+    shared = dict(reference_mode="zero_conditioning", strength=1.0, concept=concept, concept_strength=0.7,
+                  competition_basis="positive_anchored", content_strength=0.4, competition_strength=1.3,
+                  execution="partitioned")
+    inherited, _ = run(settings_for(**shared))
+    independent, _ = run(settings_for(concept_decomposition="independent",
+                                      concept_competition_basis="positive_anchored", concept_content_strength=0.4,
+                                      concept_competition_strength=1.3, **shared))
+    assert torch.equal(inherited, independent)
+    # (d) A provided global reference alone equals the same conditioning as the concept alone at equal
+    # strength and operator (the empirical witness, here as an exact runtime identity).
+    for operator in (dict(), anchored, dict(competition_basis="symmetric", content_strength=0.6,
+                                            competition_strength=1.4)):
+        global_alone, _ = run(settings_for(strength=0.9, execution="partitioned", **provided_ref, **operator))
+        concept_operator = {("concept_" + k if k != "competition_basis" else "concept_competition_basis"): v
+                            for k, v in operator.items()}
+        concept_alone, _ = run(settings_for(reference_mode="image_only", strength=0.0, concept=provided,
+                                            concept_strength=0.9, execution="partitioned",
+                                            concept_decomposition="independent", **concept_operator))
+        assert torch.equal(global_alone, concept_alone), operator
+    # (e) Identical positive and reference conditioning: zero contrast up to partition rounding.
+    for operator in (dict(), anchored, dict(content_strength=1.0, competition_strength=0.0,
+                                            competition_basis="positive_anchored")):
+        same_out, same_owner = run(settings_for(reference_mode="provided_conditioning", reference=pos_entry,
+                                                strength=1.0, execution="partitioned", normalization="none",
+                                                diagnostics=True, **operator))
+        baseline_out, _ = run(settings_for(strength=0.0, text_attention_gain=1.0 + 1e-6, execution="partitioned"))
+        d = dict(zip(ops.DIAG_FIELDS, same_owner.stats.diagnostics.cpu().tolist()))
+        correction = math.sqrt(d["correction_sq"] / d["correction_elements"])
+        assert correction <= 1e-5 * math.sqrt(d["base_sq"] / d["elements"]), (operator, correction)
+        assert float((same_out - native).abs().max()) <= 1e-4 * float(native.abs().max()), operator
+    # (f) Diagnostics never change the new operators' outputs; reports are reference-specific.
+    for name in ("anchored_competition_with_independent_concept_content",
+                 "image_only_with_independent_anchored_concept_l1", "provided_anchored_competition_only_l2"):
+        plain, _ = run(settings_for(**cases[name]))
+        traced, owner = run(settings_for(**dict(cases[name], diagnostics=True)))
+        assert torch.equal(plain, traced), name
+        report = owner.describe_diagnostics()
+        d = dict(zip(ops.DIAG_FIELDS, owner.stats.diagnostics.cpu().tolist()))
+        cfg = owner.asag
+        for kind, active in (("global", cfg.global_contrast), ("concept", cfg.concept_contrast)):
+            prefix = kind + "_ref_"
+            assert (d[prefix + "contributions"] > 0) == active, (name, kind)
+            assert (f"{kind}_reference[" in report) == active, report
+            if active and (kind == "concept" or cfg.reference_mode != "image_only"):
+                assert d[prefix + "mass_samples"] > 0 and d[prefix + "weighted_elements"] > 0
+                total = d[prefix + "diff_positive"] + d[prefix + "diff_negative"] + d[prefix + "diff_zero"]
+                assert total == d[prefix + "mass_samples"]
+        assert (d["joint_elements"] > 0) == (cfg.global_contrast and cfg.concept_contrast), name
+        if "basis=positive_anchored content=0 competition=1" in report:
+            assert "extrapolated_coefficient" in report and "symmetric_competition_rms" in report, report
+        results.setdefault("reference_diagnostics", []).append(report)
+    # (g) Inactive references and dormant settings add no streams, calls or partition requirements.
+    dormant, dormant_owner = run(settings_for(reference_mode="zero_conditioning", strength=1.0, execution="auto",
+                                              competition_basis="positive_anchored",
+                                              concept_decomposition="independent",
+                                              concept_competition_basis="positive_anchored",
+                                              concept_content_strength=0.0, concept_competition_strength=2.0))
+    plain_zero, plain_owner = run(settings_for(reference_mode="zero_conditioning", strength=1.0, execution="auto"))
+    assert torch.equal(dormant, plain_zero)
+    assert dormant_owner.stats.executions == plain_owner.stats.executions
+    assert dormant_owner.plan.global_operator is None and dormant_owner.plan.concept_operator is None
+    assert not dormant_owner.plan.needs_partitions
+    assert [k for k, _ in dormant_owner.references] == ["global"]
+    assert dormant_owner.stats.reference_attention_calls == plain_owner.stats.reference_attention_calls
+    zero_global, zg_owner = run(settings_for(reference_mode="zero_conditioning", strength=1.0, content_strength=0.0,
+                                             competition_strength=0.0, concept=concept, concept_strength=0.8,
+                                             concept_decomposition="independent", execution="partitioned"))
+    assert [k for k, _ in zg_owner.references] == ["concept"]
+    # (h) Mixed requirements: a decomposed independent concept alone makes auto partitioned; backend rejects it.
+    mixed = dict(reference_mode="zero_conditioning", strength=1.0, concept=concept, concept_strength=0.5,
+                 concept_decomposition="independent", concept_content_strength=0.0)
+    _, mixed_owner = run(settings_for(execution="auto", **mixed))
+    assert mixed_owner.stats.executions == ("partitioned",) and mixed_owner.plan.global_operator is None
+    assert mixed_owner.plan.needs_partitions and mixed_owner.plan.concept_operator is not None
+    try:
+        settings_for(execution="backend", **mixed)
+    except asag.ASAGUnsupported as exc:
+        assert "concept content/competition weights" in str(exc), exc
+    else:
+        raise AssertionError("backend execution accepted a decomposed concept contrast")
+    results["reference_operator_equivalences"] = "ok"
 
     # Lazy zero reference (no positive at installation) equals the snapshotted one.
     zero = settings_for(reference_mode="zero_conditioning", strength=1.0, execution="partitioned")
