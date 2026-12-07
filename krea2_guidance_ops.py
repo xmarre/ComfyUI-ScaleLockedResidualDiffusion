@@ -661,6 +661,237 @@ def int8_lse_kernel(device: torch.device, dtype: torch.dtype, head_dim: int, pro
     return result
 
 
+# ---------------------------------------------------------------------------
+# LSE-only reference partitions
+# ---------------------------------------------------------------------------
+# Positive-anchored competition-only guidance reads the reference image-query
+# partition only through its log-sum-exp (the reference mass q). These kernels
+# return that LSE without forming the attention output: no value aggregation
+# and no (B, H, Lq, Dv) output allocation.
+
+# Qualification tolerance (nats) against the FP64 definition. An LSE error e
+# changes the reference mass q = sigmoid(lse_R - lse_I + log g) by at most
+# q (1 - q) |e| <= |e| / 4 to first order, so the signed mass difference
+# p - q moves by at most |e| / 4; its sign can change only where
+# |p - q| <= |e| / 4.
+LSE_ONLY_TOLERANCE = 1e-4
+
+
+@dataclass(frozen=True)
+class LSEOnlyKernel:
+    """``function(q, k, scale) -> lse`` in natural log, FP32 (B, H, Lq)."""
+    name: str
+    function: Callable
+    value_free: bool = True
+
+
+def reference_lse_math(q, k, scale=None, chunk_elements: int = CHUNK_ELEMENTS):
+    """Value-free FP32 score reduction ``logsumexp(scale * q k^T)``.
+
+    Queries are processed in chunks whose FP32 score block holds at most
+    ``chunk_elements`` elements; no value tensor is read and no attention
+    output is formed. Inputs are upcast to FP32 (exact for FP16/BF16 values)
+    and reduced with ``torch.logsumexp``. Used on CPU, where it is the
+    qualified LSE-only kernel, and as a test reference.
+    """
+    scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
+    b, h, lq, _ = q.shape
+    lk = k.shape[2]
+    lse = torch.empty(b, h, lq, dtype=torch.float32, device=q.device)
+    kf = k.float().transpose(-1, -2)
+    step = max(1, chunk_elements // max(1, b * h * lk))
+    for s in range(0, lq, step):
+        e = min(lq, s + step)
+        logits = torch.matmul(q[:, :, s:e].float(), kf).mul_(scale)
+        lse[:, :, s:e] = torch.logsumexp(logits, dim=-1)
+        del logits
+    return lse
+
+
+_TRITON_LSE = {}
+
+
+def _triton_lse_kernel():
+    """Build (once) the Triton online log-sum-exp kernel, or raise ImportError.
+
+    One program reduces ``BLOCK_M`` queries of one (batch, head) over all keys
+    in ``BLOCK_N`` tiles with the running maximum ``m`` and rescaled sum
+    ``l``: ``m' = max(m, max s)``, ``l' = l exp(m - m') + sum exp(s - m')``,
+    ``lse = m + log l``. Scores ``s = scale * q k^T`` accumulate in FP32:
+    FP16 inputs use the native FP16 ``tl.dot``; BF16 inputs are upcast to FP32
+    and use a TF32 dot, whose products are exact for BF16 values (8-bit
+    significands fit TF32's 11); FP32 inputs use IEEE FP32 products (no TF32).
+    Key tails are
+    masked to ``-inf``; query and feature tails are masked on load and store.
+    Keys may be grouped (``kv_group`` query heads per key head).
+    """
+    if "kernel" in _TRITON_LSE:
+        return _TRITON_LSE["kernel"]
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _lse_only(Q, K, OUT, sqb, sqh, sqm, sqd, skb, skh, skn, skd, sob, soh, som,
+                  heads, kv_group, m_total, n_total, scale,
+                  HEAD_DIM: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                  BLOCK_D: tl.constexpr, PRECISION: tl.constexpr):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // heads
+        h = pid_bh % heads
+        kh = h // kv_group
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_m = offs_m < m_total
+        mask_d = offs_d < HEAD_DIM
+        q = tl.load(Q + b * sqb + h * sqh + offs_m[:, None] * sqm + offs_d[None, :] * sqd,
+                    mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+        m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+        l_i = tl.zeros([BLOCK_M], tl.float32)
+        for start in range(0, n_total, BLOCK_N):
+            offs_n = start + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < n_total
+            kt = tl.load(K + b * skb + kh * skh + offs_n[None, :] * skn + offs_d[:, None] * skd,
+                         mask=mask_d[:, None] & mask_n[None, :], other=0.0)
+            if PRECISION == 2:
+                s = tl.dot(q, kt, input_precision="ieee")
+            elif PRECISION == 1:
+                s = tl.dot(q.to(tl.float32), kt.to(tl.float32), input_precision="tf32")
+            else:
+                s = tl.dot(q, kt)
+            s = tl.where(mask_n[None, :], s * scale, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            l_i = l_i * tl.exp(m_i - m_new) + tl.sum(tl.exp(s - m_new[:, None]), 1)
+            m_i = m_new
+        tl.store(OUT + b * sob + h * soh + offs_m * som, m_i + tl.log(l_i), mask=mask_m)
+
+    _TRITON_LSE["kernel"] = (triton, _lse_only)
+    return _TRITON_LSE["kernel"]
+
+
+def triton_reference_lse(q, k, scale=None, block_m: int = 64, block_n: int = 64):
+    """Fused value-free reference LSE (Triton); (B, H, Lq, D) x (B, Hk, Lk, D) -> FP32 (B, H, Lq)."""
+    triton, kernel = _triton_lse_kernel()
+    scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
+    b, h, lq, d = q.shape
+    hk, lk = k.shape[1], k.shape[2]
+    if k.shape[0] != b or k.shape[-1] != d or hk < 1 or h % hk:
+        raise ValueError("reference LSE expects matching batch and head dims and query heads divisible by key heads")
+    if lq == 0 or lk == 0:
+        raise ValueError("reference LSE needs at least one query and one key")
+    out = torch.empty(b, h, lq, dtype=torch.float32, device=q.device)
+    block_d = max(16, triton.next_power_of_2(d))
+    grid = (triton.cdiv(lq, block_m), b * h)
+    kernel[grid](q, k, out, *q.stride(), *k.stride(), *out.stride(), h, h // hk, lq, lk, scale,
+                 HEAD_DIM=d, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_D=block_d,
+                 PRECISION=2 if q.dtype == torch.float32 else (1 if q.dtype == torch.bfloat16 else 0))
+    return out
+
+
+_LSE_ONLY_CACHE: dict = {}
+
+
+def _lse_only_candidates(device: torch.device, dtype: torch.dtype):
+    if device.type == "cuda":
+        return [LSEOnlyKernel("triton_lse_only", triton_reference_lse)]
+    if device.type == "cpu":
+        return [LSEOnlyKernel("fp32_score_reduction_cpu", reference_lse_math)]
+    return []
+
+
+def _lse_only_probe_cases(device, dtype, head_dim: int):
+    """Qualification problems for LSE-only kernels: (q, k, logit scale factor).
+
+    Unequal lengths; token-axis slices of a (B, L, H, D) tensor (the native
+    non-contiguous layout) at an offset; one query; query and key counts that
+    cross 64-element tiles (tails); large logits.
+    """
+    g = torch.Generator(device="cpu").manual_seed(4321)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=g).to(device=device, dtype=dtype)
+
+    yield rand(1, 2, 5, head_dim), rand(1, 2, 7, head_dim), 1.0
+    joint_q, joint_k = (rand(2, 150, 3, head_dim).permute(0, 2, 1, 3) for _ in range(2))
+    yield joint_q[:, :, 4:75], joint_k[:, :, 6:83], 1.0
+    yield rand(1, 2, 1, head_dim), rand(1, 2, 3, head_dim), 1.0
+    yield rand(1, 3, 130, head_dim), rand(1, 3, 129, head_dim), 1.0
+    yield rand(1, 2, 67, head_dim), rand(1, 2, 70, head_dim), 6.0
+
+
+def _self_check_lse_only(kernel: LSEOnlyKernel, device, dtype, head_dim: int) -> Optional[str]:
+    """Qualify an LSE-only kernel against the FP64 definition (shape, dtype, finiteness, LSE_ONLY_TOLERANCE)."""
+    for case, (q, k, factor) in enumerate(_lse_only_probe_cases(device, dtype, head_dim)):
+        scale = head_dim ** -0.5 * factor
+        try:
+            lse = kernel.function(q, k, scale)
+        except Exception as exc:  # unsupported on this build/device
+            return f"{type(exc).__name__}: {exc}"
+        problem = check_lse_only_result(lse, q)
+        if problem is not None:
+            return f"probe {case}: {problem}"
+        lse64 = lse.detach().double().cpu()
+        if not bool(torch.isfinite(lse64).all()):
+            return f"probe {case}: non-finite LSE"
+        ref = torch.logsumexp(torch.matmul(q.double().cpu(), k.double().cpu().transpose(-1, -2)) * scale, dim=-1)
+        error = float((lse64 - ref).abs().max())
+        if not error <= LSE_ONLY_TOLERANCE:
+            return f"probe {case}: LSE error {error:.3g} > {LSE_ONLY_TOLERANCE:g} nats"
+    return None
+
+
+def check_lse_only_result(lse, q) -> Optional[str]:
+    expected = (q.shape[0], q.shape[1], q.shape[2])
+    if not torch.is_tensor(lse) or tuple(lse.shape) != expected:
+        return f"LSE shape {tuple(getattr(lse, 'shape', ()))} != {expected}"
+    if lse.device != q.device:
+        return f"LSE on {lse.device}, inputs on {q.device}"
+    if lse.dtype != torch.float32:
+        return f"LSE dtype {lse.dtype} is not FP32"
+    return None
+
+
+def lse_only_kernel(device: torch.device, dtype: torch.dtype, head_dim: int, candidates=None):
+    """Return ``(kernel, failures)``: the first qualified LSE-only kernel, cached per process.
+
+    ``candidates`` replaces the built-in list (tests).
+    """
+    key = (device.type, device.index, dtype, head_dim)
+    if candidates is None:
+        cached = _LSE_ONLY_CACHE.get(key)
+        if cached is not None:
+            return cached
+    failures = []
+    found = None
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        failures.append(f"unsupported dtype {dtype}")
+    else:
+        for kernel in (_lse_only_candidates(device, dtype) if candidates is None else candidates):
+            problem = _self_check_lse_only(kernel, device, dtype, head_dim)
+            if problem is None:
+                found = kernel
+                break
+            failures.append(f"{kernel.name}: {problem}")
+        if not failures and found is None:
+            failures.append(f"no LSE-only kernel for {device.type}")
+    result = (found, tuple(failures))
+    if candidates is None:
+        _LSE_ONLY_CACHE[key] = result
+    return result
+
+
+def reference_lse(kernel: LSEOnlyKernel, q, k, scale=None) -> torch.Tensor:
+    """Reference log-sum-exp with a qualified LSE-only kernel; structural contract checked per call."""
+    if q.shape[1] != k.shape[1]:
+        raise ValueError("partitioned attention expects expanded (non-grouped) heads")
+    scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
+    lse = kernel.function(q, k, scale)
+    problem = check_lse_only_result(lse, q)
+    if problem is not None:
+        raise RuntimeError(f"Krea 2 ASAG LSE-only kernel {kernel.name} broke its contract: {problem}")
+    return lse
+
+
 def combine_partitions(parts: Sequence, out_dtype=None):
     """Exact joint attention from disjoint key partitions.
 

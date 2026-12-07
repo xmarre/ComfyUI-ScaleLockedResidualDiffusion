@@ -59,6 +59,13 @@ REFERENCE_MODES = ("zero_conditioning", "image_only", "provided_conditioning")
 EXECUTIONS = ("auto", "backend", "partitioned", "backend_key_bias", "partitioned_int8")
 COMPETITION_BASES = ops.COMPETITION_BASES
 CONCEPT_DECOMPOSITIONS = ("inherit", "independent")
+# Execution of positive-anchored competition-only references (no effect on the
+# operator): "off" runs the original path; "auto" uses the LSE-only reference
+# partition where a qualified kernel exists (else the full-output partition,
+# logged) and the shared T - I direction; "required" is "auto" that fails
+# instead of falling back; "lse_only" and "arithmetic_only" are the isolated
+# A/B arms (both strict).
+ANCHORED_FAST_PATHS = ("off", "auto", "required", "lse_only", "arithmetic_only")
 PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_semantic", "matched_prompt",
            "advanced")
 
@@ -88,7 +95,7 @@ RANGES = {
 _DEFAULT_REFERENCE_OPERATORS = dict(competition_basis="symmetric", concept_decomposition="inherit",
                                     concept_competition_basis="symmetric", concept_content_strength=1.0,
                                     concept_competition_strength=1.0, competition_anchor=0.75,
-                                    concept_competition_anchor=0.75)
+                                    concept_competition_anchor=0.75, anchored_fast_path="off")
 _NEUTRAL_DECOMPOSITION = dict(content_strength=1.0, competition_strength=1.0, **_DEFAULT_REFERENCE_OPERATORS)
 
 # Fields each preset fixes. Every other field comes from the node widgets.
@@ -157,6 +164,21 @@ class ReferenceOperator:
         """Largest weight a strength is multiplied by (1 when neutral)."""
         return 1.0 if self.neutral else max(self.content, self.competition)
 
+    @property
+    def reads_reference_value(self) -> bool:
+        """Whether the decomposed contrast reads the reference value output R.
+
+        Positive-anchored competition ``(p - q)(T - I)`` reads the reference
+        only through ``q`` (its log-sum-exp); its content term ``q (T - R)``,
+        every other basis, and the undecomposed contrast read ``R``.
+        """
+        return not (self.basis == "positive_anchored" and self.content == 0.0)
+
+    @property
+    def value_free(self) -> bool:
+        """Positive-anchored, competition-only with a non-zero competition weight."""
+        return not self.reads_reference_value and self.competition != 0.0
+
     def describe(self) -> str:
         anchor = "" if self.anchor is None else f" anchor={self.anchor:g}"
         return f"basis={self.basis}{anchor} content={self.content:g} competition={self.competition:g}"
@@ -198,6 +220,8 @@ class ASAGConfig:
     # Continuous-basis coefficients a (used only with basis "continuous").
     competition_anchor: float = 0.75
     concept_competition_anchor: float = 0.75
+    # Execution of eligible positive-anchored competition-only references.
+    anchored_fast_path: str = "off"
     text_residual_strength: float = 0.0
     text_residual_blocks: str = "all"
     sigma_schedule: str = "constant"
@@ -224,6 +248,8 @@ class ASAGConfig:
         for name in ("competition_basis", "concept_competition_basis"):
             if getattr(self, name) not in COMPETITION_BASES:
                 raise ASAGUnsupported(f"{name} must be one of {', '.join(COMPETITION_BASES)}")
+        if self.anchored_fast_path not in ANCHORED_FAST_PATHS:
+            raise ASAGUnsupported(f"anchored_fast_path must be one of {', '.join(ANCHORED_FAST_PATHS)}")
         if self.concept_decomposition not in CONCEPT_DECOMPOSITIONS:
             raise ASAGUnsupported(f"concept_decomposition must be one of {', '.join(CONCEPT_DECOMPOSITIONS)}")
         for name in ("projection_enabled", "diagnostics"):
@@ -267,6 +293,16 @@ class ASAGConfig:
                 f"{names} other than 1 need partition statistics: use execution=partitioned, "
                 "partitioned_int8 or auto"
             )
+        if self.anchored_fast_path in ("required", "lse_only", "arithmetic_only"):
+            if self.diagnostics:
+                raise ASAGUnsupported(
+                    f"anchored_fast_path={self.anchored_fast_path} needs diagnostics off: diagnostics read the "
+                    "reference value output (use auto, which keeps the full path with diagnostics, or off)")
+            if not self.fast_path_references:
+                raise ASAGUnsupported(
+                    f"anchored_fast_path={self.anchored_fast_path} needs an active text reference whose operator "
+                    "is positive-anchored competition only (content weight 0, competition weight > 0; "
+                    "competition_basis positive_anchored, or continuous with anchor 1)")
 
     # -- derived -------------------------------------------------------------
     @property
@@ -336,6 +372,27 @@ class ASAGConfig:
         if self.concept_strength <= 0.0 or not self._correction_survives:
             return False
         return not self.concept_operator.zero
+
+    @property
+    def fast_path_references(self) -> tuple:
+        """Active text references eligible for the anchored fast path ("global", "concept")."""
+        if self.diagnostics:
+            return ()
+        out = []
+        if (self.global_contrast and self.reference_mode != "image_only"
+                and self.global_operator.value_free):
+            out.append("global")
+        if self.concept_contrast and self.concept_operator.value_free:
+            out.append("concept")
+        return tuple(out)
+
+    @property
+    def lse_only_requested(self) -> bool:
+        return self.anchored_fast_path in ("auto", "required", "lse_only")
+
+    @property
+    def shared_direction_requested(self) -> bool:
+        return self.anchored_fast_path in ("auto", "required", "arithmetic_only")
 
     @property
     def corrects(self) -> bool:
@@ -474,6 +531,8 @@ class ASAGConfig:
                          f"text_residual_blocks={self.text_residual_blocks}")
         parts.append(f"sigma_schedule={self.sigma_schedule} blocks={self.block_selection} "
                      f"refinement_strength_scale={self.refinement_strength_scale:g} execution={self.execution}")
+        if self.anchored_fast_path != "off":
+            parts.append(f"anchored_fast_path={self.anchored_fast_path}")
         return "ASAG " + " ".join(parts)
 
 

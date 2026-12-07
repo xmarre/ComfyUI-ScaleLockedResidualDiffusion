@@ -288,6 +288,10 @@ class NAGStats:
     backend_attention_calls: int = 0     # backend dispatches beyond the positive context
     partition_attention_calls: int = 0   # fused log-sum-exp partition kernel calls
     quantized_partition_calls: int = 0   # of which INT8 image-key partitions (partitioned_int8)
+    # Of reference_attention_calls with a text reference (anchored_fast_path):
+    reference_lse_only_calls: int = 0    # image-query reference partitions evaluated as LSE only
+    reference_full_output_calls: int = 0  # image-query reference partitions with their value output
+    shared_direction_terms: int = 0      # anchored competition terms formed from the baseline's T - I
     weight_min: Optional[float] = None
     weight_max: Optional[float] = None
     executions: tuple = ()
@@ -933,7 +937,11 @@ class Krea2NAG:
                      f" extra_backend_attention_calls={s.backend_attention_calls}"
                      f" partition_attention_calls={s.partition_attention_calls}"
                      f" quantized_partition_calls={s.quantized_partition_calls}"
-                     f" execution={'+'.join(s.executions) or 'none'}"
+                     + (f" reference_lse_only_calls={s.reference_lse_only_calls}"
+                        f" reference_full_output_calls={s.reference_full_output_calls}"
+                        f" shared_direction_terms={s.shared_direction_terms}"
+                        if self.asag.anchored_fast_path != "off" else "")
+                     + f" execution={'+'.join(s.executions) or 'none'}"
                      f" routes={' | '.join(s.routes) or 'none'}{weights}")
         return text
 
@@ -1110,6 +1118,7 @@ class _PostInput:
         routes = block_routes(owner.inner, previous)
         _check_sol_plan(owner.asag, owner.plan, routes, owner.references)
         execution, kernel, image_kernel = _resolve_execution(owner, routes, txt.device, txt.dtype)
+        lse_only = _resolve_lse_only(owner, execution, txt.device, txt.dtype)
         stats.note_execution(execution)
         if describe_routes(routes) not in stats.routes:
             stats.routes = stats.routes + (describe_routes(routes),)
@@ -1122,7 +1131,7 @@ class _PostInput:
             start += int(text.shape[1])
         call = _Call(owner, txt.shape[1], img.shape[1], sum(r[2] for r in rows),
                      streams=tuple(rows), weight=weight, schedule=schedule, execution=execution,
-                     kernel=kernel, image_kernel=image_kernel, routes=routes)
+                     kernel=kernel, image_kernel=image_kernel, routes=routes, lse_only_kernel=lse_only)
         options["optimized_attention_override"] = _AttentionOverride(call, previous)
         out = dict(data)
         if streams:
@@ -1333,11 +1342,14 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
                   ops.INT8_OUTPUT_NRMSE, kernel.name)
     if kernel is not None:
         square = sorted({r.name for r in routes if not r.rectangular})
-        _log_once(owner, ("partitioned", kernel.name, str(device), str(dtype), label),
-                  "Krea 2 ASAG partitioned execution (%s): guided blocks compute image-row attention with "
-                  "%s on %s %s (exact log-sum-exp recombination); selected route: %s; positive text rows: %s",
+        _log_once(owner, ("partitioned", kernel.name, str(device), str(dtype), label, quantized),
+                  "Krea 2 ASAG %s execution (%s): guided blocks compute image-row attention from partitions "
+                  "(log-sum-exp recombination); image-key partition: %s; text-key partitions: %s on %s %s; "
+                  "selected route: %s; positive text rows: %s",
+                  "partitioned_int8" if quantized else "partitioned",
                   "required by the operator" if need else ("requested" if cfg.execution != "auto"
                                                            else "auto, dense PyTorch route"),
+                  ("%s (INT8, approximate)" % image_kernel.name) if quantized else kernel.name,
                   kernel.name, device, dtype, label,
                   ("partition kernel (square-only route: " + ", ".join(square) + ")") if square
                   else "selected route")
@@ -1352,6 +1364,41 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
               "Krea 2 ASAG execution=auto: no qualified partition kernel on %s %s (%s); backend execution (%s)",
               device, dtype, "; ".join(failures), label)
     return "backend", None, None
+
+
+def _resolve_lse_only(owner: Krea2NAG, execution, device, dtype):
+    """Value-free reference LSE kernel for anchored_fast_path, or None (full-output partitions).
+
+    Requested by ``auto``, ``required`` and ``lse_only`` for partitioned
+    executions with an eligible reference. ``auto`` falls back to the
+    full-output reference partition (logged); the strict modes raise.
+    """
+    cfg = owner.asag
+    if not cfg.lse_only_requested or execution not in ("partitioned", "partitioned_int8"):
+        return None
+    plan = owner.plan
+    if not any(plan.operator(kind) is not None and plan.operator(kind).value_free
+               for kind in cfg.fast_path_references):
+        return None
+    head_dim = owner.inner.blocks[0].attn.headdim
+    kernel, failures = ops.lse_only_kernel(device, dtype, head_dim)
+    if kernel is None:
+        if cfg.anchored_fast_path in ("required", "lse_only"):
+            raise Krea2NAGUnsupported(
+                "Krea 2 ASAG anchored_fast_path=%s: no qualified LSE-only reference kernel on %s %s (%s); use "
+                "anchored_fast_path=auto to fall back to the full-output reference partition, or off"
+                % (cfg.anchored_fast_path, device, dtype, "; ".join(failures) or "none available"))
+        _log_once(owner, ("lse_only_fallback", str(device), str(dtype)),
+                  "Krea 2 ASAG anchored_fast_path=auto: no qualified LSE-only reference kernel on %s %s (%s); "
+                  "eligible references use the full-output reference partition", device, dtype,
+                  "; ".join(failures) or "none available")
+        return None
+    _log_once(owner, ("lse_only", kernel.name, str(device), str(dtype)),
+              "Krea 2 ASAG anchored_fast_path=%s: positive-anchored competition-only references compute their "
+              "image-query reference partition as log-sum-exp only with %s on %s %s (qualified against FP64: "
+              "error <= %g nats; no value output); reference text rows are unchanged",
+              cfg.anchored_fast_path, kernel.name, device, dtype, ops.LSE_ONLY_TOLERANCE)
+    return kernel
 
 
 def _log_once(owner, key, message, *args):
@@ -1375,6 +1422,7 @@ class _Call:
     kernel: Any = None
     image_kernel: Any = None  # image-key partition kernel (INT8 for partitioned_int8)
     routes: tuple = ()
+    lse_only_kernel: Any = None  # value-free reference LSE kernel (anchored_fast_path)
 
     @property
     def total(self) -> int:
@@ -1798,18 +1846,37 @@ class _AttentionOverride:
         references = []
         if global_coef > 0.0 and not owner.plan.text_reference:
             references.append(("global", global_coef, None, None))
+        # anchored_fast_path: references whose operator reads the reference only
+        # through its log-sum-exp (positive-anchored competition only, no diagnostics).
+        fast = cfg.fast_path_references if cfg.anchored_fast_path != "off" else ()
+        lse_only = call.lse_only_kernel
         for kind, start, n in call.streams:
             kr, vr = k[:, :, start:start + n], v[:, :, start:start + n]
-            # Reference text rows: queries over [reference text | image].
+            # Reference text rows: queries over [reference text | image]. Always
+            # with value outputs: they advance the reference stream.
             out[:, start:start + n] = _heads_last(self._partition_rows(q, k, v, p, i, start, n, common))
             stats.reference_propagations += 1
             coef = global_coef if kind == "global" else concept_coef
             if coef > 0.0:
-                ref, lse_ref = ops.attention_lse(kernel, qi, kr, vr, scale)
+                if lse_only is not None and kind in fast:
+                    # Image-query reference partition as log-sum-exp only (no R).
+                    ref, lse_ref = None, ops.reference_lse(lse_only, qi, kr, scale)
+                    stats.reference_lse_only_calls += 1
+                else:
+                    ref, lse_ref = ops.attention_lse(kernel, qi, kr, vr, scale)
+                    if cfg.anchored_fast_path != "off":
+                        stats.reference_full_output_calls += 1
                 stats.partition_attention_calls += 1
                 references.append((kind, coef, ref, lse_ref))
         stats.reference_attention_calls += len(references)
         diag = self._diagnostics(out.device) if cfg.diagnostics else None
+        # Shared T - I direction: the baseline's direction also forms each eligible
+        # anchored competition term (bitwise the same values as recomputing it).
+        shared = (fast if diag is None and cfg.shared_direction_requested else ())
+        shared_refs = sum(1 for kind, _, _, lse_ref in references if lse_ref is not None and kind in shared)
+        stats.shared_direction_terms += shared_refs
+        # Without other consumers of the FP32 text partition, form the direction in its copy.
+        lean = shared_refs > 0 and all(lse_ref is None or kind in shared for kind, _, _, lse_ref in references)
         if diag is not None:
             _diag_contributions(diag, references, call.streams)
         spec = owner._spec
@@ -1819,9 +1886,20 @@ class _AttentionOverride:
             e = min(i, s + step)
             img_c = image[:, :, s:e].float()
             lse_i = lse_image[:, :, s:e]
-            txt_c = text[:, :, s:e].float()
             mass = ops.text_mass(lse_text[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
-            base = torch.addcmul(img_c, mass, txt_c - img_c)
+            direction = None
+            if lean:
+                txt_c = None
+                direction = text[:, :, s:e].to(torch.float32, copy=True).sub_(img_c)
+                base = torch.addcmul(img_c, mass, direction)
+            elif shared_refs:
+                txt_c = text[:, :, s:e].float()
+                direction = txt_c - img_c
+                base = torch.addcmul(img_c, mass, direction)
+            else:
+                txt_c = text[:, :, s:e].float()
+                base = torch.addcmul(img_c, mass, txt_c - img_c)
+            direction_users = shared_refs
             native_base = None
             if diag is not None:
                 ops.diag_baseline(diag, base, b * (e - s))
@@ -1838,11 +1916,21 @@ class _AttentionOverride:
             correction = None
             previous = None
             for kind, coef, ref, lse_ref in references:
-                if ref is None:
+                if lse_ref is None:
                     # Image-only reference: B - I = p (T - I).
                     term = _heads_last(base - img_c)
                     if diag is not None:
                         _diag_contrast(diag, kind, term, img_c)
+                elif kind in shared:
+                    # Positive-anchored competition only: (p - q)(T - I) x weight, from the
+                    # baseline's direction (in place for its last user).
+                    operator = plan.operator(kind)
+                    difference = ops.text_mass_difference(
+                        lse_text[:, :, s:e], lse_ref[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
+                    direction_users -= 1
+                    feature = direction.mul_(difference) if direction_users == 0 else direction.mul(difference)
+                    term = _heads_last(feature.mul_(operator.competition))
+                    del feature, difference
                 else:
                     # This reference's resolved decomposition (None: undecomposed B - B_R).
                     operator = plan.operator(kind)
@@ -1852,6 +1940,9 @@ class _AttentionOverride:
                     # value output R: skip its FP32 copy (the kernel still returns it).
                     reads_reference = (operator is None or diag is not None or operator.content != 0.0
                                        or operator.basis != "positive_anchored")
+                    if reads_reference and ref is None:
+                        raise RuntimeError("Krea 2 ASAG: an LSE-only reference partition reached a consumer of "
+                                           "the reference value output")
                     ref_c = ref[:, :, s:e].float() if reads_reference else None
                     difference = None
                     if diag is not None or (operator is not None and operator.competition != 0.0):
@@ -1885,7 +1976,7 @@ class _AttentionOverride:
                     _diag_weighted(diag, kind, term, previous)
                     previous = (kind, term)
                 correction = term if correction is None else correction.add_(term)
-            del img_c, txt_c, mass
+            del img_c, txt_c, mass, direction
             base = _heads_last(base)
             result = base if correction is None else ops.apply_correction(base, correction, spec, diag)
             if diag is not None:

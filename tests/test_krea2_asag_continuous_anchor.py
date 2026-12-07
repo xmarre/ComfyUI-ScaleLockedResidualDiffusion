@@ -449,8 +449,8 @@ def test_saved_33_slot_and_api_workflows_keep_their_configuration():
     node = _settings_node()
     schema = node.INPUT_TYPES()
     optional = list(schema["optional"])
-    assert optional[-2:] == ["competition_anchor", "concept_competition_anchor"]
-    assert len(schema["required"]) + len(optional[2:-2]) == 33
+    assert optional[-3:] == ["competition_anchor", "concept_competition_anchor", "anchored_fast_path"]
+    assert len(schema["required"]) + len(optional[2:-3]) == 33
     assert schema["optional"]["competition_basis"][0] == ["symmetric", "positive_anchored", "continuous"]
     for name in ("competition_anchor", "concept_competition_anchor"):
         spec = schema["optional"][name][1]

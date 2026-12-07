@@ -192,6 +192,14 @@ class Krea2ASAGSettings:
                 "concept_competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.0001,
                     "tooltip": "concept_decomposition=independent and concept_competition_basis=continuous only: "
                                "the concept contrast's continuous coefficient a (see competition_anchor)."}),
+                "anchored_fast_path": (list(krea2_asag.ANCHORED_FAST_PATHS), {"default": "off",
+                    "tooltip": "Execution of positive-anchored competition-only references (content 0, competition "
+                               "> 0; competition_basis positive_anchored or continuous at anchor 1), diagnostics "
+                               "off. The operator is unchanged. off: original path. auto: the image-query reference "
+                               "partition is computed as log-sum-exp only (its value output is never read) where a "
+                               "qualified kernel exists, else the full-output partition (logged), and the competition "
+                               "term reuses the baseline's T - I. required: auto, but fail instead of falling back. "
+                               "lse_only / arithmetic_only: each optimization alone (A/B testing)."}),
             },
         }
 
@@ -204,7 +212,7 @@ class Krea2ASAGSettings:
               reference_conditioning=None, concept_conditioning=None, competition_basis="symmetric",
               concept_decomposition="inherit", concept_competition_basis="symmetric",
               concept_content_strength=1.0, concept_competition_strength=1.0, competition_anchor=0.75,
-              concept_competition_anchor=0.75):
+              concept_competition_anchor=0.75, anchored_fast_path="off"):
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         if not enabled:
@@ -222,6 +230,7 @@ class Krea2ASAGSettings:
             concept_content_strength=concept_content_strength,
             concept_competition_strength=concept_competition_strength,
             competition_anchor=competition_anchor, concept_competition_anchor=concept_competition_anchor,
+            anchored_fast_path=anchored_fast_path,
             text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
             text_residual_blocks=text_residual_blocks, sigma_schedule=sigma_schedule,
             refinement_strength_scale=refinement_strength_scale, block_selection=block_selection,
