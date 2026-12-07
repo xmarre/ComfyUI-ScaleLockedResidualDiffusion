@@ -605,6 +605,35 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
             effect = float((reference_out - native).abs().max())
             assert 0.0 < deviation <= 0.05 * scale and deviation < effect, (kwargs, deviation, effect, scale)
             results.setdefault("partitioned_int8_like_rel_max_dev", []).append(deviation / scale)
+        # Dual-stream hybrid versus single continuous stream with both arms on partitioned_int8 (the
+        # production route), with the exact and the quantizing INT8-like image-key kernels.
+        hybrid_common = dict(reference_mode="provided_conditioning", reference=provided, content_strength=0.0,
+                             competition_strength=1.0, normalization="correction_l2", correction_limit=1.0,
+                             projection_enabled=True, execution="partitioned_int8")
+        dual_int8 = dict(hybrid_common, strength=1.0, competition_basis="positive_anchored", concept=provided,
+                         concept_strength=1.0, concept_decomposition="independent",
+                         concept_competition_basis="symmetric", concept_content_strength=0.0,
+                         concept_competition_strength=1.0)
+        single_int8 = dict(hybrid_common, strength=2.0, competition_basis="continuous", competition_anchor=0.75)
+        exact_single, _ = run(settings_for(**dict(single_int8, execution="partitioned")))
+        for label, kernel in (("exact", ops.LSEKernel("spy_exact", spy)), ("int8_like", ops.LSEKernel("int8_like", int8_like))):
+            ops.int8_lse_kernel = lambda *a, k_=kernel, **kw: (k_, ())
+            out_a, owner_a = run(settings_for(**dual_int8))
+            out_b, owner_b = run(settings_for(**single_int8))
+            sa, sb = owner_a.stats, owner_b.stats
+            assert sa.executions == sb.executions == ("partitioned_int8",), (sa, sb)
+            assert sa.quantized_partition_calls == sb.quantized_partition_calls == blocks, (sa, sb)
+            assert (sa.reference_propagations, sb.reference_propagations) == (2 * blocks, blocks), (sa, sb)
+            assert (sa.reference_attention_calls, sb.reference_attention_calls) == (2 * blocks, blocks), (sa, sb)
+            assert (sa.partition_attention_calls, sb.partition_attention_calls) == (8 * blocks, 5 * blocks), (sa, sb)
+            scale = float(exact_single.abs().max())
+            diff = float((out_a - out_b).abs().max())
+            assert diff <= 5e-5 * scale, (label, diff, scale)
+            if label == "exact":
+                assert torch.equal(out_b, exact_single)
+            else:
+                assert float((out_b - exact_single).abs().max()) > 10 * diff, (label, diff)
+            results.setdefault("int8_dual_vs_single_max_abs", {})[label] = diff
         ops.int8_lse_kernel = lambda *a, **k: (None, ("stand-in: no LSE-capable Comfy Kitchen",))
         try:
             run(settings_for(execution="partitioned_int8", **int8_cases[0]))

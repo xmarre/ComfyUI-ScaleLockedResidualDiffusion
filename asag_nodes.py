@@ -183,13 +183,13 @@ class Krea2ASAGSettings:
                 "concept_competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
                     "tooltip": "concept_decomposition=independent only: weight of the concept contrast's "
                                "competition part. Both concept weights 1: the undecomposed concept contrast."}),
-                "competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.01,
+                "competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.0001,
                     "tooltip": "competition_basis=continuous only: the coefficient a of the competition feature "
                                "a T + (1 - a) R - I and of the content mass (1 - a) p + a q (an algebraic "
                                "coefficient, not a percentage of any visual effect). 0.5: symmetric; 1: "
                                "positive_anchored. Anchored strength u plus symmetric strength v on the same "
                                "reference equal strength u + v at a = (u + v / 2) / (u + v)."}),
-                "concept_competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.01,
+                "concept_competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.0001,
                     "tooltip": "concept_decomposition=independent and concept_competition_basis=continuous only: "
                                "the concept contrast's continuous coefficient a (see competition_anchor)."}),
             },

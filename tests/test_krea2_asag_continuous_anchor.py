@@ -454,7 +454,9 @@ def test_saved_33_slot_and_api_workflows_keep_their_configuration():
     assert schema["optional"]["competition_basis"][0] == ["symmetric", "positive_anchored", "continuous"]
     for name in ("competition_anchor", "concept_competition_anchor"):
         spec = schema["optional"][name][1]
-        assert (spec["default"], spec["min"], spec["max"], spec["step"]) == (0.75, 0.5, 1.0, 0.01)
+        assert (spec["default"], spec["min"], spec["max"], spec["step"]) == (0.75, 0.5, 1.0, 0.0001)
+        # The documented anchors (0.625, 0.6875, 0.8125, 0.875) are whole multiples of the step.
+        assert all(abs(round(v / spec["step"]) * spec["step"] - v) < 1e-12 for v in (0.625, 0.6875, 0.8125, 0.875))
     (inputs,) = [n["inputs"] for n in json.loads((ROOT / "workflows" / "krea2-asag.api.json").read_text()).values()
                  if n["class_type"] == "Krea2ASAGSettings"]
     production = dict(inputs, preset="advanced", reference_mode="provided_conditioning", strength=1.0,

@@ -1000,7 +1000,8 @@ initialized model:
   are bitwise the existing bases. The two-stream anchored-plus-symmetric
   configuration and the one-stream continuous configuration agree within
   FP32 rounding after projection and bound (L1 and L2 with clipping,
-  `legacy_nag`, none, block weights, sigma schedule), with half the
+  `legacy_nag`, none, block weights, sigma schedule; also with both on
+  `partitioned_int8` with exact and INT8-like stand-ins), with half the
   reference propagations and 5 instead of 8 partition calls per guided block.
 - Diagnostic populations, and unmeasured key-bias quantities.
 - Native Apply: patches added through `ModelPatcher` methods after Apply
