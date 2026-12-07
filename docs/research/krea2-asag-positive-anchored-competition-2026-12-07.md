@@ -426,7 +426,7 @@ content_a     = ((1-a)p + a q)(T-R)
 content_a + competition_a = B - B_R
 ```
 
-Here `a=0.5` is symmetric and `a=1` is positive-anchored. A convenient possible blend control is `h=2a-1` on [0,1], with the existing endpoints at 0 and 1 and the preferred hybrid at 0.5. This is a proposal, **not an implemented widget**. Preserve existing basis endpoints, default semantics, independent concept capability and the shared projection/bound. The exact equivalence requires equal reference states, the same positive/image partitions and common weighting. Identical prompt strings alone do not prove identical conditioning tensors or numerics. Different reference tensors must retain their independent streams. One-reference fusion is algebraically equivalent before the shared projection and bound, but FP32 operation ordering and kernel layout can introduce differences; do not require or claim bitwise equivalence without testing.
+Here `a=0.5` is symmetric and `a=1` is positive-anchored. A convenient possible blend control is `h=2a-1` on [0,1], with the existing endpoints at 0 and 1 and the preferred hybrid at 0.5. This was a proposal when these observations were recorded; it is now implemented as `competition_basis = continuous` with the coefficient `a` itself as `competition_anchor` (section 12). The `h` parameterization was not adopted. Preserve existing basis endpoints, default semantics, independent concept capability and the shared projection/bound. The exact equivalence requires equal reference states, the same positive/image partitions and common weighting. Identical prompt strings alone do not prove identical conditioning tensors or numerics. Different reference tensors must retain their independent streams. One-reference fusion is algebraically equivalent before the shared projection and bound, but FP32 operation ordering and kernel layout can introduce differences; do not require or claim bitwise equivalence without testing.
 
 At the current 280 guided blocks, two text references require 8 partitions per guided block (one image, one positive text and three per reference). One reference requires 5. The expected count is 1,400 instead of 2,240 (37.5% fewer partition calls), 280 instead of 560 reference propagations and reference attention calls, and unchanged 280 quadratic INT8 image partitions. This is a count prediction, not a 37.5% wall-time or memory saving. The reference stream, including its values, remains necessary for intermediate blends. The independent concept socket remains useful for genuinely different references. No new kernels or additional denoiser evaluations are implied.
 
@@ -437,4 +437,98 @@ At the current 280 guided blocks, two text references require 8 partitions per g
 3. **Separate mixture from magnitude if optimization is still needed.** At combined strength 2, compare anchored/symmetric strengths 1.25/0.75, 1/1 and 0.75/1.25. Adjust measured correction magnitude separately if clipping or different feature norms confound the comparison. Do not select a global optimum from a single prompt. Retain constant schedule; no repeated rise-schedule campaign is indicated by the current observations.
 4. **Revisit operating limits only with supporting evidence.** Higher planner resolution is not currently qualified; do not remove the existing conservative planner limit based on relative guided comparisons. A targeted 8- or 9-step planner comparison against the successful 10-step control could assess the new minimum viable evaluation count; keep 4/2 refinement and note that changing total steps also changes the native suffix. Final-resolution work is the current dominant measured stage, so reduced planner steps alone offer limited end-to-end benefit. Reconsider ModeExplorer only if ASAG leaves a concrete diversity deficit; qualify the combined intervention against ASAG alone before recommending it.
 
-**Status:** the preferred 1+1 hybrid is a qualitative production control with observed real-checkpoint INT8 execution, not a statistically established optimum. The existing operator, presets, sampler limits and companion routing are unchanged. Continuous anchoring, matched GPU performance/accuracy, native-relative duplication rates and reduced-step qualification remain open.
+**Status:** the preferred 1+1 hybrid is a qualitative production control with observed real-checkpoint INT8 execution, not a statistically established optimum. The existing operator, presets, sampler limits and companion routing are unchanged. Matched GPU performance/accuracy of continuous anchoring (implemented in section 12, not yet run on a GPU), native-relative duplication rates and reduced-step qualification remain open.
+
+## 12. Single-stream continuous competition anchoring
+
+### Operator
+
+`competition_basis = continuous` adds one coefficient `a` (`competition_anchor`, 0.50 to 1.00, default 0.75; `concept_competition_anchor` for an independent concept operator). For a text reference with positive and reference text masses `p` and `q`, image-key attention `I` and text-key attention `T` and `R`:
+
+```
+content_a     = ((1-a) p + a q) (T - R)
+competition_a = (p - q) (a T + (1-a) R - I)
+content_a + competition_a = p (T - I) - q (R - I) = B - B_R
+```
+
+Expanding: `(1-a)p(T-R) + aq(T-R) + (p-q)aT + (p-q)(1-a)R - (p-q)I`. The `T` terms are `(1-a)p + aq + ap - aq = p`, the `R` terms `-(1-a)p - aq + (1-a)p - (1-a)q = -q`, so the sum is `pT - qR - (p-q)I` for every `a`. The content mass moves complementarily to the competition direction: at `a = 0.5` it is the symmetric mean `(p+q)/2`, at `a = 1` the anchored `q`. Interpolating only the competition direction while keeping the symmetric content mass would break the identity by `(a - 1/2)(p-q)(T-R)` at neutral weights.
+
+Endpoints are canonicalized when the operator is resolved: `a = 0.5` is the `symmetric` basis and `a = 1` the `positive_anchored` basis, with their existing arithmetic, fast paths, the anchored no-reference-value optimization and partition planning. They are bitwise the existing bases. Neutral weights (1, 1) remain the undecomposed `B - B_R`, unaffected by `a`. An inherited concept contrast inherits the complete resolved global operator, including `a`; an independent one resolves its own.
+
+The order of operations is unchanged: per-reference contrasts, decomposition weights, strengths and schedule/stage/block weights, sum, one shared projection, one shared bound, injection. There is no per-component or per-reference normalization.
+
+### Mapping from the dual-stream hybrid
+
+For two competition-only references that see the **same** conditioning tensors, an anchored one with effective weight `u` and a symmetric one with effective weight `v`:
+
+```
+u (p-q)(T - I) + v (p-q)((T+R)/2 - I) = S (p-q)(a T + (1-a) R - I)
+S = u + v,    a = (u + v/2) / S
+```
+
+| Anchored : symmetric | `S` | `a` |
+|---|---:|---:|
+| 1 : 1 (section 11 production control) | 2 | 0.75 |
+| 1.25 : 0.75 | 2 | 0.8125 |
+| 0.75 : 1.25 | 2 | 0.6875 |
+| 1 : 0 | 1 | 1.0 (anchored) |
+| 0 : 1 | 1 | 0.5 (symmetric) |
+
+`a` is an algebraic coefficient, not a share of semantic influence.
+
+### Algebraic and bitwise equivalence
+
+The identity holds in exact arithmetic before projection and bound, and therefore also after them, because both configurations sum their contributions before the shared projection and bound. It is not bitwise: the two-stream path forms two weighted terms and adds them; the single stream forms `lerp(R, T, a) - I` once. The CPU smoke measures the two paths through the real transformer and Scale-Locked runtime with identical tensors: maximum absolute difference 2.0e-6 to 3.4e-6 at output scale about 8, after L2 with neutral and one-sided projection, active L2 and L1 clipping, `legacy_nag`, no bound, block multipliers and a linear-decay sigma schedule. Both match a dense FP64 block-by-block reference within the same tolerance, and the two FP64 dense evaluations agree to 1e-9 relative.
+
+The equivalence requires identical reference states. Both reference streams of the two-stream configuration, and the single stream, advance on exact partitions on every route, so with the same conditioning they carry the same `R` and `q` up to rounding. The positive stream is shared by both configurations. (On a rectangular quantized route the positive text rows use the block's own backend, so a reference identical to the positive prompt still diverges from it, sections 7 and 8; this concerns the positive-versus-reference contrast and is the same in both configurations.) Different reference prompts are not covered by the mapping and need separate streams (the independent concept socket remains for that). The implementation does not detect identical conditioning and does not merge streams automatically.
+
+An interior `a` needs `R`: the reference value rows are kept and the no-reference-value optimization of the anchored basis does not apply.
+
+### Workloads
+
+Per guided block, one image-key partition, one positive text partition and three partitions per text reference: 8 for two references, 5 for one. Verified call counts in the CPU smoke (3 blocks): 24 versus 15 partition calls, 6 versus 3 reference propagations. At the section 11 production control's 280 guided blocks the predicted counts are 1,400 instead of 2,240 partition calls, and 280 instead of 560 reference propagations and reference attention calls. The 280 quadratic INT8 image-key partitions are unchanged. These are call counts; the text partitions are small next to the image partition, so the wall-time and memory effect needs a GPU measurement and is not predicted here.
+
+No new kernels, host synchronizations or persistent full-size tensors are added. A dormant anchor (other basis, neutral weights, zero strength) adds no work.
+
+### Compatibility and limits
+
+- Additive: `symmetric`, `positive_anchored`, inherit/independent concept operators, NAG, `image_only`, projection, normalization and diagnostics are unchanged; saved 33-slot workflows load with anchor 0.75, which no existing basis reads.
+- Presets other than `matched_prompt` and `advanced` pin both anchors to 0.75 with symmetric bases; `matched_prompt` takes `competition_basis` and `competition_anchor` from the widgets.
+- Like every non-neutral decomposition it needs partition statistics (`partitioned`, `partitioned_int8`, `auto`); `backend`, `backend_key_bias` and Sol-Krea2 reject it before sampling.
+- Diagnostics report the symmetric and positive-anchored competition directions (comparison only) and the ranges of the image, positive and reference mixture coefficients `1 - p - s(p-q)`, `p + c m_a + s a (p-q)` and `-c m_a + s(1-a)(p-q)` (`m_a = (1-a)p + aq`; `c`, `s` effective content and competition coefficients). Diagnostics do not change outputs.
+- No CUDA was available for this work. All evidence above is CPU (exact kernels and INT8-like stand-ins); no image-quality, duplication or timing claim is made.
+
+### Proposed single-stream configuration (opt-in)
+
+Section 11's production control with the concept stream folded into the global one:
+
+```
+preset: advanced
+strength: 2.0
+reference_mode: provided_conditioning     # same conditioning as the control's reference
+normalization: correction_l2
+correction_limit: 1.0
+text_attention_gain: 1.0
+execution: partitioned_int8
+projection_enabled: true                  # neutral retentions (all 1.0)
+content_strength: 0.0
+competition_strength: 1.0
+competition_basis: continuous
+competition_anchor: 0.75
+concept_strength: 0.0
+concept_decomposition: inherit
+sigma_schedule: constant
+sigma_start: 1.0
+sigma_end: 0.5
+stage_scope: all
+block_selection: all
+diagnostics: false
+```
+
+It is not a default and replaces no preset.
+
+### GPU protocol
+
+1. **Equivalence and cost.** Arm A: section 11 control (strength 1 `positive_anchored` global + concept strength 1 independent `symmetric`, both competition-only, same conditioning on both sockets). Arm B: the configuration above. Identical seed, expanded conditioning, resolution ladder, sampler and stage settings, Kitchen INT8 route. Record the logged `reference_propagations`, `reference_attention_calls`, `partition_attention_calls` and `quantized_partition_calls` (expected ratio 5:8 for partitions per guided block, 1:2 for propagations), stage wall times and peak memory. Compare planner and final latents numerically (expected: small, FP-order differences that may grow through sampling; not bitwise) and images visually.
+2. **Anchor sweep at `S = 2`.** Arm B at anchors 0.625, 0.75 and 0.875 (dual-stream equivalents 0.5:1.5, 1:1, 1.5:0.5), plus the endpoints 0.5 and 1.0 as the existing symmetric-only and anchored-only arms, on the high-risk single-subject prompts of section 11. Record subject count at planner and final output, anatomy/action adherence, skin, lighting/color, background and artifacts. With `diagnostics` on in a separate targeted run, record weighted correction RMS, clip fraction and bound factor, since equal `S` is not equal correction magnitude after the bound.
+3. Keep Arm A as the control until Arm B is shown equivalent on real checkpoints.

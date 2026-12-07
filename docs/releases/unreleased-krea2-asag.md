@@ -24,6 +24,17 @@
     `q (T - R)` and competition `(p - q)(T - I)`, which sum to the same
     exact contrast. Its competition term contains no reference value output.
     The default `symmetric` basis is unchanged.
+  - Experimental `competition_basis = continuous` with `competition_anchor`
+    `a` (0.5 to 1, default 0.75; `concept_competition_anchor` for an
+    independent concept operator): content `((1-a)p + aq)(T - R)` and
+    competition `(p - q)(aT + (1-a)R - I)`, which sum to the same exact
+    contrast for every `a`. `a` = 0.5 and 1 run the existing `symmetric` and
+    `positive_anchored` arithmetic bitwise. One continuous reference at
+    strength `u + v` and anchor `(u + v/2)/(u + v)` equals, in exact
+    arithmetic, competition-only anchored (weight `u`) plus symmetric
+    (weight `v`) references on the same conditioning, with one reference
+    stream instead of two. The two anchor widgets follow the other operator
+    widgets; saved workflows load with 0.75, which no existing basis reads.
   - Independent concept operator (`concept_decomposition = independent`,
     `concept_competition_basis`, `concept_content_strength`,
     `concept_competition_strength`). The default `inherit` keeps the concept
@@ -36,7 +47,9 @@
   - Per-reference diagnostics: signed `p - q` statistics, component RMS,
     the other basis's competition direction for comparison, the weighted
     correction of each reference, their joint cosine and RMS ratio, and (for
-    anchored competition) the range of the extrapolated mixture coefficient.
+    anchored competition) the range of the extrapolated mixture coefficient;
+    for the continuous basis both endpoint directions and the ranges of the
+    image, positive and reference mixture coefficients.
     All are measured before projection and bound.
   - Parallel/orthogonal projection of the correction with separate weights
     for expansive and contractive parallel components

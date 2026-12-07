@@ -301,7 +301,11 @@ competition_basis = positive_anchored (experimental):
   content     = q (T - T_R)
   competition = (p - q) (T - I)
 
-A_pos - A_ref = content + competition      (exact, either basis)
+competition_basis = continuous (experimental), anchor a = competition_anchor in [0.5, 1]:
+  content     = ((1 - a) p + a q) (T - T_R)
+  competition = (p - q) (a T + (1 - a) T_R - I)
+
+A_pos - A_ref = content + competition      (exact, every basis and anchor)
 ```
 
 *Content* is what the image reads from the text at a fixed text mass;
@@ -328,18 +332,54 @@ everything earlier corrections changed. Its content term uses the reference
 mass `q` in place of the mean mass. The difference between the two
 competition terms is `(p - q)(T - T_R)/2`.
 
+**Continuous basis.** `continuous` interpolates between the two bases with
+the coefficient `a` (`competition_anchor`, 0.5 to 1). The competition
+direction `a T + (1 - a) T_R - I` moves from the symmetric midpoint (`a` =
+0.5) to the positive prompt's own text contribution (`a` = 1), and the
+content mass `(1 - a) p + a q` moves complementarily from `(p + q)/2` to `q`,
+so content plus competition stays exactly `A_pos - A_ref` for every `a`.
+Expanding the two terms shows the identity:
+`(1-a)p(T - T_R) + aq(T - T_R) + (p - q)(aT + (1-a)T_R) - (p - q)I
+= pT - qT_R - (p - q)I`.
+
+`a` = 0.5 and `a` = 1 are not reimplemented: they dispatch to the existing
+`symmetric` and `positive_anchored` arithmetic and produce bitwise the same
+outputs, diagnostics and kernel calls, including the anchored path that
+skips the reference value rows. An interior `a` needs `T_R` and keeps the
+reference value rows. The anchor is ignored with the other bases and when
+both weights are 1 (the undecomposed contrast).
+
+One continuous reference reproduces, in exact arithmetic, two references
+that see the same conditioning tensors with competition-only operators: a
+`positive_anchored` one with effective weight `u` and a `symmetric` one with
+effective weight `v` (strength x competition weight). Their summed
+competition is `S (p - q)(a T + (1 - a) T_R - I)` with `S = u + v` and
+`a = (u + v/2) / S`; for example `u = v = 1` is strength 2 at anchor 0.75.
+Because both two-stream terms are summed before the shared projection and
+bound, the bounded outputs agree as well. The two configurations are not
+bitwise identical (the floating-point operations differ), and the
+correspondence needs the same tensors in both streams; it does not hold for
+two different reference prompts. The single stream evaluates one reference
+instead of two: per guided block 5 partition attention calls instead of 8,
+and one reference propagation and reference attention call instead of two.
+
 With competition-only weights, the anchored correction at one attention call
 is an extrapolation of the positive mixture coefficient:
 `A_pos + s (p - q)(T - I) = I + (p + s (p - q))(T - I)` for an effective
 competition coefficient `s` (strength x weight x block x sigma x stage). The
 coefficient `p + s (p - q)` is not clamped to `[0, 1]`; the projection and
-the bound act on the correction afterwards, as for every contrast.
+the bound act on the correction afterwards, as for every contrast. For the
+continuous basis, `B` plus a correction with effective content and
+competition coefficients `c` and `s` is the mixture
+`(1 - p - s(p - q)) I + (p + c m_a + s a (p - q)) T + (-c m_a + s (1 - a)(p - q)) T_R`
+with `m_a = (1 - a) p + a q`; the three coefficients sum to 1 and none is
+clamped.
 
 **Concept operator.** With `concept_decomposition = inherit` (default) the
-concept contrast uses `competition_basis`, `content_strength` and
-`competition_strength`, as before. With `independent` it uses
-`concept_competition_basis`, `concept_content_strength` and
-`concept_competition_strength` instead, so the global and concept contrasts
+concept contrast uses `competition_basis`, `competition_anchor`,
+`content_strength` and `competition_strength`, as before. With `independent`
+it uses `concept_competition_basis`, `concept_competition_anchor`,
+`concept_content_strength` and `concept_competition_strength` instead, so the global and concept contrasts
 can use different operators (for example anchored competition against a
 zero reference and content against a concept prompt). Each contrast is
 weighted, then the two are summed and projected and bounded once, as before;
@@ -353,8 +393,8 @@ and `delta = lse_T - lse_R`, it is computed as
 which is the same quantity in exact arithmetic and has a few FP32 units of
 relative error.
 
-Anchored competition-only guidance does not read the reference's text-key
-value output: its text partition is still evaluated (for `q`), but the
+Anchored competition-only guidance (including `continuous` at anchor 1)
+does not read the reference's text-key value output: its text partition is still evaluated (for `q`), but the
 reference value rows are not copied to FP32 for the correction when
 diagnostics are off.
 
@@ -701,8 +741,10 @@ The resolved configuration is logged in full at the start of sampling.
 All presets except `matched_prompt` and `advanced` fix `content_strength` and
 `competition_strength` to 1 and the reference-operator fields to their
 defaults (`symmetric`, `inherit`, concept weights 1). `matched_prompt` takes
-`competition_basis`, `content_strength` and `competition_strength` from the
-widgets and fixes the concept operator fields (it has no concept contrast). Recommended `matched_prompt` start: `strength`
+`competition_basis`, `competition_anchor`, `content_strength` and
+`competition_strength` from the widgets and fixes the concept operator fields
+(it has no concept contrast). The other presets also fix both anchors to
+0.75, which has no effect with their `symmetric` bases. Recommended `matched_prompt` start: `strength`
 0.5, `correction_limit` 1, `stage_scope` planner_only, sigma 1.0 to 0.5,
 blocks `all`.
 
@@ -736,13 +778,15 @@ blocks `all`.
 
 | `reference_conditioning` | | CONDITIONING | Needed for `provided_conditioning`. |
 | `concept_conditioning` | | CONDITIONING | Needed for `concept_strength > 0`. |
-| `competition_basis` | symmetric | symmetric, positive_anchored | Decomposition basis of the global contrast (and of the concept contrast with `inherit`). See [Content and competition](#content-and-competition). |
+| `competition_basis` | symmetric | symmetric, positive_anchored, continuous | Decomposition basis of the global contrast (and of the concept contrast with `inherit`). See [Content and competition](#content-and-competition). |
 | `concept_decomposition` | inherit | inherit, independent | Whether the concept contrast uses the global operator or the `concept_*` fields. |
-| `concept_competition_basis` | symmetric | symmetric, positive_anchored | Concept basis (`independent` only). |
+| `concept_competition_basis` | symmetric | symmetric, positive_anchored, continuous | Concept basis (`independent` only). |
 | `concept_content_strength`, `concept_competition_strength` | 1.0 | 0–4 | Concept decomposition weights (`independent` only). |
+| `competition_anchor` | 0.75 | 0.5–1 | Anchor `a` of the `continuous` global basis (and of the concept contrast with `inherit`); ignored with other bases. |
+| `concept_competition_anchor` | 0.75 | 0.5–1 | Anchor of a `continuous` concept basis (`independent` only). |
 
 The widgets `expansive_retention` to `competition_strength` follow
-`diagnostics`, and `competition_basis` to `concept_competition_strength`
+`diagnostics`, and `competition_basis` to `concept_competition_anchor`
 follow the two conditioning sockets, so workflows saved without them keep
 their widget slots and load with the defaults above, which reproduce the
 earlier behavior exactly.
@@ -824,9 +868,10 @@ resolved operator and strength:
 | `contributions`, `mean_reference_tokens` | Blocks that evaluated the contrast; reference text tokens per contribution. |
 | `p_mean`, `q_mean`, `mass_difference_mean`, `mass_difference_rms`, `positive_fraction`, `negative_fraction`, `zero_fraction` | Signed `p - q` over (token, head) samples of partitioned contributions. |
 | `content_rms`, `competition_rms` | Unweighted components in the reference's basis (decomposed contributions). |
-| `<other basis>_competition_rms`, `competition_<other basis>_cosine` | The competition direction the other basis would have used, for comparison only; it is never applied. |
+| `<other basis>_competition_rms`, `competition_<other basis>_cosine` | The competition direction the other basis would have used, for comparison only; it is never applied. A `continuous` reference reports both the `symmetric` and the `positive_anchored` direction. |
 | `weighted_correction_rms(pre_projection,pre_bound)` | The reference's weighted contrast including strength and schedule weights, before the sum, projection and bound. |
 | `extrapolated_coefficient(...)_range`, `outside_unit_interval_fraction` | `positive_anchored` basis with a non-zero competition weight: range of `p + c (p - q)`, the coefficient of `T - I` in `B` plus the weighted competition term, with `c` = strength x competition weight x block x sigma x stage, and the fraction of (token, head) samples outside `[0, 1]`, before projection and bound. A weighted content term `q (T - R)` is added separately. |
+| `mixture_coefficients(...)`: `image_range`, `positive_range`, `reference_range`, `positive_outside_unit_interval_fraction` | `continuous` basis: ranges of the coefficients of `I`, `T` and `T_R` in `B` plus this reference's weighted correction (see [Content and competition](#content-and-competition)), with the content and competition coefficients including strength, block, sigma and stage weights, and the fraction of samples whose `T` coefficient is outside `[0, 1]`, before projection and bound. |
 
 With both references active, `joint_references(pre_projection,pre_bound)`
 reports their weighted RMS, `concept_to_global_rms_ratio` and
@@ -946,6 +991,17 @@ initialized model:
   `q`, `T` and `I` fixed; symmetric competition is not. The symmetric basis
   and the default reference-operator fields are bitwise identical to the
   previous release, through the sampler and the native Apply node.
+- The continuous basis against the same FP64 oracle at the endpoints and
+  interior anchors (0.625, 0.75, 0.875 and random) for neutral, zero,
+  content-only, competition-only and mixed weights, with a text-attention
+  gain other than 1, and through the dense FP64 transformer reference
+  (global, inherited and independent concept, mixed operators, projection,
+  every normalization, Scale-Locked sampler and native Apply). Its endpoints
+  are bitwise the existing bases. The two-stream anchored-plus-symmetric
+  configuration and the one-stream continuous configuration agree within
+  FP32 rounding after projection and bound (L1 and L2 with clipping,
+  `legacy_nag`, none, block weights, sigma schedule), with half the
+  reference propagations and 5 instead of 8 partition calls per guided block.
 - Diagnostic populations, and unmeasured key-bias quantities.
 - Native Apply: patches added through `ModelPatcher` methods after Apply
   (attention patch, input patch, replaced input patch, a second installation)
