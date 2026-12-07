@@ -70,10 +70,11 @@ def dense_reference(torch, inner, x, timesteps, positive, refs, cfg, weight=1.0)
     # Each text reference's decomposition, read from the raw fields (not the
     # production resolution): the concept inherits the global one unless
     # concept_decomposition is independent.
-    global_op = (cfg.competition_basis, cfg.content_strength, cfg.competition_strength)
+    global_op = (cfg.competition_basis, cfg.content_strength, cfg.competition_strength, cfg.competition_anchor)
     operators = {"global": global_op,
                  "concept": global_op if cfg.concept_decomposition == "inherit" else
-                 (cfg.concept_competition_basis, cfg.concept_content_strength, cfg.concept_competition_strength)}
+                 (cfg.concept_competition_basis, cfg.concept_content_strength, cfg.concept_competition_strength,
+                  cfg.concept_competition_anchor)}
 
     def bound(B, C):
         if cfg.projection_enabled:
@@ -130,10 +131,14 @@ def dense_reference(torch, inner, x, timesteps, positive, refs, cfg, weight=1.0)
             qr, kr, vr, gr = project(attn, (1 + prescale) * block.prenorm(rt) + preshift, rfreqs)
             keys, values = torch.cat((kr, ki), 2), torch.cat((vr, vi), 2)
             refs_out[kind] = heads_last(attend(qi, keys, values, text_bias(n)))
-            basis, content_w, competition_w = operators[kind]
+            basis, content_w, competition_w, a = operators[kind]
             if (content_w, competition_w) != (1.0, 1.0):
                 _, R_, mass_q = split(qi, kr, vr, ki, vi, log_gain)
-                if basis == "positive_anchored":
+                if basis == "continuous":
+                    # Generalized split: content mass (1-a)p + a q, competition feature aT + (1-a)R - I.
+                    content = ((1 - a) * mass_p + a * mass_q) * (T_ - R_)
+                    competition = (mass_p - mass_q) * (a * T_ + (1 - a) * R_ - I_)
+                elif basis == "positive_anchored":
                     content = mass_q * (T_ - R_)
                     competition = (mass_p - mass_q) * (T_ - I_)
                 else:
@@ -278,6 +283,34 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
             concept_strength=0.7, concept_decomposition="independent",
             concept_competition_basis="positive_anchored", concept_content_strength=0.0,
             concept_competition_strength=2.0, execution="auto", text_attention_gain=0.8),
+        # Continuous competition basis (interior anchors; the endpoints dispatch to the bases above).
+        "provided_continuous_single_stream_l2_projection": dict(
+            reference_mode="provided_conditioning", strength=2.0, reference=provided,
+            normalization="correction_l2", correction_limit=1.0, execution="partitioned",
+            projection_enabled=True, competition_basis="continuous", competition_anchor=0.75,
+            content_strength=0.0, competition_strength=1.0),
+        "zero_continuous_mixed_gain_one_sided_projection": dict(
+            reference_mode="zero_conditioning", strength=1.2, competition_basis="continuous",
+            competition_anchor=0.625, content_strength=0.5, competition_strength=1.5, text_attention_gain=1.3,
+            execution="partitioned", projection_enabled=True, parallel_retention=0.4, expansive_retention=1.5,
+            contractive_retention=0.3),
+        "zero_continuous_inherited_concept_l1": dict(
+            reference_mode="zero_conditioning", strength=0.9, competition_basis="continuous",
+            competition_anchor=0.875, content_strength=0.0, competition_strength=1.2, concept=concept,
+            concept_strength=0.6, concept_competition_basis="positive_anchored", concept_competition_anchor=0.6,
+            execution="partitioned", block_selection="0,2:0.5"),
+        "image_only_with_independent_continuous_concept_legacy": dict(
+            reference_mode="image_only", strength=0.7, concept=concept, concept_strength=0.9,
+            concept_decomposition="independent", concept_competition_basis="continuous",
+            concept_competition_anchor=0.7, concept_content_strength=0.3, concept_competition_strength=1.4,
+            normalization="legacy_nag", nag_tau=2.0, nag_alpha=0.5, execution="partitioned"),
+        "anchored_global_with_independent_continuous_concept_none": dict(
+            reference_mode="provided_conditioning", strength=1.0, reference=provided,
+            competition_basis="positive_anchored", content_strength=0.0, competition_strength=1.0,
+            concept=concept, concept_strength=0.5, concept_decomposition="independent",
+            concept_competition_basis="continuous", concept_competition_anchor=0.55,
+            concept_content_strength=0.0, concept_competition_strength=1.0, normalization="none",
+            execution="auto", text_attention_gain=0.8),
     }
     for name, kwargs in cases.items():
         settings = settings_for(**kwargs)
@@ -404,6 +437,88 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         assert "concept content/competition weights" in str(exc), exc
     else:
         raise AssertionError("backend execution accepted a decomposed concept contrast")
+    # (i) Continuous basis: endpoints run the existing bases bitwise (outputs, diagnostics, call counts).
+    for endpoint, basis in ((0.5, "symmetric"), (1.0, "positive_anchored")):
+        for weights in (dict(content_strength=0.0, competition_strength=1.0),
+                        dict(content_strength=0.6, competition_strength=1.4)):
+            common = dict(strength=1.0, execution="partitioned", diagnostics=True, concept=concept,
+                          concept_strength=0.5, concept_decomposition="independent",
+                          concept_content_strength=0.0, **provided_ref, **weights)
+            old_out, old_owner = run(settings_for(competition_basis=basis, concept_competition_basis=basis, **common))
+            new_out, new_owner = run(settings_for(competition_basis="continuous", competition_anchor=endpoint,
+                                                  concept_competition_basis="continuous",
+                                                  concept_competition_anchor=endpoint, **common))
+            assert torch.equal(old_out, new_out), (basis, weights)
+            assert torch.equal(old_owner.stats.diagnostics, new_owner.stats.diagnostics), (basis, weights)
+            assert old_owner.stats.partition_attention_calls == new_owner.stats.partition_attention_calls
+            assert new_owner.plan.global_operator.basis == basis and new_owner.plan.global_operator.anchor is None
+    # (j) Diagnostics never change continuous outputs; the report labels the generalized coefficients.
+    for name in ("provided_continuous_single_stream_l2_projection",
+                 "image_only_with_independent_continuous_concept_legacy"):
+        plain, _ = run(settings_for(**cases[name]))
+        traced, owner = run(settings_for(**dict(cases[name], diagnostics=True)))
+        assert torch.equal(plain, traced), name
+        report = owner.describe_diagnostics()
+        assert "basis=continuous" in report and "anchor=" in report, report
+        assert "mixture_coefficients(this_reference" in report and "extrapolated_coefficient" not in report, report
+        assert "symmetric_competition_rms" in report and "positive_anchored_competition_rms" in report, report
+        results.setdefault("continuous_diagnostics", []).append(report)
+    # (k) Dual-stream hybrid (the same conditioning as an anchored global reference plus an independent
+    # symmetric concept, competition-only, u = v = 1) versus one continuous reference at strength u + v = 2 and
+    # anchor (u + v/2)/(u + v) = 0.75, after the shared projection and bound. The two reference streams are
+    # identical tensors, so the summed corrections agree algebraically; the paths are not bitwise identical
+    # (different summation order), and the single stream halves the reference work.
+    hybrid_counts = {}
+    for label, extra in (("l2_projection", dict(normalization="correction_l2", correction_limit=1.0,
+                                                projection_enabled=True)),
+                         ("l2_clipped_one_sided", dict(normalization="correction_l2", correction_limit=0.05,
+                                                       projection_enabled=True, parallel_retention=0.5,
+                                                       expansive_retention=1.5, contractive_retention=0.3)),
+                         ("l1_blocks", dict(normalization="correction_l1", correction_limit=0.1,
+                                            block_selection="0,2:0.5")),
+                         ("legacy_nag", dict(normalization="legacy_nag", nag_tau=1.5, nag_alpha=0.5)),
+                         ("none", dict(normalization="none")),
+                         ("linear_decay_schedule", dict(normalization="correction_l2", correction_limit=0.1,
+                                                        sigma_schedule="linear_decay", sigma_start=0.9,
+                                                        sigma_end=0.5))):
+        arm_a = settings_for(reference_mode="provided_conditioning", reference=provided, strength=1.0,
+                             competition_basis="positive_anchored", content_strength=0.0, competition_strength=1.0,
+                             concept=provided, concept_strength=1.0, concept_decomposition="independent",
+                             concept_competition_basis="symmetric", concept_content_strength=0.0,
+                             concept_competition_strength=1.0, execution="partitioned", **extra)
+        arm_b = settings_for(reference_mode="provided_conditioning", reference=provided, strength=2.0,
+                             competition_basis="continuous", competition_anchor=0.75, content_strength=0.0,
+                             competition_strength=1.0, execution="partitioned", **extra)
+        out_a, owner_a = run(arm_a)
+        out_b, owner_b = run(arm_b)
+        refs = {"global": provided.expand(2, -1, -1)}
+        with torch.no_grad():
+            expected = dense_reference(torch, inner, x, timesteps, positive, refs, arm_b.asag,
+                                       weight=owner_b.stats.weight_max)
+            expected_a = dense_reference(torch, inner, x, timesteps, positive,
+                                         dict(refs, concept=provided.expand(2, -1, -1)), arm_a.asag,
+                                         weight=owner_a.stats.weight_max)
+        assert owner_a.stats.weight_max == owner_b.stats.weight_max
+        scale = float(expected.abs().max())
+        assert float((expected - expected_a).abs().max()) <= 1e-9 * scale, label  # FP64: algebraic identity
+        diff = float((out_a - out_b).abs().max())
+        assert diff <= 5e-5 * scale and float((out_b - expected).abs().max()) <= 5e-5 * scale, (label, diff)
+        assert float((out_b - native).abs().max()) > 1e-4 * scale, label
+        sa, sb = owner_a.stats, owner_b.stats
+        assert [k for k, _ in owner_a.references] == ["global", "concept"]
+        assert [k for k, _ in owner_b.references] == ["global"]
+        guided = sum(1 for v in parse(arm_b.asag.block_selection, blocks) if v > 0)
+        assert (sa.reference_propagations, sb.reference_propagations) == (2 * blocks, blocks), (sa, sb)
+        assert (sa.reference_attention_calls, sb.reference_attention_calls) == (2 * guided, guided), (sa, sb)
+        # Guided block: image + positive text + 3 per reference; unguided block: the 2 reference-row
+        # partitions that advance each stream.
+        partitions = [(2 + 3 * r) * guided + 2 * r * (blocks - guided) for r in (2, 1)]
+        assert [sa.partition_attention_calls, sb.partition_attention_calls] == partitions, (sa, sb)
+        hybrid_counts[label] = {"max_abs_dual_vs_single": diff, "output_scale": scale,
+                                "reference_propagations": (sa.reference_propagations, sb.reference_propagations),
+                                "partition_attention_calls": (sa.partition_attention_calls,
+                                                              sb.partition_attention_calls)}
+    results["dual_hybrid_vs_continuous"] = hybrid_counts
     results["reference_operator_equivalences"] = "ok"
 
     # Lazy zero reference (no positive at installation) equals the snapshotted one.
@@ -461,7 +576,17 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
                        content_strength=0.0, competition_basis="positive_anchored", concept=concept,
                        concept_strength=0.7, concept_decomposition="independent",
                        concept_competition_basis="symmetric", concept_content_strength=1.0,
-                       concept_competition_strength=0.0))
+                       concept_competition_strength=0.0),
+                  # Continuous basis: the single-stream production configuration, and an
+                  # anchored global with an independent continuous concept.
+                  dict(reference_mode="provided_conditioning", strength=2.0, reference=provided,
+                       normalization="correction_l2", projection_enabled=True, content_strength=0.0,
+                       competition_basis="continuous", competition_anchor=0.75),
+                  dict(reference_mode="zero_conditioning", strength=1.0, content_strength=0.0,
+                       competition_basis="positive_anchored", concept=concept, concept_strength=0.7,
+                       concept_decomposition="independent", concept_competition_basis="continuous",
+                       concept_competition_anchor=0.625, concept_content_strength=0.5,
+                       concept_competition_strength=1.5))
     original_int8_kernel = ops.int8_lse_kernel
     try:
         for kwargs in int8_cases:
@@ -631,6 +756,9 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
         "square_image_only": dict(reference_mode="image_only", strength=1.5, execution="auto"),
         "square_partitioned_gain": dict(reference_mode="zero_conditioning", strength=1.0, text_attention_gain=1.4,
                                         execution="auto"),
+        "square_continuous_auto": dict(reference_mode="provided_conditioning", strength=2.0, reference=provided,
+                                       content_strength=0.0, competition_basis="continuous",
+                                       competition_anchor=0.75, normalization="correction_l2", execution="auto"),
     }
     for name, kwargs in square_cases.items():
         log.clear()
@@ -642,6 +770,7 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
     # partition kernel, so the backend is never called with text queries only.
     assert route_results["square_partitioned_gain"]["execution"] == ("partitioned",)
     assert route_results["square_image_only"]["execution"] == ("backend",)
+    assert route_results["square_continuous_auto"]["execution"] == ("partitioned",)
     # Legacy NAG on a square-only route: both contexts are square.
     log.clear()
     legacy_options = {}
@@ -696,6 +825,17 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
     for q_len, k_len, img_slice, masked in log:
         if img_slice and img_slice[0] == 0:
             assert k_len == image_tokens, ("image-first context on an order-sensitive route", log)
+    # A continuous decomposition on the order-sensitive rectangular route (exact backend stand-in).
+    continuous_route = dict(reference_mode="zero_conditioning", strength=1.0, content_strength=0.3,
+                            competition_basis="continuous", competition_anchor=0.875, concept=concept,
+                            concept_strength=0.5, execution="auto")
+    log.clear()
+    out, owner = with_routes("comfy_kitchen_int8", kitchen_like, lambda: run(settings_for(**continuous_route)))
+    owner.verify()
+    assert owner.stats.executions == ("partitioned",), owner.stats.executions
+    route_results["order_sensitive_continuous"] = {"error": check_dense("order_sensitive_continuous",
+                                                                        continuous_route, out),
+                                                   "calls": len(log)}
     # Key-bias execution: matches the exact dense rebalanced operator.
     key_bias_cases = {
         "key_bias_image_only": dict(reference_mode="image_only", strength=1.0, text_attention_gain=1.6,
@@ -964,7 +1104,8 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         "contractive_retention", "content_strength", "competition_strength"], list(inputs["required"])
     assert list(inputs["optional"]) == ["reference_conditioning", "concept_conditioning", "competition_basis",
                                         "concept_decomposition", "concept_competition_basis",
-                                        "concept_content_strength", "concept_competition_strength"]
+                                        "concept_content_strength", "concept_competition_strength",
+                                        "competition_anchor", "concept_competition_anchor"]
     operator_kwargs = dict(preset="advanced", reference_mode="zero_conditioning", content_strength=0.0,
                            competition_strength=1.0, strength=1.0, stage_scope="all", sigma_end=0.0,
                            execution="partitioned")
@@ -1004,6 +1145,56 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
                                  4, 1.0, "euler", "simple", positive, negative, torch.zeros(1, 16, 12, 14),
                                  seed=1, disable_pbar=True)
     assert torch.isfinite(n1).all()
+    # Continuous basis through the Scale-Locked sampler and native Apply: endpoint 1.0 reproduces the
+    # anchored samples bitwise; an interior anchor is a distinct operator; diagnostics do not change samples.
+    endpoint, request, counts = sample(model, asag=build(**dict(anchored_cfg, competition_basis="continuous",
+                                                              competition_anchor=1.0)), **base_kwargs)
+    assert counts == base_counts
+    assert all(torch.equal(a["samples"], b["samples"]) for a, b in zip(endpoint, anchored))
+    assert all((o.plan.global_operator.basis, o.plan.global_operator.anchor) == ("positive_anchored", None)
+               for o in request.owners)
+    continuous_cfg = dict(operator_kwargs, reference_mode="provided_conditioning", reference_conditioning=concept_ref,
+                          strength=2.0, normalization="correction_l2", projection_enabled=True,
+                          competition_basis="continuous", competition_anchor=0.75)
+    single, request, counts = sample(model, asag=build(**continuous_cfg), **base_kwargs)
+    assert counts == base_counts
+    assert all((o.plan.global_operator.basis, o.plan.global_operator.content, o.plan.global_operator.competition,
+                o.plan.global_operator.anchor) == ("continuous", 0.0, 1.0, 0.75) for o in request.owners)
+    assert [k for k, _ in request.owners[0].references] == ["global"]
+    traced, request, _ = sample(model, asag=build(**continuous_cfg, diagnostics=True), **base_kwargs)
+    assert all(torch.equal(a["samples"], b["samples"]) for a, b in zip(single, traced))
+    report = request.owners[0].describe_diagnostics()
+    assert "global_reference[basis=continuous anchor=0.75 content=0 competition=1 strength=2]" in report, report
+    assert "mixture_coefficients(this_reference" in report, report
+    summary["continuous_diagnostics"] = report
+    native_continuous = apply_node.apply(model, build(**continuous_cfg))[0]
+    native_owner = native_continuous.model_options["transformer_options"][nag.OPTIONS_KEY]
+    assert native_owner.plan.global_operator.anchor == 0.75
+    continuous_logger = logging.getLogger(package_name + ".asag_nodes")
+    continuous_records, saved_level = [], continuous_logger.level
+
+    class _ContinuousCapture(logging.Handler):
+        def emit(self, record):
+            continuous_records.append(record.getMessage())
+
+    continuous_handler = _ContinuousCapture(level=logging.INFO)
+    continuous_logger.addHandler(continuous_handler)
+    continuous_logger.setLevel(logging.INFO)
+    try:
+        with torch.inference_mode():
+            n2 = comfy.sample.sample(native_continuous,
+                                     torch.randn(1, 16, 12, 14, generator=torch.Generator().manual_seed(3)),
+                                     4, 1.0, "euler", "simple", positive, negative, torch.zeros(1, 16, 12, 14),
+                                     seed=1, disable_pbar=True)
+    finally:
+        continuous_logger.removeHandler(continuous_handler)
+        continuous_logger.setLevel(saved_level)
+    assert torch.isfinite(n2).all() and not torch.equal(n1, n2)
+    (native_stats,) = [r for r in continuous_records if r.startswith("Krea 2 ASAG (native sampling)")]
+    native_blocks = len(base.diffusion_model.blocks)
+    # One reference stream: 4 forwards x blocks propagations, 5 partitions per guided block.
+    assert f"reference_propagations={4 * native_blocks} " in native_stats, native_stats
+    assert f"partition_attention_calls={5 * 4 * native_blocks} " in native_stats, native_stats
 
     # A failing evaluation leaves no ASAG state behind; the next run is clean and repeatable.
     original_forward = base.diffusion_model._forward
