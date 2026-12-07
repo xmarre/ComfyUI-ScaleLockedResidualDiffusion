@@ -847,12 +847,49 @@ DIAG_FIELDS = (
 ) + (
     # Joint population: elements where both references contribute (pre-projection, pre-bound).
     "joint_elements", "joint_global_sq", "joint_concept_sq", "joint_dot",
+) + tuple(
+    # continuous basis only (appended; the fields above keep their meaning):
+    # the alternate fields hold the symmetric direction, these the
+    # positive-anchored direction (diagnostic only), and the coefficient
+    # fields the positive coefficient of the mixture below.
+    prefix + name for prefix in ("global_ref_", "concept_ref_") for name in (
+        "anchored_competition_sq", "competition_anchored_dot",
+        # Fixed-input mixture of this reference alone, before projection and bound:
+        # B + correction = image_c I + positive_c T + reference_c R.
+        "image_coefficient_min", "image_coefficient_max",
+        "reference_coefficient_min", "reference_coefficient_max",
+    )
 )
 DIAG = {name: i for i, name in enumerate(DIAG_FIELDS)}
-_DIAG_MIN = tuple(DIAG[p + "coefficient_min"] for p in ("global_ref_", "concept_ref_"))
-_DIAG_MAX = tuple(DIAG[p + "coefficient_max"] for p in ("global_ref_", "concept_ref_"))
+_DIAG_MIN = tuple(DIAG[p + f] for p in ("global_ref_", "concept_ref_")
+                  for f in ("coefficient_min", "image_coefficient_min", "reference_coefficient_min"))
+_DIAG_MAX = tuple(DIAG[p + f] for p in ("global_ref_", "concept_ref_")
+                  for f in ("coefficient_max", "image_coefficient_max", "reference_coefficient_max"))
 
-COMPETITION_BASES = ("symmetric", "positive_anchored")
+# continuous: content ((1 - a) p + a q)(T - R), competition (p - q)(a T + (1 - a) R - I),
+# a in [0.5, 1]; a = 0.5 is symmetric and a = 1 positive_anchored (evaluated by those paths).
+COMPETITION_BASES = ("symmetric", "positive_anchored", "continuous")
+ANCHOR_RANGE = (0.5, 1.0)
+
+
+def resolve_basis(basis: str, anchor: Optional[float]):
+    """``(basis, anchor)`` with continuous endpoints mapped to the existing bases.
+
+    A continuous basis needs an anchor in ``ANCHOR_RANGE``; ``anchor`` is
+    None for the other bases (it is ignored there).
+    """
+    if basis not in COMPETITION_BASES:
+        raise ValueError(f"basis must be one of {', '.join(COMPETITION_BASES)}")
+    if basis != "continuous":
+        return basis, None
+    if (anchor is None or isinstance(anchor, bool) or not isinstance(anchor, (int, float))
+            or not ANCHOR_RANGE[0] <= anchor <= ANCHOR_RANGE[1]):
+        raise ValueError(f"continuous basis needs an anchor in [{ANCHOR_RANGE[0]:g}, {ANCHOR_RANGE[1]:g}]")
+    if anchor == ANCHOR_RANGE[0]:
+        return "symmetric", None
+    if anchor == ANCHOR_RANGE[1]:
+        return "positive_anchored", None
+    return "continuous", float(anchor)
 
 
 def new_diagnostics(device) -> torch.Tensor:
@@ -885,6 +922,37 @@ def diag_coefficient(diag: torch.Tensor, prefix: str, mass: torch.Tensor, differ
     diag[index] = torch.minimum(diag[index], a.amin().double())
     index = DIAG[prefix + "coefficient_max"]
     diag[index] = torch.maximum(diag[index], a.amax().double())
+
+
+def diag_mixture(diag: torch.Tensor, prefix: str, mass: torch.Tensor, ref_mass: torch.Tensor,
+                 difference: torch.Tensor, content: float, competition: float, anchor: float) -> None:
+    """Fixed-input mixture coefficients of one continuous-basis reference (diagnostics only).
+
+    With effective weights ``content`` and ``competition`` (strength x w x
+    decomposition weight) and ``m_a = (1 - a) p + a q``::
+
+        image     = 1 - p - competition (p - q)
+        positive  = p + content m_a + competition a (p - q)
+        reference = -content m_a + competition (1 - a)(p - q)
+
+    ``positive`` goes to the coefficient fields (``coefficient_outside``
+    counts it outside [0, 1]). Other references, the projection and the
+    bound are not included.
+    """
+    weighted = difference.mul(competition)
+    image = weighted.add(mass).neg_().add_(1.0)
+    content_part = mass.mul(1.0 - anchor).add_(ref_mass, alpha=anchor).mul_(content)
+    positive = weighted.mul(anchor).add_(mass).add_(content_part)
+    reference = weighted.mul_(1.0 - anchor).sub_(content_part)
+    del content_part
+    diag[DIAG[prefix + "coefficient_samples"]] += positive.numel()
+    diag[DIAG[prefix + "coefficient_outside"]] += ((positive < 0) | (positive > 1)).sum()
+    for name, value in (("coefficient", positive), ("image_coefficient", image),
+                        ("reference_coefficient", reference)):
+        index = DIAG[prefix + name + "_min"]
+        diag[index] = torch.minimum(diag[index], value.amin().double())
+        index = DIAG[prefix + name + "_max"]
+        diag[index] = torch.maximum(diag[index], value.amax().double())
 
 
 def diag_baseline(diag: torch.Tensor, base: torch.Tensor, tokens: Optional[int] = None) -> None:
@@ -1045,7 +1113,8 @@ def decomposed_contrast(image: torch.Tensor, text: torch.Tensor, mass: torch.Ten
                         content: float, competition: float,
                         diag: Optional[torch.Tensor] = None,
                         mass_difference: Optional[torch.Tensor] = None,
-                        basis: str = "symmetric", diag_prefix: Optional[str] = None) -> torch.Tensor:
+                        basis: str = "symmetric", diag_prefix: Optional[str] = None,
+                        anchor: Optional[float] = None) -> torch.Tensor:
     """Weighted decomposition of ``A_pos - A_ref`` per head in a chosen basis.
 
     With image-key attention ``I``, positive and reference text-key attention
@@ -1057,8 +1126,13 @@ def decomposed_contrast(image: torch.Tensor, text: torch.Tensor, mass: torch.Ten
                             competition = (p - q) ((T + R) / 2 - I)
         positive_anchored:  content     = q (T - R)
                             competition = (p - q) (T - I)
+        continuous (a):     content     = ((1 - a) p + a q) (T - R)
+                            competition = (p - q) (a T + (1 - a) R - I)
 
-        A_pos - A_ref = content + competition      (exact, either basis)
+        A_pos - A_ref = content + competition      (exact, every basis)
+
+    ``continuous`` needs ``anchor`` = a in [0.5, 1]; its endpoints run the
+    symmetric (a = 0.5) and positive-anchored (a = 1) arithmetic exactly.
 
     The positive-anchored competition term contains no reference value
     output ``R`` (it still depends on the reference through ``q``).
@@ -1074,8 +1148,10 @@ def decomposed_contrast(image: torch.Tensor, text: torch.Tensor, mass: torch.Ten
     reference's own fields (including the other basis's competition
     direction, diagnostics only) are accumulated.
     """
-    if basis not in COMPETITION_BASES:
-        raise ValueError(f"basis must be one of {', '.join(COMPETITION_BASES)}")
+    basis, anchor = resolve_basis(basis, anchor)
+    if basis == "continuous":
+        return _continuous_contrast(image, text, mass, ref_text, ref_mass, content, competition, diag,
+                                    mass_difference, diag_prefix, anchor)
     anchored = basis == "positive_anchored"
     difference = mass - ref_mass if mass_difference is None else mass_difference
 
@@ -1112,6 +1188,52 @@ def decomposed_contrast(image: torch.Tensor, text: torch.Tensor, mass: torch.Ten
             diag[DIAG[diag_prefix + "competition_alternate_dot"]] += (
                 (alternate * competition_term).sum(-1).double().sum())
             del alternate
+    if content != 1.0:
+        content_term.mul_(content)
+    return content_term.add_(competition_term, alpha=competition)
+
+
+def _continuous_contrast(image, text, mass, ref_text, ref_mass, content, competition, diag,
+                         mass_difference, diag_prefix, anchor):
+    """Interior continuous basis (0.5 < a < 1); see ``decomposed_contrast``.
+
+    The competition feature ``a T + (1 - a) R - I`` reads ``R``, so the
+    reference value output is required whenever this basis is evaluated.
+    """
+    difference = mass - ref_mass if mass_difference is None else mass_difference
+
+    def content_weight():
+        return mass.mul(1.0 - anchor).add_(ref_mass, alpha=anchor)
+
+    def competition_feature():
+        return torch.lerp(ref_text, text, anchor).sub_(image)
+
+    if diag is None:
+        if content == 0.0:
+            return competition_feature().mul_(difference).mul_(competition)
+        if competition == 0.0:
+            return (text - ref_text).mul_(content_weight()).mul_(content)
+    content_term = (text - ref_text).mul_(content_weight())
+    competition_term = competition_feature().mul_(difference)
+    if diag is not None:
+        content_sq, competition_sq = sq_sum(content_term), sq_sum(competition_term)
+        diag[DIAG["content_sq"]] += content_sq
+        diag[DIAG["competition_sq"]] += competition_sq
+        diag[DIAG["content_competition"]] += (content_term * competition_term).sum(-1).double().sum()
+        diag[DIAG["decomposed_samples"]] += content_term.numel()
+        if diag_prefix is not None:
+            diag[DIAG[diag_prefix + "decomposed_elements"]] += content_term.numel()
+            diag[DIAG[diag_prefix + "content_sq"]] += content_sq
+            diag[DIAG[diag_prefix + "competition_sq"]] += competition_sq
+            # Diagnostic-only directions, one at a time: symmetric, then positive-anchored.
+            for field, dot, make in (
+                    ("alternate_competition_sq", "competition_alternate_dot",
+                     lambda: text.add(ref_text).mul_(0.5).sub_(image)),
+                    ("anchored_competition_sq", "competition_anchored_dot", lambda: text - image)):
+                other = make().mul_(difference)
+                diag[DIAG[diag_prefix + field]] += sq_sum(other)
+                diag[DIAG[diag_prefix + dot]] += (other * competition_term).sum(-1).double().sum()
+                del other
     if content != 1.0:
         content_term.mul_(content)
     return content_term.add_(competition_term, alpha=competition)

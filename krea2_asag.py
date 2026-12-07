@@ -17,7 +17,7 @@ Operator, per guided block and image token (features = all heads)::
     D_x      = B - R_x, or for a text-bearing reference with non-neutral
                content/competition weights of that reference's operator
                content_weight * content + competition_weight * competition
-               in its basis (symmetric or positive_anchored; see
+               in its basis (symmetric, positive_anchored or continuous; see
                krea2_guidance_ops.decomposed_contrast). The concept
                reference inherits the global operator or has its own.
     C        = w * (strength * D_g + concept_strength * D_c)
@@ -80,13 +80,15 @@ RANGES = {
     "content_strength": (0.0, 4.0), "competition_strength": (0.0, 4.0), "concept_strength": (0.0, 30.0),
     "text_residual_strength": (0.0, 1.0), "refinement_strength_scale": (0.0, 4.0),
     "concept_content_strength": (0.0, 4.0), "concept_competition_strength": (0.0, 4.0),
+    "competition_anchor": ops.ANCHOR_RANGE, "concept_competition_anchor": ops.ANCHOR_RANGE,
 }
 
 # Defaults of the reference-operator fields: the symmetric basis, and a
 # concept contrast that inherits the global operator.
 _DEFAULT_REFERENCE_OPERATORS = dict(competition_basis="symmetric", concept_decomposition="inherit",
                                     concept_competition_basis="symmetric", concept_content_strength=1.0,
-                                    concept_competition_strength=1.0)
+                                    concept_competition_strength=1.0, competition_anchor=0.75,
+                                    concept_competition_anchor=0.75)
 _NEUTRAL_DECOMPOSITION = dict(content_strength=1.0, competition_strength=1.0, **_DEFAULT_REFERENCE_OPERATORS)
 
 # Fields each preset fixes. Every other field comes from the node widgets.
@@ -110,7 +112,7 @@ PRESET_FIELDS = {
                            text_attention_gain=1.0, projection_enabled=False, concept_strength=0.0,
                            text_residual_strength=0.0, concept_decomposition="inherit",
                            concept_competition_basis="symmetric", concept_content_strength=1.0,
-                           concept_competition_strength=1.0),
+                           concept_competition_strength=1.0, concept_competition_anchor=0.75),
     "advanced": {},
 }
 
@@ -124,11 +126,23 @@ class ReferenceOperator:
     """Decomposition of one text-reference contrast: basis and weights.
 
     Neutral weights (1, 1) are the undecomposed contrast ``B - B_R`` in
-    either basis; it is evaluated without the decomposition.
+    every basis; it is evaluated without the decomposition. ``anchor`` is the
+    continuous-basis coefficient a (None for the other bases); a continuous
+    operator at a = 0.5 or 1 is resolved to the symmetric or
+    positive-anchored basis (``resolve``), so it runs that basis's arithmetic.
     """
     basis: str
     content: float
     competition: float
+    anchor: Optional[float] = None
+
+    @classmethod
+    def resolve(cls, basis: str, anchor: float, content: float, competition: float) -> "ReferenceOperator":
+        try:
+            basis, anchor = ops.resolve_basis(basis, anchor)
+        except ValueError as exc:
+            raise ASAGUnsupported(str(exc)) from None
+        return cls(basis, content, competition, anchor)
 
     @property
     def neutral(self) -> bool:
@@ -144,7 +158,8 @@ class ReferenceOperator:
         return 1.0 if self.neutral else max(self.content, self.competition)
 
     def describe(self) -> str:
-        return f"basis={self.basis} content={self.content:g} competition={self.competition:g}"
+        anchor = "" if self.anchor is None else f" anchor={self.anchor:g}"
+        return f"basis={self.basis}{anchor} content={self.content:g} competition={self.competition:g}"
 
 
 def _finite(value, name, lo=None, hi=None):
@@ -180,6 +195,9 @@ class ASAGConfig:
     concept_competition_basis: str = "symmetric"
     concept_content_strength: float = 1.0
     concept_competition_strength: float = 1.0
+    # Continuous-basis coefficients a (used only with basis "continuous").
+    competition_anchor: float = 0.75
+    concept_competition_anchor: float = 0.75
     text_residual_strength: float = 0.0
     text_residual_blocks: str = "all"
     sigma_schedule: str = "constant"
@@ -278,14 +296,15 @@ class ASAGConfig:
     @property
     def global_operator(self) -> ReferenceOperator:
         """Decomposition of a text global reference (unused by image_only)."""
-        return ReferenceOperator(self.competition_basis, self.content_strength, self.competition_strength)
+        return ReferenceOperator.resolve(self.competition_basis, self.competition_anchor, self.content_strength,
+                                         self.competition_strength)
 
     @property
     def concept_operator(self) -> ReferenceOperator:
         if self.concept_inherits:
             return self.global_operator
-        return ReferenceOperator(self.concept_competition_basis, self.concept_content_strength,
-                                 self.concept_competition_strength)
+        return ReferenceOperator.resolve(self.concept_competition_basis, self.concept_competition_anchor,
+                                         self.concept_content_strength, self.concept_competition_strength)
 
     @property
     def decomposes(self) -> bool:
@@ -438,13 +457,17 @@ class ASAGConfig:
                          f"expansive={self.expansive_retention:g}, contractive={self.contractive_retention:g})")
         if self.decomposes or self.competition_basis != "symmetric":
             parts.append(f"content_strength={self.content_strength:g} competition_strength={self.competition_strength:g}"
-                         f" competition_basis={self.competition_basis}")
+                         f" competition_basis={self.competition_basis}"
+                         + (f" competition_anchor={self.competition_anchor:g}"
+                            if self.competition_basis == "continuous" else ""))
         if self.concept_strength:
             parts.append(f"concept_strength={self.concept_strength:g}")
             if not self.concept_inherits:
                 parts.append(f"concept_decomposition=independent "
                              f"concept_competition_basis={self.concept_competition_basis} "
-                             f"concept_content_strength={self.concept_content_strength:g} "
+                             + (f"concept_competition_anchor={self.concept_competition_anchor:g} "
+                                if self.concept_competition_basis == "continuous" else "")
+                             + f"concept_content_strength={self.concept_content_strength:g} "
                              f"concept_competition_strength={self.concept_competition_strength:g}")
         if self.text_residual_strength:
             parts.append(f"text_residual_strength={self.text_residual_strength:g} "

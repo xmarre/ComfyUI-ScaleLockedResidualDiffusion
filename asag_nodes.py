@@ -165,8 +165,10 @@ class Krea2ASAGSettings:
                                "content ((p + q) / 2) (T - R), competition (p - q) ((T + R) / 2 - I); competition "
                                "contains the reference value output R. positive_anchored (experimental): content "
                                "q (T - R), competition (p - q) (T - I); competition has no reference value term "
-                               "(the reference still sets q and its text stream). Both weights 1: identical "
-                               "undecomposed contrast."}),
+                               "(the reference still sets q and its text stream). continuous (experimental): "
+                               "content ((1 - a) p + a q) (T - R), competition (p - q) (a T + (1 - a) R - I) with "
+                               "a = competition_anchor; a = 0.5 is symmetric and a = 1 positive_anchored. Both "
+                               "weights 1: identical undecomposed contrast."}),
                 "concept_decomposition": (list(krea2_asag.CONCEPT_DECOMPOSITIONS), {"default": "inherit",
                     "tooltip": "inherit: the concept contrast uses competition_basis, content_strength and "
                                "competition_strength (previous behavior). independent: it uses the concept_* "
@@ -181,6 +183,15 @@ class Krea2ASAGSettings:
                 "concept_competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
                     "tooltip": "concept_decomposition=independent only: weight of the concept contrast's "
                                "competition part. Both concept weights 1: the undecomposed concept contrast."}),
+                "competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.01,
+                    "tooltip": "competition_basis=continuous only: the coefficient a of the competition feature "
+                               "a T + (1 - a) R - I and of the content mass (1 - a) p + a q (an algebraic "
+                               "coefficient, not a percentage of any visual effect). 0.5: symmetric; 1: "
+                               "positive_anchored. Anchored strength u plus symmetric strength v on the same "
+                               "reference equal strength u + v at a = (u + v / 2) / (u + v)."}),
+                "concept_competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.01,
+                    "tooltip": "concept_decomposition=independent and concept_competition_basis=continuous only: "
+                               "the concept contrast's continuous coefficient a (see competition_anchor)."}),
             },
         }
 
@@ -192,7 +203,8 @@ class Krea2ASAGSettings:
               contractive_retention=1.0, content_strength=1.0, competition_strength=1.0,
               reference_conditioning=None, concept_conditioning=None, competition_basis="symmetric",
               concept_decomposition="inherit", concept_competition_basis="symmetric",
-              concept_content_strength=1.0, concept_competition_strength=1.0):
+              concept_content_strength=1.0, concept_competition_strength=1.0, competition_anchor=0.75,
+              concept_competition_anchor=0.75):
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         if not enabled:
@@ -209,6 +221,7 @@ class Krea2ASAGSettings:
             concept_competition_basis=concept_competition_basis,
             concept_content_strength=concept_content_strength,
             concept_competition_strength=concept_competition_strength,
+            competition_anchor=competition_anchor, concept_competition_anchor=concept_competition_anchor,
             text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
             text_residual_blocks=text_residual_blocks, sigma_schedule=sigma_schedule,
             refinement_strength_scale=refinement_strength_scale, block_selection=block_selection,

@@ -1201,15 +1201,30 @@ def _reference_diagnostics(cfg, kind, d, rms) -> Optional[str]:
         alternate = get("alternate_competition_sq")
         denom = math.sqrt(max(competition, 0.0) * max(alternate, 0.0))
         cosine = f"{get('competition_alternate_dot') / denom:.4g}" if denom > 0 else "undefined(zero_norm)"
-        other = "symmetric" if basis == "positive_anchored" else "positive_anchored"
+        other = "symmetric" if basis in ("positive_anchored", "continuous") else "positive_anchored"
         items.append(f"content_rms={rms(prefix + 'content_sq', prefix + 'decomposed_elements')} "
                      f"competition_rms={rms(prefix + 'competition_sq', prefix + 'decomposed_elements')} "
                      f"{other}_competition_rms={rms(prefix + 'alternate_competition_sq', prefix + 'decomposed_elements')} "
                      f"competition_{other}_cosine={cosine}")
+        if basis == "continuous":
+            anchored = get("anchored_competition_sq")
+            denom = math.sqrt(max(competition, 0.0) * max(anchored, 0.0))
+            cosine = f"{get('competition_anchored_dot') / denom:.4g}" if denom > 0 else "undefined(zero_norm)"
+            items.append(f"positive_anchored_competition_rms="
+                         f"{rms(prefix + 'anchored_competition_sq', prefix + 'decomposed_elements')} "
+                         f"competition_positive_anchored_cosine={cosine}")
     if get("weighted_elements") > 0:
         items.append(f"weighted_correction_rms(pre_projection,pre_bound)="
                      f"{rms(prefix + 'weighted_sq', prefix + 'weighted_elements')}")
-    if get("coefficient_samples") > 0:
+    if get("coefficient_samples") > 0 and basis == "continuous":
+        items.append(f"mixture_coefficients(this_reference,fixed_input,pre_projection,pre_bound): "
+                     f"image_range=[{get('image_coefficient_min'):.4g}, {get('image_coefficient_max'):.4g}] "
+                     f"positive_range=[{get('coefficient_min'):.4g}, {get('coefficient_max'):.4g}] "
+                     f"reference_range=[{get('reference_coefficient_min'):.4g}, "
+                     f"{get('reference_coefficient_max'):.4g}] "
+                     f"positive_outside_unit_interval_fraction="
+                     f"{get('coefficient_outside') / get('coefficient_samples'):.4g}")
+    elif get("coefficient_samples") > 0:
         items.append(f"extrapolated_coefficient(p+c(p-q),pre_projection,pre_bound)_range="
                      f"[{get('coefficient_min'):.4g}, {get('coefficient_max'):.4g}] "
                      f"outside_unit_interval_fraction="
@@ -1849,7 +1864,7 @@ class _AttentionOverride:
                         raw = _heads_last(base - reference) if diag is not None else None
                         term = _heads_last(ops.decomposed_contrast(
                             img_c, txt_c, mass, ref_c, ref_mass, operator.content, operator.competition, diag,
-                            mass_difference=difference, basis=operator.basis,
+                            mass_difference=difference, basis=operator.basis, anchor=operator.anchor,
                             diag_prefix=None if diag is None else _DIAG_PREFIX[kind]))
                     else:
                         raw = term = _heads_last(base - reference)
@@ -1860,6 +1875,9 @@ class _AttentionOverride:
                         if (operator is not None and operator.basis == "positive_anchored"
                                 and operator.competition != 0.0):
                             ops.diag_coefficient(diag, prefix, mass, difference, coef * operator.competition)
+                        elif operator is not None and operator.basis == "continuous":
+                            ops.diag_mixture(diag, prefix, mass, ref_mass, difference, coef * operator.content,
+                                             coef * operator.competition, operator.anchor)
                     reference = raw = difference = None
                     del ref_c, ref_mass
                 term.mul_(coef)
