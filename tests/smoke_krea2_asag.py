@@ -909,6 +909,60 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     assert request.owners[0].describe_diagnostics() is not None
     summary["concept_diagnostics"] = request.owners[0].describe_diagnostics()
 
+    # Appended reference-operator widgets: the required widget order is the
+    # saved order (new controls are optional and follow the two sockets), and
+    # their defaults reproduce the earlier node output bitwise.
+    inputs = settings_node.INPUT_TYPES()
+    assert list(inputs["required"]) == [
+        "preset", "enabled", "strength", "reference_mode", "normalization", "correction_limit", "nag_tau",
+        "nag_alpha", "text_attention_gain", "execution", "projection_enabled", "orthogonal_retention",
+        "parallel_retention", "concept_strength", "text_residual_enabled", "text_residual_strength",
+        "text_residual_blocks", "sigma_start", "sigma_end", "sigma_schedule", "stage_scope",
+        "refinement_strength_scale", "block_selection", "diagnostics", "expansive_retention",
+        "contractive_retention", "content_strength", "competition_strength"], list(inputs["required"])
+    assert list(inputs["optional"]) == ["reference_conditioning", "concept_conditioning", "competition_basis",
+                                        "concept_decomposition", "concept_competition_basis",
+                                        "concept_content_strength", "concept_competition_strength"]
+    operator_kwargs = dict(preset="advanced", reference_mode="zero_conditioning", content_strength=0.0,
+                           competition_strength=1.0, strength=1.0, stage_scope="all", sigma_end=0.0,
+                           execution="partitioned")
+    implicit, _, _ = sample(model, asag=build(**operator_kwargs), **base_kwargs)
+    explicit, _, _ = sample(model, asag=build(**operator_kwargs, competition_basis="symmetric",
+                                              concept_decomposition="inherit",
+                                              concept_competition_basis="symmetric",
+                                              concept_content_strength=1.0,
+                                              concept_competition_strength=1.0), **base_kwargs)
+    assert all(torch.equal(a["samples"], b["samples"]) for a, b in zip(implicit, explicit))
+    anchored_cfg = dict(operator_kwargs, competition_basis="positive_anchored")
+    anchored, request, counts = sample(model, asag=build(**anchored_cfg), **base_kwargs)
+    assert counts == base_counts
+    assert all(o.plan.global_operator.basis == "positive_anchored" for o in request.owners)
+    assert not torch.equal(anchored[1]["samples"], implicit[1]["samples"])
+    assert all(torch.isfinite(r["samples"]).all() for r in anchored)
+    concept_ref = [[torch.randn(1, 4, 32, generator=g), {}]]
+    independent = build(**anchored_cfg, concept_strength=1.0, concept_conditioning=concept_ref,
+                        concept_decomposition="independent", concept_competition_basis="symmetric",
+                        concept_content_strength=1.0, concept_competition_strength=0.0, diagnostics=True)
+    result, request, counts = sample(model, asag=independent, **base_kwargs)
+    assert counts == base_counts
+    owner0 = request.owners[0]
+    assert owner0.plan.global_operator.basis == "positive_anchored"
+    assert (owner0.plan.concept_operator.content, owner0.plan.concept_operator.competition) == (1.0, 0.0)
+    report = owner0.describe_diagnostics()
+    assert "global_reference[basis=positive_anchored" in report and "concept_reference[independent basis=symmetric" in report, report
+    assert "extrapolated_coefficient" in report and "joint_references(pre_projection,pre_bound)" in report, report
+    assert all(torch.isfinite(r["samples"]).all() for r in result)
+    summary["independent_concept_diagnostics"] = report
+    import comfy.sample
+    native_anchored = apply_node.apply(model, independent)[0]
+    native_owner = native_anchored.model_options["transformer_options"][nag.OPTIONS_KEY]
+    assert native_owner.plan.concept_operator.basis == "symmetric"
+    with torch.inference_mode():
+        n1 = comfy.sample.sample(native_anchored, torch.randn(1, 16, 12, 14, generator=torch.Generator().manual_seed(3)),
+                                 4, 1.0, "euler", "simple", positive, negative, torch.zeros(1, 16, 12, 14),
+                                 seed=1, disable_pbar=True)
+    assert torch.isfinite(n1).all()
+
     # A failing evaluation leaves no ASAG state behind; the next run is clean and repeatable.
     original_forward = base.diffusion_model._forward
     state = {"n": 0}
