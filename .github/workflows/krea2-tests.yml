@@ -33,6 +33,7 @@ on:
       - "tests/test_krea2_asag_math.py"
       - "tests/test_krea2_asag_operators.py"
       - "tests/test_krea2_asag_int8.py"
+      - "tests/test_krea2_asag_reference_operators.py"
       - "tests/smoke_krea2_asag.py"
       - "tests/smoke_krea2_highres_sampler.py"
       - "tests/smoke_krea2_restart_noise.py"
@@ -71,6 +72,7 @@ on:
       - "tests/test_krea2_asag_math.py"
       - "tests/test_krea2_asag_operators.py"
       - "tests/test_krea2_asag_int8.py"
+      - "tests/test_krea2_asag_reference_operators.py"
       - "tests/smoke_krea2_asag.py"
       - "tests/smoke_krea2_highres_sampler.py"
       - "tests/smoke_krea2_restart_noise.py"
@@ -95,7 +97,7 @@ jobs:
         run: python -m py_compile krea2_nag.py krea2_asag.py krea2_guidance_ops.py asag_nodes.py auto_refinement.py krea2_flow.py spectral_progressive.py nodes.py slrd_runtime.py slrd_core.py resolution.py diagnostic_load.py latent_upscale.py
       - name: Validate nested-noise coupling
         working-directory: tests
-        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py
+        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py
 
   native-krea2-cpu:
     runs-on: ubuntu-latest
