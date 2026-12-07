@@ -141,12 +141,14 @@ class Krea2ASAGSettings:
                                "parallel_retention."}),
                 "content_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
                     "tooltip": "Weight of the content part of the global text-reference contrast (what the image "
-                               "reads from text at a fixed text mass): m (T - R), m = (p + q) / 2, in the symmetric "
+                               "reads from text at a fixed text mass; also the concept contrast with "
+                               "concept_decomposition=inherit): m (T - R), m = (p + q) / 2, in the symmetric "
                                "basis; q (T - R) in the positive_anchored basis. Not 1: partitioned execution; "
                                "image_only references are not decomposed."}),
                 "competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
                     "tooltip": "Weight of the competition part of the global text-reference contrast (how much "
-                               "more the image attends to text): (p - q) ((T + R) / 2 - I) in the symmetric basis; "
+                               "more the image attends to text; also the concept contrast with "
+                               "concept_decomposition=inherit): (p - q) ((T + R) / 2 - I) in the symmetric basis; "
                                "(p - q) (T - I) in the positive_anchored basis. Both 1: the undecomposed contrast, "
                                "exactly, in either basis."}),
             },
@@ -174,7 +176,8 @@ class Krea2ASAGSettings:
                                "contrast (see competition_basis)."}),
                 "concept_content_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
                     "tooltip": "concept_decomposition=independent only: weight of the concept contrast's content "
-                               "part. Not 1 (with concept_competition_strength): partitioned execution."}),
+                               "part, in concept_competition_basis. Concept weights other than (1, 1) need partitioned "
+                               "execution."}),
                 "concept_competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
                     "tooltip": "concept_decomposition=independent only: weight of the concept contrast's "
                                "competition part. Both concept weights 1: the undecomposed concept contrast."}),

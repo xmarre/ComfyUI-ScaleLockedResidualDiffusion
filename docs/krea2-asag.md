@@ -84,7 +84,8 @@ R_c = concept reference attention (optional)
 
 D(R) = B - R                                   (image_only references)
 D(R) = content_strength * content + competition_strength * competition
-                                               (text references; = B - R at 1/1)
+                                               (text references, in the reference's
+                                                competition basis; = B - R at 1/1)
 C   = w * (strength * D(R_g) + concept_strength * D(R_c))
 C   = orthogonal_retention * C_perp + parallel_retention * s(k) * C_par   (optional)
 out = B + bound(C)
@@ -127,7 +128,9 @@ Exact identities, all tested:
 - All four retentions 1 leave the correction unchanged (the projection is
   neutral even when enabled).
 - `content_strength = competition_strength = 1` is the undecomposed contrast,
-  exactly (the decomposition is not evaluated).
+  exactly (the decomposition is not evaluated), in either competition basis.
+- `concept_decomposition = independent` with concept fields equal to the
+  global operator reproduces `inherit` bit for bit.
 - `text_attention_gain = 1` leaves the baseline equal to native attention.
 - A sigma weight or stage multiplier of 0 leaves the block unguided. A
   `block_selection` multiplier of 0 removes the block's correction and
@@ -144,7 +147,9 @@ override, no appended reference rows, no checks that only guided runs need.
 Reference text streams are appended only when some block of the stage uses
 them. Partition statistics are required only by active consumers: blocks that
 rebalance (unless through `backend_key_bias`) and blocks whose text-reference
-contrast is decomposed with non-neutral content/competition weights. Dormant
+contrast is decomposed with non-neutral content/competition weights, per
+reference (a decomposed concept with an undecomposed global contrast, or the
+reverse, still evaluates one image-key partition per block, shared). Dormant
 settings (for example decomposition weights on a contrast that is zero, on an
 `image_only` contrast, or on blocks whose multiplier is 0) never require
 partitions, kernel qualification or a change of backend. A stage that changes
@@ -153,7 +158,9 @@ no image rows (text residual only) uses backend execution whatever
 sampling as they are applied: strength (or `concept_strength`) x block
 multiplier x stage multiplier at most 1000, where text-reference contrasts
 (including the concept) also include the larger content/competition weight
-when the contrast is decomposed, and an `image_only` contrast does not;
+of their own operator when the contrast is decomposed (the concept's own
+weights with `concept_decomposition = independent`), and an `image_only`
+contrast does not;
 `|log g|` x block x stage at most 30; text residual coefficient at most 10;
 block multipliers 0–10. The error names the block and factors.
 
@@ -276,20 +283,56 @@ For a text reference `R` (zero, provided or concept), with image-key attention
 
 ```
 A_pos = I + p (T - I),       A_ref = I + q (T_R - I)
-content     = m (T - T_R),                 m = (p + q) / 2
-competition = (p - q) ((T + T_R) / 2 - I)
-A_pos - A_ref = content + competition      (exact)
+
+competition_basis = symmetric (default):
+  content     = m (T - T_R),                 m = (p + q) / 2
+  competition = (p - q) ((T + T_R) / 2 - I)
+
+competition_basis = positive_anchored (experimental):
+  content     = q (T - T_R)
+  competition = (p - q) (T - I)
+
+A_pos - A_ref = content + competition      (exact, either basis)
 ```
 
-*Content* is what the image reads from the text at matched text mass;
+*Content* is what the image reads from the text at a fixed text mass;
 *competition* is how much more (or less) the image attends to text at all.
 `content_strength` and `competition_strength` (default 1) weight the two
 parts per head, before the strengths, projection and bound. Values other
-than 1 need partition statistics (`partitioned`, or `auto`), are evaluated per
-head in FP32 chunks, and apply to text references only: an `image_only`
-reference keeps its direct contrast `p (T - I)` (it has no reference text),
-and a configuration whose only contrast is `image_only` rejects non-neutral
-weights. With both weights 1 the decomposition is not computed.
+than 1 need partition statistics (`partitioned`, `partitioned_int8`, or
+`auto`), are evaluated per head in FP32 chunks, and apply to text references
+only: an `image_only` reference keeps its direct contrast `p (T - I)` (it has
+no reference text), and a configuration in which no text reference consumes
+the global weights rejects non-neutral weights. With both weights 1 the
+decomposition is not computed, so the basis has no effect.
+
+**Bases.** Both bases split the same contrast exactly; they differ in where
+the reference's value output `T_R` enters. The symmetric competition term
+moves along `(T + T_R)/2 - I`, which contains `T_R`. The positive-anchored
+competition term moves along `T - I`, the positive prompt's own text
+contribution, so with `p`, `q`, `T` and `I` fixed it does not depend on
+`T_R`. It still depends on the reference through `q` (the reference's keys
+and the shared image keys), and, through the sampling trajectory, on
+everything earlier corrections changed. Its content term uses the reference
+mass `q` in place of the mean mass. The difference between the two
+competition terms is `(p - q)(T - T_R)/2`.
+
+With competition-only weights, the anchored correction at one attention call
+is an extrapolation of the positive mixture coefficient:
+`A_pos + s (p - q)(T - I) = I + (p + s (p - q))(T - I)` for an effective
+competition coefficient `s` (strength x weight x block x sigma x stage). The
+coefficient `p + s (p - q)` is not clamped to `[0, 1]`; the projection and
+the bound act on the correction afterwards, as for every contrast.
+
+**Concept operator.** With `concept_decomposition = inherit` (default) the
+concept contrast uses `competition_basis`, `content_strength` and
+`competition_strength`, as before. With `independent` it uses
+`concept_competition_basis`, `concept_content_strength` and
+`concept_competition_strength` instead, so the global and concept contrasts
+can use different operators (for example anchored competition against a
+zero reference and content against a concept prompt). Each contrast is
+weighted, then the two are summed and projected and bounded once, as before;
+there is no per-reference normalization.
 
 The competition coefficient `p - q` is not formed by subtracting the two
 rounded masses, which loses its relative accuracy in FP32 when `p` and `q`
@@ -298,6 +341,11 @@ and `delta = lse_T - lse_R`, it is computed as
 `sign(delta) (1 - exp(-|delta|)) sigmoid(max(a, b)) sigmoid(-min(a, b))`,
 which is the same quantity in exact arithmetic and has a few FP32 units of
 relative error.
+
+Anchored competition-only guidance does not read the reference's text-key
+value output: its text partition is still evaluated (for `q`), but the
+reference value rows are not copied to FP32 for the correction when
+diagnostics are off.
 
 ### Projection
 
@@ -640,7 +688,10 @@ The resolved configuration is logged in full at the start of sampling.
 | `advanced` | nothing | Every widget is used as set. |
 
 All presets except `matched_prompt` and `advanced` fix `content_strength` and
-`competition_strength` to 1. Recommended `matched_prompt` start: `strength`
+`competition_strength` to 1 and the reference-operator fields to their
+defaults (`symmetric`, `inherit`, concept weights 1). `matched_prompt` takes
+`competition_basis`, `content_strength` and `competition_strength` from the
+widgets and fixes the concept operator fields (it has no concept contrast). Recommended `matched_prompt` start: `strength`
 0.5, `correction_limit` 1, `stage_scope` planner_only, sigma 1.0 to 0.5,
 blocks `all`.
 
@@ -660,7 +711,7 @@ blocks `all`.
 | `projection_enabled` | false | | Enables the projection (all retentions 1: no effect). |
 | `orthogonal_retention`, `parallel_retention` | 1.0 | 0–4 | Projection weights. |
 | `expansive_retention`, `contractive_retention` | 1.0 | 0–4 | Parallel-component weight for `k > 0` / `k < 0`. |
-| `content_strength`, `competition_strength` | 1.0 | 0–4 | Decomposition weights of text-reference contrasts. |
+| `content_strength`, `competition_strength` | 1.0 | 0–4 | Decomposition weights of the global text-reference contrast (and of the concept contrast with `inherit`). |
 | `concept_strength` | 0.0 | 0–30 | Concept contrast scale; needs `concept_conditioning`. |
 | `text_residual_enabled` | false | | Enables text-residual amplification. |
 | `text_residual_strength` | 0.0 | 0–1 | `s` above. |
@@ -672,11 +723,18 @@ blocks `all`.
 | `block_selection` | all | block spec | Blocks and multipliers for the correction. |
 | `diagnostics` | false | | Accumulate statistics on the device and log them once per pass. |
 
-The widgets `expansive_retention` to `competition_strength` follow
-`diagnostics`, so workflows saved without them keep their widget slots and
-load with the neutral default 1.
 | `reference_conditioning` | | CONDITIONING | Needed for `provided_conditioning`. |
 | `concept_conditioning` | | CONDITIONING | Needed for `concept_strength > 0`. |
+| `competition_basis` | symmetric | symmetric, positive_anchored | Decomposition basis of the global contrast (and of the concept contrast with `inherit`). See [Content and competition](#content-and-competition). |
+| `concept_decomposition` | inherit | inherit, independent | Whether the concept contrast uses the global operator or the `concept_*` fields. |
+| `concept_competition_basis` | symmetric | symmetric, positive_anchored | Concept basis (`independent` only). |
+| `concept_content_strength`, `concept_competition_strength` | 1.0 | 0–4 | Concept decomposition weights (`independent` only). |
+
+The widgets `expansive_retention` to `competition_strength` follow
+`diagnostics`, and `competition_basis` to `concept_competition_strength`
+follow the two conditioning sockets, so workflows saved without them keep
+their widget slots and load with the defaults above, which reproduce the
+earlier behavior exactly.
 
 Optional conditioning inputs must be one plain text-encoded entry (no masks,
 areas or other options) with the model's text feature width.
@@ -740,11 +798,29 @@ Each value is averaged over its own population, which its name states:
 | `guided_tokens`, `baseline_rms` | image rows of every block that corrects or rebalances; the baseline is the rebalanced attention where rebalancing acts, else native attention |
 | `global_reference_rms`, `global_raw_contrast_rms` | blocks with the global contrast (before weights) |
 | `concept_raw_contrast_rms` | blocks with the concept contrast (before weights) |
-| `content_rms`, `competition_rms`, `content_competition_cosine` | decomposed contrasts only (unweighted components) |
+| `content_rms`, `competition_rms`, `content_competition_cosine` | decomposed contrasts only (unweighted components, global and concept pooled) |
 | `pooled_correction_rms`, `clip_fraction`, `mean_bound_factor`, `pre_bound_*` | blocks that inject a contrastive correction: the bounded FP32 sum of the global and concept corrections relative to the baseline, before the cast to the model dtype; it excludes the rebalancing displacement |
 | `native_attention_rms`, `rebalance_displacement_rms` | rebalanced rows whose native attention was measured (`partitioned`) |
 | `text_mass_native`, `text_mass_adjusted` | (token, head) samples of partitioned blocks |
 | `total_displacement_rms` | output minus native attention, over every guided row whose native attention is known: correction-only blocks (where it equals the correction) and measured rebalancing |
+
+Each text-bearing reference that contributes then adds its own line,
+`global_reference[...]` or `concept_reference[...]`, labelled with its
+resolved operator and strength:
+
+| Field | Meaning (population: this reference's contributions) |
+|---|---|
+| `contributions`, `mean_reference_tokens` | Blocks that evaluated the contrast; reference text tokens per contribution. |
+| `p_mean`, `q_mean`, `mass_difference_mean`, `mass_difference_rms`, `positive_fraction`, `negative_fraction`, `zero_fraction` | Signed `p - q` over (token, head) samples of partitioned contributions. |
+| `content_rms`, `competition_rms` | Unweighted components in the reference's basis (decomposed contributions). |
+| `<other basis>_competition_rms`, `competition_<other basis>_cosine` | The competition direction the other basis would have used, for comparison only; it is never applied. |
+| `weighted_correction_rms(pre_projection,pre_bound)` | The reference's weighted contrast including strength and schedule weights, before the sum, projection and bound. |
+| `extrapolated_coefficient(...)_range`, `outside_unit_interval_fraction` | `positive_anchored` competition only: range of `p + c (p - q)` with `c` = strength x weight x block x sigma x stage, and the fraction of samples outside `[0, 1]`, before projection and bound. |
+
+With both references active, `joint_references(pre_projection,pre_bound)`
+reports their weighted RMS, `concept_to_global_rms_ratio` and
+`weighted_cosine` over the rows where both contribute;
+`undefined(zero_norm)` replaces a ratio or cosine whose denominator is 0.
 
 `backend_key_bias` execution does not compute the native attention or the
 text mass; the line then names these quantities as unmeasured, with
@@ -779,7 +855,12 @@ evaluations, and change no output.
 - *"text_attention_gain != 1 needs execution=partitioned, backend_key_bias or
   auto"*: rebalancing was combined with `execution = backend`.
 - *"content_strength/competition_strength other than 1 ..."*: the
-  decomposition needs a text reference and partition statistics.
+  decomposition needs a text reference that uses the global operator (a
+  global text reference, or a concept contrast with
+  `concept_decomposition = inherit`) and partition statistics.
+- *"concept content/competition weights other than 1 need partition
+  statistics"*: an independent (or inherited) decomposed concept contrast
+  was combined with `execution = backend` or `backend_key_bias`.
 - *"... exceeds the supported effective strength"* / *"log-odds offset"*: a
   composed coefficient of the named block is too large; lower the strength,
   block multiplier or `refinement_strength_scale`.
@@ -844,7 +925,15 @@ initialized model:
 - Runtime ranges of every scalar setting (linked inputs included); a zero
   baseline at the largest `correction_limit` stays finite.
 - Partition requirements from active consumers only (dormant decomposition,
-  residual-only stages).
+  residual-only stages), per reference.
+- Both competition bases and the independent concept operator against an
+  explicit FP64 softmax oracle (random, equal, nearly equal, positive and
+  negative mass differences, large logits, unequal reference lengths), and
+  through the real transformer against a dense FP64 block-by-block reference.
+  Anchored competition is invariant to the reference value output with `p`,
+  `q`, `T` and `I` fixed; symmetric competition is not. The symmetric basis
+  and the default reference-operator fields are bitwise identical to the
+  previous release, through the sampler and the native Apply node.
 - Diagnostic populations, and unmeasured key-bias quantities.
 - Native Apply: patches added through `ModelPatcher` methods after Apply
   (attention patch, input patch, replaced input patch, a second installation)

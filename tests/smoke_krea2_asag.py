@@ -451,7 +451,17 @@ def transformer_checks(torch, comfy, base, model, nag, asag):
                   dict(reference_mode="provided_conditioning", strength=0.8, reference=provided, concept=concept,
                        concept_strength=0.6, competition_strength=1.5, projection_enabled=True,
                        parallel_retention=0.4),
-                  dict(reference_mode="image_only", strength=2.0, correction_limit=0.5))
+                  dict(reference_mode="image_only", strength=2.0, correction_limit=0.5),
+                  # Reference operators: anchored competition-only (production-like
+                  # L2 bound), and anchored global with an independent concept content.
+                  dict(reference_mode="provided_conditioning", strength=1.0, reference=provided,
+                       normalization="correction_l2", content_strength=0.0, competition_strength=1.0,
+                       competition_basis="positive_anchored"),
+                  dict(reference_mode="zero_conditioning", strength=1.0, normalization="correction_l2",
+                       content_strength=0.0, competition_basis="positive_anchored", concept=concept,
+                       concept_strength=0.7, concept_decomposition="independent",
+                       concept_competition_basis="symmetric", concept_content_strength=1.0,
+                       concept_competition_strength=0.0))
     original_int8_kernel = ops.int8_lse_kernel
     try:
         for kwargs in int8_cases:

@@ -20,6 +20,22 @@
     (`content_strength`, `competition_strength`; exact at 1/1). The
     competition coefficient `p - q` is computed without subtracting rounded
     masses, so it keeps its FP32 relative accuracy for nearly equal masses.
+  - Experimental `competition_basis = positive_anchored`: content
+    `q (T - R)` and competition `(p - q)(T - I)`, which sum to the same
+    exact contrast. Its competition term contains no reference value output.
+    The default `symmetric` basis is unchanged.
+  - Independent concept operator (`concept_decomposition = independent`,
+    `concept_competition_basis`, `concept_content_strength`,
+    `concept_competition_strength`). The default `inherit` keeps the concept
+    contrast on the global operator. The global and concept contrasts share
+    one image-key partition per block. The new widgets follow the
+    conditioning sockets; existing widget slots and saved workflows are
+    unchanged.
+  - Per-reference diagnostics: signed `p - q` statistics, component RMS,
+    the other basis's competition direction for comparison, the weighted
+    correction of each reference, their joint cosine and RMS ratio, and (for
+    anchored competition) the range of the extrapolated mixture coefficient.
+    All are measured before projection and bound.
   - Parallel/orthogonal projection of the correction with separate weights
     for expansive and contractive parallel components
     (`expansive_retention`, `contractive_retention`); text-stream residual
