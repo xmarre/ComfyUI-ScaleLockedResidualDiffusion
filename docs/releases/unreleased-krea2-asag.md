@@ -77,6 +77,21 @@
     FP64 under a separate quantized contract, including the selected text
     kernel and on-device hybrid correction against an independent oracle. When unavailable it is an error, never a silent fallback.
     `auto`, the presets and saved workflows never select it.
+  - `anchored_fast_path` (default `off`; last widget, saved workflows load
+    `off`): for text references whose operator is positive-anchored
+    competition only (also `continuous` at anchor 1), under `partitioned`
+    or `partitioned_int8`, the reference's image-query partition computes
+    only its log-sum-exp (Triton online LSE on CUDA, value-free FP32 score
+    reduction on CPU, qualified against FP64 like the other kernels), and the
+    competition term reuses the baseline's `T - I` with bitwise-identical
+    arithmetic. `auto` falls back to the full-output partition, logged once;
+    `required` fails instead; `lse_only` and `arithmetic_only` enable one
+    part each for A/B measurement. Other operators, diagnostics, the
+    image-key and text partitions and the reference text rows are unchanged.
+    New counters `reference_lse_only_calls`, `reference_full_output_calls`
+    and `shared_direction_terms`; the partitioned execution log line now
+    names the image-key kernel and marks INT8 as approximate. GPU time and
+    memory effects are not measured yet.
   - Route-aware attention: each block's effective route (override, per-block
     preference or global function) determines the call layout (square-only
     and order-sensitive routes are respected); `execution = auto` keeps the

@@ -724,6 +724,62 @@ context, so `B - R_g` equals `p (T - I)` only up to the backend's error.
 Grouped-query attention is supported; keys and values are expanded per head
 as in the native model before any partition is computed.
 
+### Anchored fast path
+
+A text reference whose resolved operator is `positive_anchored` with content
+weight 0 and a non-zero competition weight (including `continuous` at anchor
+1, which resolves to it) uses the reference only through its text mass `q`,
+that is through the log-sum-exp `L_R` of its image-query partition; the
+partition's value output `R` is never read. `anchored_fast_path` (default
+`off`) enables two equivalent executions of that operator under `partitioned`
+and `partitioned_int8`:
+
+- **LSE-only reference partition**: the reference's image-query partition
+  computes only `L_R` (FP32, `(B, H, N_image)`), without value aggregation or
+  a `(B, H, N_image, D)` output. On CUDA the kernel is a dedicated Triton
+  online log-sum-exp (Triton must be installed); on CPU a value-free FP32
+  score reduction in bounded chunks. No PyTorch or Comfy Kitchen attention
+  kernel returns the LSE without the value path.
+- **Shared direction**: the competition term `s (p - q)(T - I)` reuses the
+  baseline's `T - I` (formed once per FP32 chunk) in the same operation order;
+  the result is bitwise the original one.
+
+| Value | LSE-only partition | Shared direction | No qualified LSE-only kernel |
+|---|---|---|---|
+| `off` | no | no | (original path) |
+| `auto` | yes | yes | full-output partition, logged once |
+| `required` | yes | yes | error before the first output |
+| `lse_only` | yes | no | error |
+| `arithmetic_only` | no | yes | |
+
+The last two exist for A/B measurement. The decision is per reference and
+per block: other operators (symmetric, interior continuous anchors, any
+content weight, `image_only`), and every reference while `diagnostics` is on,
+keep the full-output partition and the original arithmetic, also when they
+share a block with an eligible reference. The image-key partition (INT8
+under `partitioned_int8`), the positive text-key partition and the reference
+text rows (which advance the reference stream and produce later `L_R`) are
+unchanged; reference text attention stays exact. `required`, `lse_only` and
+`arithmetic_only` need diagnostics off and an eligible active reference, and
+are rejected otherwise; `auto` then runs the original path.
+
+The LSE-only kernel is qualified once per process, device, dtype and head
+size against FP64 (unequal lengths, token-major slices, one query, 64-element
+tile tails, large logits) to `1e-4` nats, the same structure as the partition
+kernels; every call re-checks shape, dtype and device. An error `e` in `L_R`
+changes `p - q` by at most `|e|/4` to first order, so the sign of `p - q` can
+differ from the full-output path only where `|p - q|` is below that, and the
+correction there is correspondingly small. The bound (per token across all
+heads), projection, `text_mass_difference` and the unclamped coefficient are
+unchanged.
+
+Savings per guided block are the reference output allocation and write
+(BF16, 48 heads, head size 128: 136 MiB at 11,616 image tokens, 963 MiB at
+82,134) and one FP32 subtraction pass of the chunked correction. Their effect
+on time and peak memory is not measured; see the
+[research record](research/krea2-asag-lse-only-reference-2026-12-07.md),
+which also has the GPU protocol and `tests/bench_krea2_asag_reference_lse.py`.
+
 ## Presets
 
 A preset fixes the fields below; all other fields come from the node widgets.
@@ -743,7 +799,8 @@ All presets except `matched_prompt` and `advanced` fix `content_strength` and
 defaults (`symmetric`, `inherit`, concept weights 1). `matched_prompt` takes
 `competition_basis`, `competition_anchor`, `content_strength` and
 `competition_strength` from the widgets and fixes the concept operator fields
-(it has no concept contrast). The other presets also fix both anchors to
+(it has no concept contrast). `anchored_fast_path` is taken from the widget
+only by `matched_prompt` and `advanced`; the other presets fix it to `off`. The other presets also fix both anchors to
 0.75, which has no effect with their `symmetric` bases. Recommended `matched_prompt` start: `strength`
 0.5, `correction_limit` 1, `stage_scope` planner_only, sigma 1.0 to 0.5,
 blocks `all`.
@@ -784,10 +841,12 @@ blocks `all`.
 | `concept_content_strength`, `concept_competition_strength` | 1.0 | 0–4 | Concept decomposition weights (`independent` only). |
 | `competition_anchor` | 0.75 | 0.5–1 | Anchor `a` of the `continuous` global basis (and of the concept contrast with `inherit`); ignored with other bases. |
 | `concept_competition_anchor` | 0.75 | 0.5–1 | Anchor of a `continuous` concept basis (`independent` only). |
+| `anchored_fast_path` | off | off, auto, required, lse_only, arithmetic_only | Execution of positive-anchored competition-only references; see [Anchored fast path](#anchored-fast-path). |
 
 The widgets `expansive_retention` to `competition_strength` follow
 `diagnostics`, and `competition_basis` to `concept_competition_anchor`
-follow the two conditioning sockets, so workflows saved without them keep
+follow the two conditioning sockets, and `anchored_fast_path` follows
+`concept_competition_anchor`, so workflows saved without them keep
 their widget slots and load with the defaults above, which reproduce the
 earlier behavior exactly.
 
@@ -810,6 +869,7 @@ text tokens `N_r`):
 | any reference, `partitioned` | The native joint attention is replaced by one image-key partition shared by the baseline and all references, plus small text-key partitions (`N_i x N_t`, `N_i x N_r`). |
 | any reference, `partitioned_int8` | As `partitioned`, with the `N_i x N_i` image-key partition on Comfy Kitchen INT8 attention (the quadratic work of one native block on the INT8 route). |
 | rebalancing, `backend_key_bias` | Image and text queries in separate backend calls (positive and each used text reference); no extra image-key work beyond `backend`. |
+| anchored competition-only reference, `anchored_fast_path` on | Its `N_i x N_r` partition computes only the log-sum-exp (no value aggregation, no `N_i x D` output per head). |
 | reference unused in a block | Only its text rows advance (`N_r` queries over [reference text \| image]; on square-only routes the full context). |
 | concept guidance | One reference text stream and its attention. |
 | text residual | One elementwise scale of the text rows. |
@@ -833,6 +893,7 @@ guided_sigma_range=[..] image_correction_calls=.. rebalanced_calls=..
 text_residual_calls=.. reference_propagations=.. reference_attention_calls=..
 extra_backend_attention_calls=.. partition_attention_calls=..
 quantized_partition_calls=..
+[reference_lse_only_calls=.. reference_full_output_calls=.. shared_direction_terms=..]
 execution=backend|partitioned|partitioned_int8|key_bias routes=.. schedule_weight_range=[..]
 ```
 
@@ -843,7 +904,15 @@ correction; `rebalanced_calls` blocks whose image rows were rebalanced;
 `reference_propagations` reference text streams advanced through a block;
 `extra_backend_attention_calls` and `partition_attention_calls` the attention
 kernel calls beyond the native ones; `quantized_partition_calls` the
-partition calls that used the INT8 image-key kernel.
+partition calls that used the INT8 image-key kernel. With
+`anchored_fast_path` other than `off`, `reference_lse_only_calls` and
+`reference_full_output_calls` split the text-reference image-query partitions
+by kind (an LSE-only partition still counts in `reference_attention_calls`
+and `partition_attention_calls`), and `shared_direction_terms` counts
+competition terms formed from the baseline's `T - I`. The execution line
+at the first partitioned evaluation names the image-key kernel, and marks an
+INT8 one as approximate; the qualified LSE-only kernel, or an `auto` fallback,
+is logged once.
 
 With `diagnostics` on (off by default), an additional line reports RMS values.
 Each value is averaged over its own population, which its name states:
@@ -1003,6 +1072,16 @@ initialized model:
   `legacy_nag`, none, block weights, sigma schedule; also with both on
   `partitioned_int8` with exact and INT8-like stand-ins), with half the
   reference propagations and 5 instead of 8 partition calls per guided block.
+- `anchored_fast_path`: the value-free CPU kernel and the Triton kernel (in
+  the Triton interpreter) against FP64 (FP16, BF16, FP32; token-major views,
+  tile tails, grouped heads, large logits), qualification rejecting broken
+  kernels, `q`, `p - q` and the correction against the full-output path and
+  FP64 within the `|e|/4` bound, per-reference eligibility and validation.
+  Through the transformer, `arithmetic_only` is bitwise `off` and `auto`
+  bitwise `lse_only`; `lse_only` differs from `off` by at most 3.8e-6 at
+  output scale about 8 (1.9e-6 on `partitioned_int8` stand-ins), with mixed
+  anchored and symmetric references, `legacy_nag`, projection and gain. An
+  ineligible operator under `auto` is bitwise `off`.
 - Diagnostic populations, and unmeasured key-bias quantities.
 - Native Apply: patches added through `ModelPatcher` methods after Apply
   (attention patch, input patch, replaced input patch, a second installation)
@@ -1036,4 +1115,5 @@ do not run:
 - the CUDA flash and memory-efficient kernels, which are guarded by the
   one-time FP64 self-check;
 - Comfy Kitchen INT8 key-bias execution and its prepared-mask path;
-- Comfy Kitchen INT8 attention with `return_lse`.
+- Comfy Kitchen INT8 attention with `return_lse`;
+- the Triton LSE-only kernel on CUDA, and its time and memory effect.
