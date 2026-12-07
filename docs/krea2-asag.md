@@ -763,10 +763,21 @@ unchanged; reference text attention stays exact. `required`, `lse_only` and
 `arithmetic_only` need diagnostics off and an eligible active reference, and
 are rejected otherwise; `auto` then runs the original path.
 
-The LSE-only kernel is qualified once per process, device, dtype and head
-size against FP64 (unequal lengths, token-major slices, one query, 64-element
-tile tails, large logits) to `1e-4` nats, the same structure as the partition
-kernels; every call re-checks shape, dtype and device. An error `e` in `L_R`
+The LSE-only kernel is qualified once per process, device, dtype, head size
+and full-output kernel, in two steps: against FP64 (unequal lengths,
+token-major slices, one query, 64-element tile tails, large logits) to `1e-4`
+nats, and paired with the selected full-output partition kernel, because the
+original path computes the positive and reference LSEs with that one kernel
+and their common error cancels in `p - q`. On joint-layout problems with
+identical, nearly equal and independent references, the two reference LSEs
+must agree within `2e-4` nats, and `p - q` and the weighted anchored term
+`2 (p - q)(T - I)` must stay within the implied bound of the original path
+and no further from FP64. Every call re-checks shape, dtype and device. The
+probes are small: they do not establish compilation, resource limits or
+speed at production sizes. The launcher rejects launches outside its
+indexing range before starting them; `auto` falls back only when selection
+or qualification fails, never after a launch error. The CPU kernel runs
+with autocast disabled. An error `e` in `L_R`
 changes `p - q` by at most `|e|/4` to first order, so the sign of `p - q` can
 differ from the full-output path only where `|p - q|` is below that, and the
 correction there is correspondingly small. The bound (per token across all
@@ -1076,7 +1087,11 @@ initialized model:
   the Triton interpreter) against FP64 (FP16, BF16, FP32; token-major views,
   tile tails, grouped heads, large logits), qualification rejecting broken
   kernels, `q`, `p - q` and the correction against the full-output path and
-  FP64 within the `|e|/4` bound, per-reference eligibility and validation.
+  FP64 within the `|e|/4` bound, per-reference eligibility and validation;
+  pair qualification with the full-output kernel (a common 0.05-nat offset
+  that passes the full-output kernel's own check is rejected), the CPU kernel
+  under BF16 autocast, and 64-bit offsets past element 2^31 in the Triton
+  kernel.
   Through the transformer, `arithmetic_only` is bitwise `off` and `auto`
   bitwise `lse_only`; `lse_only` differs from `off` by at most 3.8e-6 at
   output scale about 8 (1.9e-6 on `partitioned_int8` stand-ins), with mixed

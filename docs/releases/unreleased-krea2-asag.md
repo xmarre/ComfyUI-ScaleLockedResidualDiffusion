@@ -82,7 +82,8 @@
     competition only (also `continuous` at anchor 1), under `partitioned`
     or `partitioned_int8`, the reference's image-query partition computes
     only its log-sum-exp (Triton online LSE on CUDA, value-free FP32 score
-    reduction on CPU, qualified against FP64 like the other kernels), and the
+    reduction on CPU, qualified against FP64 and paired with the selected
+    full-output kernel, whose common LSE error the original `p - q` cancels), and the
     competition term reuses the baseline's `T - I` with bitwise-identical
     arithmetic. `auto` falls back to the full-output partition, logged once;
     `required` fails instead; `lse_only` and `arithmetic_only` enable one
