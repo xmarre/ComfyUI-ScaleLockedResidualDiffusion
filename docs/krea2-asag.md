@@ -284,6 +284,48 @@ Two executions implement it:
 
 Rebalancing is rejected with `execution = backend`.
 
+### Resolution compensation (experimental)
+
+`resolution_compensation = beta` adds, for image queries in every block of
+every in-window evaluation, the text-key logit offset
+
+```
+b = beta * log(N / N_ref)        logit(p') = logit(p) + b
+```
+
+where `N` is the evaluation's image-token count (one token per 2 x 2 latent
+cell after Krea 2's patch padding; 16 x 16 output pixels with the 8x VAE)
+and `N_ref` is the reference count. It is the operator of
+`text_attention_gain` with a resolution-dependent gain `(N / N_ref)^beta`,
+added to the gain's own offset, and it applies to the positive context and to
+every text reference alike. Duplicating every image key `r` times multiplies
+the image partition sum by `r` and leaves the normalized image output
+unchanged; `beta = 1` then restores the reference odds, and the joint
+attention output, exactly. Real resolution changes are not duplication; how
+Krea 2's log-odds actually scale is measured with resolution diagnostics and
+the resolution probe (see the
+[research record](research/krea2-asag-resolution-conditioning-2026-12-08.md)).
+
+- `resolution_reference = planner` uses the planner's token count of the
+  same Scale-Locked run. The planner's offset is 0, so the planner is never
+  changed or re-routed. Native sampling (`Krea 2 ASAG Apply`) has no planner
+  and rejects it.
+- `resolution_reference = fixed_tokens` uses `resolution_reference_tokens`
+  (4096 = 1024 x 1024 output).
+
+Compensation is independent of `strength`, `block_selection`,
+`sigma_schedule` and `refinement_strength_scale` (a pass with stage
+multiplier 0 still receives it inside its window); text queries are never
+changed. Its offset is not a temperature: within the text and image
+partitions the attention distributions are unchanged. With a text reference,
+both masses move by the same offset, so the competition `p - q` is not
+monotone in `beta` (it decreases again once both masses saturate). It needs
+`partitioned`, `partitioned_int8`, `backend_key_bias` or `auto` execution;
+where a block already runs partitioned it adds no attention work, otherwise
+`auto` re-routes the compensated evaluations through partitions. `|b|` plus
+the gain's offset must stay within 30 nats. The pass log reports
+`resolution_compensation=<tokens>tok:<offset>` and `reference_tokens`.
+
 ### Content and competition
 
 For a text reference `R` (zero, provided or concept), with image-key attention
@@ -522,6 +564,24 @@ include later evaluations. `planner_and_intermediate` is useful when the
 output stage should retain native speed and rendering. With no guidance on
 that stage, there is no ASAG reference stream or attention override from
 this integration.
+
+### Stage overrides
+
+`Krea 2 ASAG Stage Override (Scale-Locked)` takes an ASAG configuration and
+replaces, for intermediate-resolution passes, the output-resolution pass, or
+both (`refinement`):
+
+- `sigma_start`, `sigma_end`: the pass's sigma window (required);
+- `strength_scale`: `refinement_strength_scale` (-1 inherits);
+- `resolution_compensation`: `beta` (-1 inherits).
+
+The planner always keeps the shared settings. An override selects its role
+even when `stage_scope` excludes it, so `stage_scope = planner_only` with a
+`final` override guides the planner and the final pass only. Overrides chain
+(the later node replaces an earlier override of the same role). Windows are
+absolute flow sigmas of each evaluation, as for the shared window; a
+composition-locked step evaluates no model and consumes no schedule state.
+Native sampling rejects overrides.
 
 ### Compute at refinement resolutions
 
@@ -853,11 +913,17 @@ blocks `all`.
 | `competition_anchor` | 0.75 | 0.5–1 | Anchor `a` of the `continuous` global basis (and of the concept contrast with `inherit`); ignored with other bases. |
 | `concept_competition_anchor` | 0.75 | 0.5–1 | Anchor of a `continuous` concept basis (`independent` only). |
 | `anchored_fast_path` | off | off, auto, required, lse_only, arithmetic_only | Execution of positive-anchored competition-only references; see [Anchored fast path](#anchored-fast-path). |
+| `resolution_compensation` | 0.0 | 0–2 | Exponent `beta`; see [Resolution compensation](#resolution-compensation-experimental). |
+| `resolution_reference` | planner | planner, fixed_tokens | Reference token count `N_ref`. |
+| `resolution_reference_tokens` | 4096 | 1–16777216 | `N_ref` for `fixed_tokens`. |
+| `resolution_diagnostics` | false | | Per-(block, head) partition statistics; see [Resolution diagnostics](#resolution-diagnostics). |
+| `resolution_diagnostics_path` | "" | directory | Where resolution records are saved (empty: log only). |
 
 The widgets `expansive_retention` to `competition_strength` follow
 `diagnostics`, and `competition_basis` to `concept_competition_anchor`
-follow the two conditioning sockets, and `anchored_fast_path` follows
-`concept_competition_anchor`, so workflows saved without them keep
+follow the two conditioning sockets, `anchored_fast_path` follows
+`concept_competition_anchor`, and the `resolution_*` widgets follow
+`anchored_fast_path`, so workflows saved without them keep
 their widget slots and load with the defaults above, which reproduce the
 earlier behavior exactly.
 
@@ -964,6 +1030,45 @@ text mass; the line then names these quantities as unmeasured, with
 estimate for them. Diagnostics accumulate on the device (no per-block host
 synchronization), are transferred once per pass, add no attention
 evaluations, and change no output.
+
+### Resolution diagnostics
+
+`resolution_diagnostics` measures, at every in-window evaluation and in every
+block, the image-query partition statistics per head: sums of the image and
+text log-sum-exps `L_I`, `L_T` and their squares, the native and effective
+(offset) text log-odds `L_T - L_I` and masses, and for the first text
+reference stream `L_R`, its log-odds and masses and the cancellation-free
+effective mass difference. It also keeps a per-block histogram of the native
+log-odds (64 bins on [-24, 8], edge bins clamp) and a 4 x 4 grid of
+normalized query positions per block (log-odds, `L_T`, `L_I`, averaged over
+heads). Log-sum-exps, log-odds and probabilities are separate fields; their
+means are not interchangeable. `lme = L - log(N)` separates the cardinality
+term from the score distribution.
+
+After each pass one line per evaluation reports role, sigma, grid, token
+counts, applied offset, mean `L_I`, `lme_image`, `L_T`, `lme_text`, mean and
+histogram quantiles (0.5-nat bins) of the log-odds, mean native and effective
+masses, the per-block range of mean log-odds and the spread over heads, and
+the reference's values. With `resolution_diagnostics_path` the full records
+are saved with `torch.save` (one file per pass).
+
+Cost: measurement needs partition statistics, so every measured block runs
+partitioned. With no correction configured, the output is the exact partition
+recombination of native attention (equal to the fused route within kernel
+rounding, not bitwise); with an active partitioned operator, diagnostics do
+not change the output. Reductions stay on the device; the evaluation's sigma
+is read once per evaluation and every record is transferred once after the
+pass. `partitioned_int8` measures with the INT8 image log-sum-exp (approximate,
+within its qualification bound). Not available with `backend` or
+`backend_key_bias` execution.
+
+`Krea 2 ASAG Resolution Probe (research)` runs one measured model evaluation
+per (grid scale, sigma, noise seed) of a completed source latent with the
+connected model and conditioning, and fits the slopes of these statistics
+against `log(N)` per block, head and sigma (`beta = -slope` of the log-odds),
+including a per-position `beta` grid. Its analysis is returned as JSON and,
+with `output_path`, saved with the records. Use
+`resolution_reference = fixed_tokens` for compensation inside the probe.
 
 ## Compatibility
 
