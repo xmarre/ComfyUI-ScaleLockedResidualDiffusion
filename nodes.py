@@ -692,6 +692,21 @@ class Krea2TurboFlowAlignedRegenerate:
                 "asag": (ASAG_TYPE, {
                     "tooltip": "Optional Krea 2 ASAG Settings (Adaptive Semantic Attention Guidance). Replaces the "
                                "nag_* widgets for this run; nag_enabled must be off. Requires cfg 1.0."}),
+                "first_stage_source": (["trajectory", "completed_planner_coupled_noise",
+                                        "completed_planner_independent_noise"], {"default": "trajectory",
+                    "tooltip": "Experimental. Clean source of the first trajectory stage at the composition-lock "
+                               "release. trajectory (default): the clean state of the composition-locked planner "
+                               "prefix; planner evaluations after the release do not reach the refinement. "
+                               "completed_planner_*: the completed planner latent (blended by first_stage_blend), "
+                               "with the same release sigma, schedule, evaluation counts and later stages. "
+                               "coupled_noise keeps the trajectory's planner-lifted noise (isolates the source; the "
+                               "noise is correlated with the noise that produced the completed planner); "
+                               "independent_noise draws fresh forward noise (an ordinary restart). Needs a trajectory "
+                               "mode with an intermediate stage, the Euler first-stage sampler and zero coarse/mid "
+                               "lock strengths."}),
+                "first_stage_blend": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05,
+                    "tooltip": "completed_planner_* only: C_release + blend * (C_completed - C_release) in the clean "
+                               "latent space; 1 is the completed planner, 0 the trajectory source."}),
             },
         }
 
@@ -751,6 +766,8 @@ class Krea2TurboFlowAlignedRegenerate:
         restart_noise="coupled",
         img2img_step_increment=0,
         asag=None,
+        first_stage_source="trajectory",
+        first_stage_blend=1.0,
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
@@ -1109,6 +1126,9 @@ class Krea2TurboFlowAlignedRegenerate:
                 **({"stage_profiling": True} if stage_profiling else {}),
                 **({"restart_noise": restart_noise} if restart_noise != "coupled" else {}),
                 **({"img2img_step_increment": img2img_step_increment} if img2img_step_increment else {}),
+                # Omitted at the default: the established call is unchanged.
+                **({"first_stage_source": first_stage_source, "first_stage_blend": float(first_stage_blend)}
+                   if first_stage_source != "trajectory" else {}),
             )
         _report_krea2_nag(nag_request)
         output, denoised_output = result.output, result.denoised_output

@@ -155,6 +155,8 @@ jobs:
         run: python tests/smoke_krea2_asag.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Exercise ASAG resolution compensation, stage overrides and resolution diagnostics
         run: python tests/smoke_krea2_asag_resolution.py --comfy-root _comfy
+      - name: Exercise per-role ASAG policies, operator ramps and the first-stage handoff
+        run: python tests/smoke_krea2_asag_stage_policy.py --comfy-root _comfy
       - name: Exercise independent planner and high-resolution sampler selection
         run: python tests/smoke_krea2_highres_sampler.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Completed-latent restart noise contract (real ComfyUI, CPU)
