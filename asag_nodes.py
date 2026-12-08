@@ -13,7 +13,7 @@ import logging
 
 import comfy.patcher_extension
 
-from . import krea2_asag, krea2_nag
+from . import krea2_asag, krea2_nag, krea2_resolution_probe
 from . import krea2_guidance_ops as ops
 
 logger = logging.getLogger(__name__)
@@ -213,7 +213,7 @@ class Krea2ASAGSettings:
                     "tooltip": "N_ref of resolution_compensation. planner: the planner's image-token count of the "
                                "same run (the planner itself is unchanged; Scale-Locked sampler only). "
                                "fixed_tokens: resolution_reference_tokens."}),
-                "resolution_reference_tokens": ("INT", {"default": 4096, "min": 16, "max": 1 << 24,
+                "resolution_reference_tokens": ("INT", {"default": 4096, "min": 1, "max": 1 << 24,
                     "tooltip": "N_ref for resolution_reference=fixed_tokens. Krea 2 has one token per 16x16 output "
                                "pixels (8x VAE, 2x2 patches): 4096 tokens = 1024x1024."}),
                 "resolution_diagnostics": ("BOOLEAN", {"default": False,
@@ -393,10 +393,12 @@ NODE_CLASS_MAPPINGS = {
     "Krea2ASAGSettings": Krea2ASAGSettings,
     "Krea2ASAGApply": Krea2ASAGApply,
     "Krea2ASAGStageOverride": Krea2ASAGStageOverride,
+    **krea2_resolution_probe.NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Krea2ASAGSettings": "Krea 2 ASAG Settings (Scale-Locked)",
     "Krea2ASAGApply": "Krea 2 ASAG Apply (Native Sampling)",
     "Krea2ASAGStageOverride": "Krea 2 ASAG Stage Override (Scale-Locked)",
+    **krea2_resolution_probe.NODE_DISPLAY_NAME_MAPPINGS,
 }

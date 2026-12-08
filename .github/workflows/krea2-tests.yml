@@ -100,12 +100,12 @@ jobs:
           # Triton runs the LSE-only reference kernel tests in its CPU interpreter.
           python -m pip install triton==3.9.0
       - name: Compile changed Python
-        run: python -m py_compile krea2_nag.py krea2_asag.py krea2_guidance_ops.py asag_nodes.py auto_refinement.py krea2_flow.py spectral_progressive.py nodes.py slrd_runtime.py slrd_core.py resolution.py diagnostic_load.py latent_upscale.py
+        run: python -m py_compile krea2_nag.py krea2_asag.py krea2_guidance_ops.py asag_nodes.py krea2_resolution_probe.py auto_refinement.py krea2_flow.py spectral_progressive.py nodes.py slrd_runtime.py slrd_core.py resolution.py diagnostic_load.py latent_upscale.py
       - name: Validate nested-noise coupling
         working-directory: tests
         env:
           ASAG_REQUIRE_TRITON_TESTS: "1"
-        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py
+        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py test_krea2_asag_resolution.py
 
   native-krea2-cpu:
     runs-on: ubuntu-latest
@@ -147,6 +147,8 @@ jobs:
         run: python tests/smoke_krea2_nag.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Exercise Krea 2 ASAG against the native transformer, samplers and Spectrum
         run: python tests/smoke_krea2_asag.py --comfy-root _comfy --spectrum-root _spectrum_nag
+      - name: Exercise ASAG resolution compensation, stage overrides and resolution diagnostics
+        run: python tests/smoke_krea2_asag_resolution.py --comfy-root _comfy
       - name: Exercise independent planner and high-resolution sampler selection
         run: python tests/smoke_krea2_highres_sampler.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Completed-latent restart noise contract (real ComfyUI, CPU)

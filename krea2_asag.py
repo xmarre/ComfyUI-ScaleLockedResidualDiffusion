@@ -93,7 +93,7 @@ RANGES = {
     "competition_anchor": ops.ANCHOR_RANGE, "concept_competition_anchor": ops.ANCHOR_RANGE,
     "resolution_compensation": (0.0, 2.0),
 }
-RESOLUTION_REFERENCE_TOKENS = (16, 1 << 24)
+RESOLUTION_REFERENCE_TOKENS = (1, 1 << 24)
 
 # Defaults of the reference-operator fields: the symmetric basis, and a
 # concept contrast that inherits the global operator.

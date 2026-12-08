@@ -219,7 +219,8 @@ class NAGSettings:
         """The settings a pass of resolution ``role`` runs with (self when not overridden)."""
         item = self.override(role)
         if item is None:
-            return self
+            # One pass's settings carry no overrides.
+            return replace(self, stage_overrides=()) if self.stage_overrides else self
         changes = {}
         if item.strength_scale is not None:
             changes["refinement_strength_scale"] = item.strength_scale
