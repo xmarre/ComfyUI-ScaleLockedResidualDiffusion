@@ -375,6 +375,7 @@ class Krea2ASAGResolutionProbe:
                         source_fingerprint=fingerprint(source))
         sampler = comfy.samplers.sampler_object("euler")
         records = []
+        semantics = None
         started = time.perf_counter()
         for scale in scale_values:
             h, w = resized_grid(source.shape[-2:], scale)
@@ -387,6 +388,8 @@ class Krea2ASAGResolutionProbe:
                                               positive=positive)
                     if owner is None:
                         raise RuntimeError("Krea 2 ASAG Resolution Probe: nothing was installed")
+                    # The installed operator (dormant ramps neutral) is the same for every measurement.
+                    semantics = ramp_semantics(owner.asag)
                     guider = comfy.samplers.CFGGuider(patched)
                     guider.set_conds(positive, positive)
                     guider.set_cfg(1.0)
@@ -409,7 +412,6 @@ class Krea2ASAGResolutionProbe:
         analysis = analyze(records)
         analysis["measurement"] = measurement
         analysis["configuration"] = settings.describe()
-        semantics = ramp_semantics(settings.asag)
         if semantics is not None:
             analysis["ramp_semantics"] = semantics
             _LOGGER.warning("Krea 2 ASAG resolution probe: %s", semantics)

@@ -378,8 +378,9 @@ def _report_krea2_nag(request) -> None:
             if stats.inert_forwards:
                 logger.warning(
                     "Krea 2 ASAG pass %d (%s): %d evaluation(s) were inside the sigma window, but the "
-                    "effective operator was zero at each (sigma-schedule weight, stage multiplier or operator "
-                    "ramp multipliers); the pass ran natively", index, owner.stage_role, stats.inert_forwards)
+                    "effective operator was zero at each (sigma-schedule weight or operator ramp multipliers of "
+                    "0, or only resolution compensation with a zero offset at the reference token count); the "
+                    "pass ran natively", index, owner.stage_role, stats.inert_forwards)
             else:
                 logger.warning("Krea 2 NAG pass %d (%s): no evaluated sigma was inside the NAG sigma window",
                                index, owner.stage_role)
@@ -389,9 +390,10 @@ def _report_krea2_nag(request) -> None:
         if inert:
             raise RuntimeError(
                 "Krea 2 ASAG was enabled but its effective operator was zero at every evaluation inside the "
-                "sigma window (%d evaluation(s): sigma-schedule weight, stage multiplier or operator ramp "
-                "multipliers of 0, for example a pass-domain ramp that starts at 0 in one-step passes); "
-                "nothing was guided. Change the ramps, schedule or stage multiplier, or disable ASAG" % inert
+                "sigma window (%d evaluation(s): sigma-schedule weight or operator ramp multipliers of 0, "
+                "for example a pass-domain ramp that starts at 0 in one-step passes, or only resolution "
+                "compensation with a zero offset at the reference token count); nothing was guided. Change "
+                "the ramps, schedule or compensation reference, or disable ASAG" % inert
             )
         raise RuntimeError(
             "Krea 2 NAG was enabled but no model evaluation fell inside nag_stage_scope and the NAG "

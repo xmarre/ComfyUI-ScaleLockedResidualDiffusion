@@ -418,8 +418,8 @@ class NAGStats:
     sol_negative_sparse: int = 0
     sol_unwitnessed: int = 0
     active_forwards: int = 0
-    # ASAG in-window evaluations whose effective operator was zero (sigma-schedule weight, stage
-    # multiplier or operator ramp multipliers) and that ran natively; not guided, not a bypass.
+    # ASAG in-window evaluations whose effective operator was zero (sigma-schedule weight, operator
+    # ramp multipliers, or a zero compensation offset) and that ran natively; not guided, not a bypass.
     inert_forwards: int = 0
     guided_attention_calls: int = 0
     passthrough_attention_calls: int = 0
@@ -1400,8 +1400,8 @@ class _PostInput:
             _check_offsets(owner, schedule, compensation, int(data["img"].shape[1]), ramps[2])
         if (weight <= 0.0 or not _operates_now(plan, ramps)) and compensation == 0.0 and not plan.measures:
             # Nothing acts at this evaluation: native attention, no override armed. Counted as an
-            # in-window evaluation whose effective operator is zero (schedule weight, stage
-            # multiplier or ramp multipliers), not as a bypass.
+            # in-window evaluation whose effective operator is zero (schedule weight, ramp
+            # multipliers, or a zero compensation offset), not as a bypass.
             owner.stats.inert_forwards += 1
             return data
         stats = owner.stats
