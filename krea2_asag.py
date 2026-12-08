@@ -66,6 +66,9 @@ CONCEPT_DECOMPOSITIONS = ("inherit", "independent")
 # instead of falling back; "lse_only" and "arithmetic_only" are the isolated
 # A/B arms (both strict).
 ANCHORED_FAST_PATHS = ("off", "auto", "required", "lse_only", "arithmetic_only")
+# Reference image-token count of resolution compensation: the planner's
+# image-token count of the same run, or a fixed count.
+RESOLUTION_REFERENCES = ("planner", "fixed_tokens")
 PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_semantic", "matched_prompt",
            "advanced")
 
@@ -88,7 +91,9 @@ RANGES = {
     "text_residual_strength": (0.0, 1.0), "refinement_strength_scale": (0.0, 4.0),
     "concept_content_strength": (0.0, 4.0), "concept_competition_strength": (0.0, 4.0),
     "competition_anchor": ops.ANCHOR_RANGE, "concept_competition_anchor": ops.ANCHOR_RANGE,
+    "resolution_compensation": (0.0, 2.0),
 }
+RESOLUTION_REFERENCE_TOKENS = (16, 1 << 24)
 
 # Defaults of the reference-operator fields: the symmetric basis, and a
 # concept contrast that inherits the global operator.
@@ -228,6 +233,16 @@ class ASAGConfig:
     refinement_strength_scale: float = 1.0
     block_selection: str = "all"
     diagnostics: bool = False
+    # Resolution compensation (appended; 0 = off): every image-query/text-key
+    # logit gets beta * log(N / N_ref), N the evaluation's image-token count.
+    resolution_compensation: float = 0.0
+    resolution_reference: str = "planner"
+    resolution_reference_tokens: int = 4096
+    # Per-(block, head) partition statistics of image queries (measures in
+    # every in-window evaluation, also when no correction is configured).
+    resolution_diagnostics: bool = False
+    # Directory for the per-evaluation records ("" logs summaries only).
+    resolution_diagnostics_path: str = ""
     preset: str = "advanced"
     # Private snapshots of the optional CONDITIONING tensors (installation copies them again).
     reference: Optional[torch.Tensor] = field(default=None, repr=False)
@@ -252,7 +267,17 @@ class ASAGConfig:
             raise ASAGUnsupported(f"anchored_fast_path must be one of {', '.join(ANCHORED_FAST_PATHS)}")
         if self.concept_decomposition not in CONCEPT_DECOMPOSITIONS:
             raise ASAGUnsupported(f"concept_decomposition must be one of {', '.join(CONCEPT_DECOMPOSITIONS)}")
-        for name in ("projection_enabled", "diagnostics"):
+        if self.resolution_reference not in RESOLUTION_REFERENCES:
+            raise ASAGUnsupported(f"resolution_reference must be one of {', '.join(RESOLUTION_REFERENCES)}")
+        tokens = self.resolution_reference_tokens
+        if (isinstance(tokens, bool) or not isinstance(tokens, int)
+                or not RESOLUTION_REFERENCE_TOKENS[0] <= tokens <= RESOLUTION_REFERENCE_TOKENS[1]):
+            raise ASAGUnsupported(
+                f"resolution_reference_tokens must be an integer in [{RESOLUTION_REFERENCE_TOKENS[0]}, "
+                f"{RESOLUTION_REFERENCE_TOKENS[1]}]")
+        if not isinstance(self.resolution_diagnostics_path, str):
+            raise ASAGUnsupported("resolution_diagnostics_path must be a string")
+        for name in ("projection_enabled", "diagnostics", "resolution_diagnostics"):
             if type(getattr(self, name)) is not bool:
                 raise ASAGUnsupported(f"{name} must be a boolean")
         for name, (lo, hi) in RANGES.items():
@@ -269,6 +294,14 @@ class ASAGConfig:
             )
         if self.concept_strength > 0.0 and self.concept is None:
             raise ASAGUnsupported("concept_strength > 0 needs the concept_conditioning input")
+        if self.execution == "backend" and self.compensates:
+            raise ASAGUnsupported(
+                "resolution_compensation > 0 needs execution=partitioned, partitioned_int8, backend_key_bias or "
+                "auto (it is a text-key logit offset)")
+        if self.resolution_diagnostics and self.execution in ("backend", "backend_key_bias"):
+            raise ASAGUnsupported(
+                "resolution_diagnostics needs partition statistics: use execution=partitioned, partitioned_int8 "
+                "or auto")
         if self.execution == "backend" and self.rebalances:
             raise ASAGUnsupported(
                 "text_attention_gain != 1 needs execution=partitioned, partitioned_int8, backend_key_bias or auto (exact "
@@ -324,6 +357,27 @@ class ASAGConfig:
     @property
     def rebalances(self) -> bool:
         return self.text_attention_gain != 1.0
+
+    @property
+    def compensates(self) -> bool:
+        """Resolution compensation is configured (it acts where N != N_ref)."""
+        return self.resolution_compensation > 0.0
+
+    def compensation_active(self, stage: str) -> bool:
+        """Whether compensation can be non-zero in ``stage``.
+
+        With the planner reference the planner's offset is log(1) = 0 by
+        construction, so the planner pass is never changed or re-routed.
+        """
+        if not self.compensates:
+            return False
+        return not (stage == "planner" and self.resolution_reference == "planner")
+
+    def compensation_offset(self, image_tokens: int, reference_tokens: int) -> float:
+        """beta * log(N / N_ref), the text-key logit offset of one evaluation."""
+        if image_tokens <= 0 or reference_tokens <= 0:
+            raise ASAGUnsupported("resolution compensation needs positive image-token counts")
+        return self.resolution_compensation * math.log(image_tokens / reference_tokens)
 
     @property
     def concept_inherits(self) -> bool:
@@ -402,7 +456,8 @@ class ASAGConfig:
     @property
     def identity(self) -> bool:
         """True when ASAG cannot change any model output (for any block plan)."""
-        return not self.corrects and not self.rebalances and self.text_residual_strength == 0.0
+        return (not self.corrects and not self.rebalances and self.text_residual_strength == 0.0
+                and not self.compensates and not self.resolution_diagnostics)
 
     @property
     def text_global_contrast(self) -> bool:
@@ -487,6 +542,10 @@ class ASAGConfig:
                     f"{MAX_TEXT_RESIDUAL:g}"
                 )
         active = tuple(w > 0.0 for w in correction)
+        if stage == "native" and self.compensates and self.resolution_reference == "planner":
+            raise ASAGUnsupported(
+                "resolution_reference=planner needs the Scale-Locked sampler (native sampling has no planner); "
+                "use resolution_reference=fixed_tokens")
         return OperatorPlan(
             stage=stage, stage_scale=scale, correction=correction, residual=residual,
             global_contrast=tuple(a and self.global_contrast for a in active),
@@ -496,6 +555,9 @@ class ASAGConfig:
             global_operator=self.global_operator if self.global_decomposition_active else None,
             concept_operator=self.concept_operator if self.concept_decomposition_active else None,
             partition_rebalance=self.rebalance_needs_partitions,
+            compensation=self.compensation_active(stage),
+            measures=self.resolution_diagnostics,
+            partition_compensation=self.execution != "backend_key_bias",
         )
 
     def stage_scale(self, stage: str) -> float:
@@ -533,6 +595,13 @@ class ASAGConfig:
                      f"refinement_strength_scale={self.refinement_strength_scale:g} execution={self.execution}")
         if self.anchored_fast_path != "off":
             parts.append(f"anchored_fast_path={self.anchored_fast_path}")
+        if self.compensates:
+            reference = ("planner" if self.resolution_reference == "planner"
+                         else f"fixed_tokens({self.resolution_reference_tokens})")
+            parts.append(f"resolution_compensation={self.resolution_compensation:g} "
+                         f"resolution_reference={reference}")
+        if self.resolution_diagnostics:
+            parts.append("resolution_diagnostics=on")
         return "ASAG " + " ".join(parts)
 
 
@@ -558,6 +627,12 @@ class OperatorPlan:
     global_operator: Optional[ReferenceOperator]
     concept_operator: Optional[ReferenceOperator]
     partition_rebalance: bool    # rebalancing through partitions (not a backend key bias)
+    # Resolution compensation can act in this stage (every guided block; its
+    # offset is resolved per evaluation from the image-token count).
+    compensation: bool = False
+    # resolution_diagnostics: in-window evaluations run partitioned to measure.
+    measures: bool = False
+    partition_compensation: bool = True  # compensation through partitions (not a backend key bias)
 
     @property
     def blocks(self) -> int:
@@ -567,7 +642,7 @@ class OperatorPlan:
     def identity(self) -> bool:
         """No block of this stage can change any model output."""
         return not (any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
-                    or any(r > 0.0 for r in self.residual))
+                    or any(r > 0.0 for r in self.residual) or self.compensation or self.measures)
 
     @property
     def needs_global_text(self) -> bool:
@@ -601,6 +676,8 @@ class OperatorPlan:
         """
         if self.partition_rebalance and any(self.rebalance):
             return True
+        if self.measures or (self.compensation and self.partition_compensation):
+            return True
         if self.global_operator is not None and self.text_reference and any(self.global_contrast):
             return True
         return self.concept_operator is not None and any(self.concept_contrast)
@@ -608,7 +685,8 @@ class OperatorPlan:
     @property
     def changes_image_rows(self) -> bool:
         """Some block of this stage corrects or rebalances image rows."""
-        return any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
+        return (any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
+                or self.compensation or self.measures)
 
     def corrects(self, block: int) -> bool:
         return self.global_contrast[block] or self.concept_contrast[block]

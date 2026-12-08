@@ -1653,3 +1653,161 @@ def _continuous_contrast(image, text, mass, ref_text, ref_mass, content, competi
 
 def token_step(per_token_elements: int, chunk_elements: int = CHUNK_ELEMENTS) -> int:
     return max(1, chunk_elements // max(1, per_token_elements))
+
+
+# ---------------------------------------------------------------------------
+# Resolution diagnostics: per-(block, head) image-query partition statistics
+# ---------------------------------------------------------------------------
+# Sums over (batch row, image token) samples of one evaluation. LSEs are in
+# natural-log logit units; "lme" is the log-mean-exp L - log(N) of a
+# partition, so L = log(N) + lme separates the cardinality term from the
+# score distribution. logit = L_T - L_I is the native log-odds of text
+# attention; logit_eff adds the applied text-key offset. Probabilities,
+# log-odds and LSEs are accumulated separately (their means are not
+# interchangeable).
+RES_FIELDS = (
+    "count",
+    "lse_image", "lse_image_sq", "lse_text", "lse_text_sq",
+    "logit", "logit_sq", "logit_eff",
+    "mass", "mass_sq", "mass_eff",
+    # First text reference stream (zero when none is evaluated in the block).
+    "ref_count", "lse_ref", "logit_ref", "mass_ref", "mass_ref_eff", "diff_eff", "diff_eff_sq",
+)
+RES = {name: i for i, name in enumerate(RES_FIELDS)}
+# Histogram of the native per-(token, head) log-odds, per block; values
+# outside [lo, hi) go to the edge bins.
+RES_HIST_RANGE = (-24.0, 8.0)
+RES_HIST_BINS = 64
+# Spatial summary: a RES_GRID x RES_GRID grid of normalized query positions,
+# per block, averaged over heads: count, logit, lse_text, lse_image.
+RES_GRID = 4
+RES_SPATIAL_FIELDS = ("count", "logit", "lse_text", "lse_image")
+
+
+def resolution_bins(img_ids: torch.Tensor, grid: int = RES_GRID):
+    """(bins, grid_hw) on the ids' device, without host synchronization.
+
+    ``img_ids`` is Krea 2's (batch, tokens, 3) position tensor of the
+    generated image (axis 1 row, axis 2 column). Every batch row has the same
+    grid, so row 0 defines it. ``bins`` holds each token's flat spatial bin.
+    """
+    rows, cols = img_ids[0, :, 1], img_ids[0, :, 2]
+    height = rows.amax() + 1
+    width = cols.amax() + 1
+    r = torch.div(rows * grid, height, rounding_mode="floor").clamp_(0, grid - 1)
+    c = torch.div(cols * grid, width, rounding_mode="floor").clamp_(0, grid - 1)
+    return (r * grid + c).long(), torch.stack((height, width)).double()
+
+
+class ResolutionRecord:
+    """On-device statistics of one evaluation; transferred once at collection."""
+
+    def __init__(self, meta: dict, blocks: int, heads: int, device, bins=None, grid_hw=None):
+        self.meta = dict(meta)
+        self.stats = torch.zeros((blocks, heads, len(RES_FIELDS)), dtype=torch.float64, device=device)
+        self.hist = torch.zeros((blocks, RES_HIST_BINS), dtype=torch.float64, device=device)
+        self.spatial = torch.zeros((blocks, RES_GRID * RES_GRID, len(RES_SPATIAL_FIELDS)), dtype=torch.float64,
+                                   device=device)
+        self.bins = bins
+        self.grid_hw = grid_hw
+        self.blocks_seen = set()
+
+    def accumulate(self, block: int, lse_text, lse_image, log_offset: float, token_slice,
+                   lse_ref=None) -> None:
+        """Add one chunk: (B, H, c) LSEs of image queries ``token_slice`` of ``block``."""
+        self.blocks_seen.add(block)
+        st = self.stats[block]
+        lt, li = lse_text.float(), lse_image.float()
+        logit = lt - li
+        mass = torch.sigmoid(logit)
+        eff = logit + log_offset if log_offset else logit
+        mass_eff = torch.sigmoid(eff) if log_offset else mass
+
+        def put(name, value):
+            st[:, RES[name]] += value.double().sum(dim=(0, 2))
+
+        st[:, RES["count"]] += lt.shape[0] * lt.shape[2]
+        put("lse_image", li)
+        put("lse_image_sq", li.square())
+        put("lse_text", lt)
+        put("lse_text_sq", lt.square())
+        put("logit", logit)
+        put("logit_sq", logit.square())
+        put("logit_eff", eff)
+        put("mass", mass)
+        put("mass_sq", mass.square())
+        put("mass_eff", mass_eff)
+        if lse_ref is not None:
+            lr = lse_ref.float()
+            logit_ref = lr - li
+            st[:, RES["ref_count"]] += lr.shape[0] * lr.shape[2]
+            put("lse_ref", lr)
+            put("logit_ref", logit_ref)
+            put("mass_ref", torch.sigmoid(logit_ref))
+            put("mass_ref_eff", torch.sigmoid(logit_ref + log_offset) if log_offset else torch.sigmoid(logit_ref))
+            diff = text_mass_difference(lt, lr, li, log_offset)
+            put("diff_eff", diff)
+            put("diff_eff_sq", diff.square())
+            del lr, logit_ref, diff
+        lo, hi = RES_HIST_RANGE
+        width = (hi - lo) / RES_HIST_BINS
+        index = logit.sub(lo).div_(width).floor_().clamp_(0, RES_HIST_BINS - 1).long().flatten()
+        self.hist[block].scatter_add_(0, index, torch.ones_like(index, dtype=torch.float64))
+        del index
+        if self.bins is not None:
+            bins = self.bins[token_slice]
+            per_token = (logit.double().sum(dim=(0, 1)), lt.double().sum(dim=(0, 1)), li.double().sum(dim=(0, 1)))
+            samples = float(lt.shape[0] * lt.shape[1])
+            sp = self.spatial[block]
+            sp[:, 0].index_add_(0, bins, torch.full(bins.shape, samples, dtype=torch.float64, device=bins.device))
+            for column, value in enumerate(per_token, start=1):
+                sp[:, column].index_add_(0, bins, value)
+
+    def to_host(self) -> dict:
+        out = {"meta": dict(self.meta), "fields": RES_FIELDS, "stats": self.stats.cpu(),
+               "hist": self.hist.cpu(), "hist_range": RES_HIST_RANGE,
+               "spatial_fields": RES_SPATIAL_FIELDS, "spatial": self.spatial.cpu(), "grid": RES_GRID,
+               "blocks_measured": sorted(self.blocks_seen)}
+        if self.grid_hw is not None:
+            out["meta"]["grid_hw"] = tuple(int(v) for v in self.grid_hw.cpu().tolist())
+        return out
+
+
+def summarize_resolution(host: dict) -> dict:
+    """Scalar summary of one transferred record (means over its own populations)."""
+    st = host["stats"]
+    count = st[..., RES["count"]].clamp_min(1.0)
+    n_img = host["meta"]["image_tokens"]
+    n_txt = host["meta"]["text_tokens"]
+
+    def mean(name, population="count"):
+        pop = st[..., RES[population]]
+        return (st[..., RES[name]].sum() / pop.sum().clamp_min(1.0)).item()
+
+    per_block = (st[..., RES["logit"]].sum(-1) / count.sum(-1))
+    lse_image, lse_text = mean("lse_image"), mean("lse_text")
+    out = {
+        "lse_image": lse_image, "lme_image": lse_image - math.log(n_img),
+        "lse_text": lse_text, "lme_text": lse_text - math.log(n_txt),
+        "logit": mean("logit"), "logit_eff": mean("logit_eff"),
+        "mass": mean("mass"), "mass_eff": mean("mass_eff"),
+        "logit_block_min": per_block.min().item(), "logit_block_max": per_block.max().item(),
+    }
+    head_means = st[..., RES["logit"]] / count
+    out["logit_head_std"] = head_means.std().item() if head_means.numel() > 1 else 0.0
+    if st[..., RES["ref_count"]].sum() > 0:
+        n_ref = host["meta"].get("reference_tokens") or 0
+        lse_ref = mean("lse_ref", "ref_count")
+        out.update(lse_ref=lse_ref, lme_ref=lse_ref - math.log(n_ref) if n_ref else float("nan"),
+                   logit_ref=mean("logit_ref", "ref_count"), mass_ref_eff=mean("mass_ref_eff", "ref_count"),
+                   diff_eff=mean("diff_eff", "ref_count"))
+    hist = host["hist"].sum(0)
+    total = hist.sum().item()
+    if total > 0:
+        lo, hi = host["hist_range"]
+        width = (hi - lo) / hist.numel()
+        cdf = hist.cumsum(0) / total
+        for q in (0.1, 0.5, 0.9):
+            index = int(torch.searchsorted(cdf, torch.tensor(q, dtype=cdf.dtype)).item())
+            out[f"logit_q{int(q * 100)}"] = lo + (index + 0.5) * width
+    return out

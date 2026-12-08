@@ -46,7 +46,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import FunctionType
 import sys
 import logging
@@ -98,6 +98,48 @@ class Krea2NAGUnsupported(ValueError):
     """A configuration that this NAG implementation cannot execute correctly."""
 
 
+# Refinement roles an ASAG stage override can address ("refinement" = both).
+STAGE_OVERRIDE_ROLES = ("intermediate", "final")
+
+
+@dataclass(frozen=True)
+class StageOverride:
+    """ASAG settings of one refinement role that replace the shared ones.
+
+    ``sigma_start``/``sigma_end`` replace the sigma window of that role's
+    passes; ``strength_scale`` replaces ``refinement_strength_scale`` and
+    ``resolution_compensation`` the compensation exponent (None inherits).
+    The planner always keeps the shared settings.
+    """
+    role: str
+    sigma_start: float
+    sigma_end: float
+    strength_scale: Optional[float] = None
+    resolution_compensation: Optional[float] = None
+
+    def __post_init__(self):
+        if self.role not in STAGE_OVERRIDE_ROLES:
+            raise Krea2NAGUnsupported(f"ASAG stage override role must be one of {', '.join(STAGE_OVERRIDE_ROLES)}")
+        start = _finite_number(self.sigma_start, "override sigma_start")
+        end = _finite_number(self.sigma_end, "override sigma_end")
+        if not 0.0 <= end < start <= 1.0:
+            raise Krea2NAGUnsupported(f"the {self.role} override sigma window needs 0 <= sigma_end < sigma_start <= 1")
+        object.__setattr__(self, "sigma_start", start)
+        object.__setattr__(self, "sigma_end", end)
+        for name in ("strength_scale", "resolution_compensation"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, _finite_number(value, f"override {name}"))
+
+    def describe(self) -> str:
+        parts = [f"{self.role}: sigma_window=[{self.sigma_end:g}, {self.sigma_start:g}]"]
+        if self.strength_scale is not None:
+            parts.append(f"strength_scale={self.strength_scale:g}")
+        if self.resolution_compensation is not None:
+            parts.append(f"resolution_compensation={self.resolution_compensation:g}")
+        return " ".join(parts)
+
+
 def _finite_number(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise Krea2NAGUnsupported(f"{name} must be a finite number")
@@ -126,6 +168,8 @@ class NAGSettings:
     sigma_start: float = 1.0
     sigma_end: float = 0.0
     asag: Any = None
+    # ASAG only: per-refinement-role replacements (StageOverride), at most one per role.
+    stage_overrides: tuple = ()
 
     def __post_init__(self):
         scale = _finite_number(self.scale, "nag_scale")
@@ -155,12 +199,47 @@ class NAGSettings:
         # FP32 boundaries: the representation of every evaluated sigma.
         object.__setattr__(self, "_start32", ops.f32(start))
         object.__setattr__(self, "_end32", ops.f32(end))
+        overrides = tuple(self.stage_overrides or ())
+        if overrides and self.asag is None:
+            raise Krea2NAGUnsupported("stage overrides need an ASAG configuration")
+        roles = [o.role for o in overrides]
+        if any(type(o) is not StageOverride for o in overrides) or len(set(roles)) != len(roles):
+            raise Krea2NAGUnsupported("stage overrides must be StageOverride values, at most one per role")
+        object.__setattr__(self, "stage_overrides", overrides)
+        for role in roles:
+            self.for_role(role)  # validates the effective configuration of every overridden role
+
+    def override(self, role: str) -> Optional[StageOverride]:
+        for item in self.stage_overrides:
+            if item.role == role:
+                return item
+        return None
+
+    def for_role(self, role: str) -> "NAGSettings":
+        """The settings a pass of resolution ``role`` runs with (self when not overridden)."""
+        item = self.override(role)
+        if item is None:
+            return self
+        changes = {}
+        if item.strength_scale is not None:
+            changes["refinement_strength_scale"] = item.strength_scale
+        if item.resolution_compensation is not None:
+            changes["resolution_compensation"] = item.resolution_compensation
+        try:
+            asag = replace(self.asag, **changes) if changes else self.asag
+            # The role's settings carry no overrides: they are one pass's settings.
+            return replace(self, sigma_start=item.sigma_start, sigma_end=item.sigma_end, asag=asag,
+                           stage_overrides=())
+        except Krea2NAGUnsupported:
+            raise
+        except ValueError as exc:
+            raise Krea2NAGUnsupported(f"ASAG {role} override: {exc}") from None
 
     @property
     def identity(self) -> bool:
         """True when NAG cannot change any attention output."""
         if self.asag is not None:
-            return self.asag.identity
+            return self.asag.identity and all(self.for_role(o.role).asag.identity for o in self.stage_overrides)
         return self.scale == 0.0 or self.alpha == 0.0
 
     @property
@@ -172,6 +251,9 @@ class NAGSettings:
         if stage not in STAGES:
             raise Krea2NAGUnsupported(f"unknown Krea 2 sampling stage {stage!r}")
         if self.stage_scope == "all":
+            return True
+        if self.override(stage) is not None:
+            # An override selects its role.
             return True
         if stage == "native":
             # Stock samplers have no planner/refinement passes.
@@ -206,6 +288,8 @@ class NAGSettings:
     def describe(self) -> str:
         window = (f"stage_scope={self.stage_scope} "
                   f"sigma_window=[{self.sigma_end:g}, {self.sigma_start:g}]")
+        if self.stage_overrides:
+            window += " overrides(" + "; ".join(o.describe() for o in self.stage_overrides) + ")"
         if self.asag is not None:
             return f"{self.asag.describe()} {window}"
         return (f"scale(phi)={self.scale:g} (positive coefficient {self.scale + 1.0:g}) "
@@ -294,10 +378,14 @@ class NAGStats:
     shared_direction_terms: int = 0      # anchored competition terms formed from the baseline's T - I
     weight_min: Optional[float] = None
     weight_max: Optional[float] = None
+    # Resolution compensation: (image tokens, text-key logit offset) of guided evaluations.
+    compensations: tuple = ()
     executions: tuple = ()
     routes: tuple = ()
     # On-device FP64 accumulator (krea2_guidance_ops.DIAG_FIELDS) when ASAG diagnostics are on.
     diagnostics: Optional[torch.Tensor] = None
+    # resolution_diagnostics: one krea2_guidance_ops.ResolutionRecord per measured evaluation.
+    resolution_records: list = field(default_factory=list)
 
     def note_sigma(self, sigma: float) -> None:
         self.active_sigma_min = sigma if self.active_sigma_min is None else min(self.active_sigma_min, sigma)
@@ -306,6 +394,11 @@ class NAGStats:
     def note_weight(self, weight: float) -> None:
         self.weight_min = weight if self.weight_min is None else min(self.weight_min, weight)
         self.weight_max = weight if self.weight_max is None else max(self.weight_max, weight)
+
+    def note_compensation(self, tokens: int, offset: float) -> None:
+        entry = (tokens, offset)
+        if entry not in self.compensations:
+            self.compensations = self.compensations + (entry,)
 
     def note_execution(self, name: str) -> None:
         if name not in self.executions:
@@ -697,10 +790,10 @@ class Krea2NAG:
 
     api = API_VERSION
     _FROZEN = ("settings", "negative", "inner", "stage", "stage_role", "blocks", "post_input",
-               "asag", "references", "plan")
+               "asag", "references", "plan", "reference_tokens")
 
     def __init__(self, settings: NAGSettings, negative: torch.Tensor, inner, stage: str, *,
-                 references=None, plan=None, stage_role=None):
+                 references=None, plan=None, stage_role=None, reference_tokens=None):
         if not isinstance(settings, NAGSettings):
             raise TypeError("settings must be NAGSettings")
         snapshot = negative.detach().clone()
@@ -733,8 +826,12 @@ class Krea2NAG:
                 raise Krea2NAGUnsupported("ASAG operator plan does not match the model or stage")
             set_(self, "_stage_scale", plan.stage_scale)
             set_(self, "_spec", cfg.correction_spec)
+        if plan is not None and plan.compensation and reference_tokens is None:
+            raise Krea2NAGUnsupported("ASAG resolution compensation needs its reference image-token count")
         set_(self, "plan", plan)
         set_(self, "references", streams)
+        # N_ref of resolution compensation (None: compensation cannot act in this stage).
+        set_(self, "reference_tokens", reference_tokens if plan is not None and plan.compensation else None)
 
     def __setattr__(self, name, value):
         if name in self._FROZEN:
@@ -848,7 +945,9 @@ class Krea2NAG:
         if self.asag is None:
             return True, sigma, 1.0
         weight = schedule * self._stage_scale
-        return weight > 0.0, sigma, weight
+        # Resolution compensation and measurement act at every in-window
+        # evaluation, independently of the correction's schedule weight.
+        return weight > 0.0 or self.plan.compensation or self.plan.measures, sigma, weight
 
     def active(self, options: dict) -> bool:
         """Whether NAG modifies the model evaluation described by ``options``.
@@ -917,6 +1016,33 @@ class Krea2NAG:
             out.append((kind, text))
         return out
 
+    def measurement(self, data: dict, options: dict, sigma, text_tokens: int, call) -> "ops.ResolutionRecord":
+        """Start the resolution-diagnostics record of one evaluation (on device).
+
+        Reads the evaluation's sigma once (one small host transfer per
+        evaluation, only with resolution diagnostics on); everything else
+        stays on the device until ``resolution_report``.
+        """
+        if sigma is None:
+            sigma = ops.sigma_values(options["sigmas"])[0]
+        img = data["img"]
+        bins, grid_hw = ops.resolution_bins(data["img_ids"])
+        reference = next(((kind, n) for kind, _, n in call.streams), (None, 0))
+        meta = dict(stage_role=self.stage_role, sigma=float(sigma), image_tokens=int(img.shape[1]),
+                    text_tokens=int(text_tokens), reference_kind=reference[0], reference_tokens=int(reference[1]),
+                    batch=int(img.shape[0]), compensation=float(call.compensation),
+                    compensation_reference_tokens=self.reference_tokens,
+                    schedule_weight=float(call.weight), execution=call.execution)
+        heads = self.inner.blocks[0].attn.heads
+        record = ops.ResolutionRecord(meta, self.blocks, heads, img.device, bins=bins, grid_hw=grid_hw)
+        self.stats.resolution_records.append(record)
+        return record
+
+    def resolution_report(self, stats: Optional[NAGStats] = None) -> list:
+        """Host copies of this pass's resolution-diagnostics records (one transfer each)."""
+        stats = self.stats if stats is None else stats
+        return [record.to_host() for record in stats.resolution_records]
+
     def describe_stats(self, stats: Optional[NAGStats] = None) -> str:
         s = self.stats if stats is None else stats
         window = ""
@@ -941,6 +1067,9 @@ class Krea2NAG:
                         f" reference_full_output_calls={s.reference_full_output_calls}"
                         f" shared_direction_terms={s.shared_direction_terms}"
                         if self.asag.anchored_fast_path != "off" else "")
+                     + (" resolution_compensation=" + ",".join(
+                         f"{n}tok:{o:+.4g}" for n, o in s.compensations) + f" reference_tokens={self.reference_tokens}"
+                        if s.compensations else "")
                      + f" execution={'+'.join(s.executions) or 'none'}"
                      f" routes={' | '.join(s.routes) or 'none'}{weights}")
         return text
@@ -1091,7 +1220,8 @@ class _PostInput:
         owner = self.owner
         inside, sigma, schedule = owner._schedule(options)
         weight = schedule * owner._stage_scale
-        if not inside or weight <= 0.0:
+        plan = owner.plan
+        if not inside or (weight <= 0.0 and not plan.compensation and not plan.measures):
             return data
         stats = owner.stats
         if sigma is not None:
@@ -1122,6 +1252,16 @@ class _PostInput:
         stats.note_execution(execution)
         if describe_routes(routes) not in stats.routes:
             stats.routes = stats.routes + (describe_routes(routes),)
+        compensation = 0.0
+        if plan.compensation:
+            compensation = owner.asag.compensation_offset(int(img.shape[1]), owner.reference_tokens)
+            gain = abs(owner.asag.log_gain) * max(plan.correction, default=0.0) * schedule
+            if abs(compensation) + gain > asag_config.MAX_LOG_ODDS_OFFSET:
+                raise Krea2NAGUnsupported(
+                    "Krea 2 ASAG resolution compensation %.4g (beta %g, %d image tokens, reference %d) plus the "
+                    "text_attention_gain offset exceeds the supported log-odds offset %g"
+                    % (compensation, owner.asag.resolution_compensation, int(img.shape[1]), owner.reference_tokens,
+                       asag_config.MAX_LOG_ODDS_OFFSET))
         streams = owner.reference_texts(txt, options)
         rows, start = [], txt.shape[1] + img.shape[1]
         for kind, text in streams:
@@ -1131,7 +1271,12 @@ class _PostInput:
             start += int(text.shape[1])
         call = _Call(owner, txt.shape[1], img.shape[1], sum(r[2] for r in rows),
                      streams=tuple(rows), weight=weight, schedule=schedule, execution=execution,
-                     kernel=kernel, image_kernel=image_kernel, routes=routes, lse_only_kernel=lse_only)
+                     kernel=kernel, image_kernel=image_kernel, routes=routes, lse_only_kernel=lse_only,
+                     compensation=compensation)
+        if plan.compensation:
+            stats.note_compensation(int(img.shape[1]), compensation)
+        if plan.measures:
+            call.measurement = owner.measurement(data, options, sigma, txt.shape[1], call)
         options["optimized_attention_override"] = _AttentionOverride(call, previous)
         out = dict(data)
         if streams:
@@ -1152,7 +1297,7 @@ def _check_sol_plan(cfg, plan, routes, references) -> None:
         problems.append("the image_only reference (direct_semantic, semantic_rebalance) has no text context")
     if plan.needs_concept:
         problems.append("concept guidance adds a second reference context")
-    if plan.needs_partitions or any(plan.rebalance):
+    if plan.needs_partitions or any(plan.rebalance) or plan.compensation:
         problems.append("partitioned execution and text-odds rebalancing need dense partition statistics")
     if plan.needs_global_text and any(t is None for kind, t in references if kind == "global"):
         problems.append("the zero_conditioning reference has no snapshotted length (connect the positive "
@@ -1302,7 +1447,7 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
         return "backend", None, None
     if cfg.execution == "backend_key_bias":
         unsupported = sorted({r.name for b, r in enumerate(routes)
-                              if plan.rebalance[b] and not (r.key_bias and r.rectangular)})
+                              if (plan.rebalance[b] or plan.compensation) and not (r.key_bias and r.rectangular)})
         if unsupported:
             raise Krea2NAGUnsupported(
                 "execution=backend_key_bias needs a backend that accepts a compact additive text-key bias "
@@ -1428,6 +1573,8 @@ class _Call:
     image_kernel: Any = None  # image-key partition kernel (INT8 for partitioned_int8)
     routes: tuple = ()
     lse_only_kernel: Any = None  # value-free reference LSE kernel (anchored_fast_path)
+    compensation: float = 0.0  # resolution compensation: text-key logit offset of every guided block
+    measurement: Any = None    # resolution diagnostics record of this evaluation
 
     @property
     def total(self) -> int:
@@ -1579,9 +1726,13 @@ class _AttentionOverride:
         global_coef = cfg.strength * w if plan.global_contrast[block] else 0.0
         concept_coef = cfg.concept_strength * w if plan.concept_contrast[block] else 0.0
         log_gain = cfg.log_gain * w if plan.rebalance[block] else 0.0
+        # Resolution compensation shares the text-key offset of rebalancing:
+        # the positive and every reference text partition get the same offset.
+        log_gain += call.compensation
         corrects = global_coef > 0.0 or concept_coef > 0.0
         residual = call.schedule * plan.residual[block]
-        if call.execution in ("partitioned", "partitioned_int8") and (corrects or log_gain):
+        if call.execution in ("partitioned", "partitioned_int8") and (corrects or log_gain
+                                                                      or call.measurement is not None):
             out = self._asag_partitioned(func, q, k, v, heads, options, common, block, route,
                                          global_coef, concept_coef, log_gain)
         else:
@@ -1892,6 +2043,12 @@ class _AttentionOverride:
             img_c = image[:, :, s:e].float()
             lse_i = lse_image[:, :, s:e]
             mass = ops.text_mass(lse_text[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
+            if call.measurement is not None:
+                wanted = call.measurement.meta["reference_kind"]
+                lse_first = next((lse_ref for kind, _, _, lse_ref in references
+                                  if lse_ref is not None and kind == wanted), None)
+                call.measurement.accumulate(block, lse_text[:, :, s:e], lse_i, log_gain, slice(s, e),
+                                            None if lse_first is None else lse_first[:, :, s:e])
             direction = None
             if lean:
                 txt_c = None
@@ -1994,7 +2151,7 @@ class _AttentionOverride:
 
 
 def install(model_options: dict, model_patcher, settings: NAGSettings, negative, stage: str,
-            positive=None) -> Optional[Krea2NAG]:
+            positive=None, reference_tokens: Optional[int] = None) -> Optional[Krea2NAG]:
     """Install NAG into ``model_options`` (mutated; pass a private clone).
 
     Returns the installed owner, or None when this stage is out of scope or its
@@ -2002,11 +2159,15 @@ def install(model_options: dict, model_patcher, settings: NAGSettings, negative,
     installed (no patch, no override, no appended rows). ``positive`` is used
     only by ASAG's zero_conditioning reference (its ConditioningZeroOut
     snapshot); without it the zero reference is built at the positive prompt's
-    runtime length.
+    runtime length. ``reference_tokens`` is the planner's image-token count
+    of this run (resolution compensation with ``resolution_reference=planner``).
     """
     if not isinstance(settings, NAGSettings):
         raise TypeError("settings must be NAGSettings")
-    if not settings.stage_enabled(stage) or settings.identity:
+    if not settings.stage_enabled(stage):
+        return None
+    settings = settings.for_role(stage)
+    if settings.identity:
         return None
     # Resolution-role selection is separate from the existing highres owner
     # contract used by Spectrum/ModeExplorer and ASAG refinement weighting.
@@ -2024,7 +2185,8 @@ def install(model_options: dict, model_patcher, settings: NAGSettings, negative,
         _check_asag_model(plan, inner)
         _check_asag_routes(cfg, (plan,), block_routes(inner, _override(model_options)), references)
         owner = Krea2NAG(settings, snapshot, inner, stage, references=references, plan=plan,
-                         stage_role=stage_role)
+                         stage_role=stage_role,
+                         reference_tokens=_compensation_reference(cfg, plan, reference_tokens))
     else:
         context = extract_negative_context(negative, inner)
         _check_transformer_options(model_options, registered, model_patcher)
@@ -2035,6 +2197,64 @@ def install(model_options: dict, model_patcher, settings: NAGSettings, negative,
     trans["patches"] = patches
     trans[OPTIONS_KEY] = owner
     return owner
+
+
+def report_resolution(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] = None) -> list:
+    """Log (and optionally save) one pass's resolution diagnostics; returns the host records.
+
+    One device-to-host transfer per measured evaluation, after the pass.
+    """
+    if owner.asag is None or not owner.asag.resolution_diagnostics:
+        return []
+    records = owner.resolution_report(stats)
+    for index, record in enumerate(records):
+        meta, summary = record["meta"], ops.summarize_resolution(record)
+        _LOGGER.info(
+            "Krea 2 ASAG resolution diagnostics %s eval %d: role=%s sigma=%.4f grid=%s image_tokens=%d "
+            "text_tokens=%d reference=%s:%d offset=%+.4g | lse_image=%.4g lme_image=%.4g lse_text=%.4g "
+            "lme_text=%.4g logit_mean=%.4g logit_q10/50/90=%s/%s/%s mass_mean=%.4g effective_mass_mean=%.4g "
+            "block_logit_range=[%.4g, %.4g] head_logit_std=%.4g%s",
+            label, index, meta["stage_role"], meta["sigma"], meta.get("grid_hw"), meta["image_tokens"],
+            meta["text_tokens"], meta["reference_kind"], meta["reference_tokens"], meta["compensation"],
+            summary["lse_image"], summary["lme_image"], summary["lse_text"], summary["lme_text"], summary["logit"],
+            *(f"{summary.get(k, float('nan')):.3g}" for k in ("logit_q10", "logit_q50", "logit_q90")),
+            summary["mass"], summary["mass_eff"], summary["logit_block_min"], summary["logit_block_max"],
+            summary["logit_head_std"],
+            (" | lse_ref=%.4g lme_ref=%.4g logit_ref=%.4g effective_ref_mass=%.4g effective_mass_difference=%.4g"
+             % (summary["lse_ref"], summary["lme_ref"], summary["logit_ref"], summary["mass_ref_eff"],
+                summary["diff_eff"])) if "lse_ref" in summary else "")
+    path = owner.asag.resolution_diagnostics_path
+    if path and records:
+        import os
+        import time
+        os.makedirs(path, exist_ok=True)
+        name = os.path.join(path, "asag_resolution_%s_%s_%d.pt" % (
+            time.strftime("%Y%m%d-%H%M%S"), label.replace(" ", "_"), os.getpid()))
+        torch.save({"version": 1, "configuration": owner.settings.describe(), "records": records}, name)
+        _LOGGER.info("Krea 2 ASAG resolution diagnostics %s: saved %d records to %s", label, len(records), name)
+    return records
+
+
+def _compensation_reference(cfg, plan, planner_tokens) -> Optional[int]:
+    """N_ref of resolution compensation for ``plan`` (None when it cannot act)."""
+    if not plan.compensation:
+        return None
+    if cfg.resolution_reference == "fixed_tokens":
+        return cfg.resolution_reference_tokens
+    if planner_tokens is None:
+        raise Krea2NAGUnsupported(
+            "Krea 2 ASAG resolution_reference=planner needs the planner resolution of the run (the Scale-Locked "
+            "Krea 2 sampler provides it); use resolution_reference=fixed_tokens elsewhere")
+    if isinstance(planner_tokens, bool) or not isinstance(planner_tokens, int) or planner_tokens <= 0:
+        raise Krea2NAGUnsupported("the planner image-token count must be a positive integer")
+    return planner_tokens
+
+
+def image_tokens(inner, latent_hw) -> int:
+    """Image tokens of a latent grid: Krea 2 pads each axis to the patch size."""
+    patch = int(getattr(inner, "patch", 2))
+    h, w = (int(v) for v in latent_hw)
+    return -(-h // patch) * -(-w // patch)
 
 
 def _override(model_options):
@@ -2102,7 +2322,7 @@ def _check_asag_routes(cfg, plans, routes, references) -> None:
         _check_sol_plan(cfg, plan, routes, references)
         if cfg.execution == "backend_key_bias":
             unsupported = sorted({r.name for b, r in enumerate(routes)
-                                  if plan.rebalance[b] and not (r.key_bias and r.rectangular)})
+                                  if (plan.rebalance[b] or plan.compensation) and not (r.key_bias and r.rectangular)})
             if unsupported:
                 raise Krea2NAGUnsupported(
                     "execution=backend_key_bias needs a backend that accepts a compact additive text-key bias "
@@ -2132,7 +2352,7 @@ def active_stages(model_patcher, settings: NAGSettings, stages=None) -> tuple:
     if settings.asag is None:
         return scoped
     inner = _diffusion_model(model_patcher)
-    return tuple(s for s in scoped if not _plan(settings.asag, inner, s).identity)
+    return tuple(s for s in scoped if not _plan(settings.for_role(s).asag, inner, s).identity)
 
 
 def installed(model_options: dict) -> Optional[Krea2NAG]:
@@ -2155,15 +2375,16 @@ def preflight(model_patcher, settings: NAGSettings, negative, positive=None, sta
     if settings.asag is None:
         extract_negative_context(negative, inner)
     else:
-        cfg = settings.asag
-        plans = tuple(_plan(cfg, inner, s) for s in active)
-        references, _ = _asag_references(cfg, plans, inner, positive)
-        for plan in plans:
-            _check_asag_model(plan, inner)
         options = getattr(model_patcher, "model_options", {}) or {}
         override = _override(options)
-        if attention_override_supported(override) and not is_core_sparse_override(override):
-            _check_asag_routes(cfg, plans, block_routes(inner, override), references)
+        for stage in active:
+            cfg = settings.for_role(stage).asag
+            plans = (_plan(cfg, inner, stage),)
+            references, _ = _asag_references(cfg, plans, inner, positive)
+            for plan in plans:
+                _check_asag_model(plan, inner)
+            if attention_override_supported(override) and not is_core_sparse_override(override):
+                _check_asag_routes(cfg, plans, block_routes(inner, override), references)
     for entry in positive or ():
         if (isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], dict)
                 and entry[1].get("reference_latents")):

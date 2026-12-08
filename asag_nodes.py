@@ -200,6 +200,31 @@ class Krea2ASAGSettings:
                                "qualified kernel exists, else the full-output partition (logged), and the competition "
                                "term reuses the baseline's T - I. required: auto, but fail instead of falling back. "
                                "lse_only / arithmetic_only: each optimization alone (A/B testing)."}),
+                "resolution_compensation": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05,
+                    "tooltip": "Exponent beta of image-token cardinality compensation: every image-query/text-key "
+                               "logit (positive prompt and text references alike) gets beta * log(N / N_ref), N "
+                               "the evaluation's image-token count. beta = 1 exactly cancels the log(N) growth of "
+                               "the image-key partition sum; 0 is off. Acts in every block of every in-window "
+                               "evaluation, independently of strength, block_selection, sigma_schedule and "
+                               "refinement_strength_scale. Text queries are unchanged. Needs partitioned, "
+                               "partitioned_int8, backend_key_bias or auto execution. Experimental: not "
+                               "qualified for image quality."}),
+                "resolution_reference": (list(krea2_asag.RESOLUTION_REFERENCES), {"default": "planner",
+                    "tooltip": "N_ref of resolution_compensation. planner: the planner's image-token count of the "
+                               "same run (the planner itself is unchanged; Scale-Locked sampler only). "
+                               "fixed_tokens: resolution_reference_tokens."}),
+                "resolution_reference_tokens": ("INT", {"default": 4096, "min": 16, "max": 1 << 24,
+                    "tooltip": "N_ref for resolution_reference=fixed_tokens. Krea 2 has one token per 16x16 output "
+                               "pixels (8x VAE, 2x2 patches): 4096 tokens = 1024x1024."}),
+                "resolution_diagnostics": ("BOOLEAN", {"default": False,
+                    "tooltip": "Measure per-(block, head) image-query partition statistics (log-sum-exps, "
+                               "log-mean-exps, text log-odds and masses, histograms, a 4x4 spatial summary) at "
+                               "every in-window evaluation, also when no correction is configured. Runs every "
+                               "measured block partitioned (not the selected fused route): a measurable cost. "
+                               "Reductions stay on the device; one transfer per evaluation after the pass."}),
+                "resolution_diagnostics_path": ("STRING", {"default": "",
+                    "tooltip": "Directory for the per-evaluation records (torch.save); empty logs summaries "
+                               "only."}),
             },
         }
 
@@ -212,7 +237,9 @@ class Krea2ASAGSettings:
               reference_conditioning=None, concept_conditioning=None, competition_basis="symmetric",
               concept_decomposition="inherit", concept_competition_basis="symmetric",
               concept_content_strength=1.0, concept_competition_strength=1.0, competition_anchor=0.75,
-              concept_competition_anchor=0.75, anchored_fast_path="off"):
+              concept_competition_anchor=0.75, anchored_fast_path="off", resolution_compensation=0.0,
+              resolution_reference="planner", resolution_reference_tokens=4096, resolution_diagnostics=False,
+              resolution_diagnostics_path=""):
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         if not enabled:
@@ -230,7 +257,9 @@ class Krea2ASAGSettings:
             concept_content_strength=concept_content_strength,
             concept_competition_strength=concept_competition_strength,
             competition_anchor=competition_anchor, concept_competition_anchor=concept_competition_anchor,
-            anchored_fast_path=anchored_fast_path,
+            anchored_fast_path=anchored_fast_path, resolution_compensation=resolution_compensation,
+            resolution_reference=resolution_reference, resolution_reference_tokens=resolution_reference_tokens,
+            resolution_diagnostics=resolution_diagnostics, resolution_diagnostics_path=resolution_diagnostics_path,
             text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
             text_residual_blocks=text_residual_blocks, sigma_schedule=sigma_schedule,
             refinement_strength_scale=refinement_strength_scale, block_selection=block_selection,
@@ -249,6 +278,50 @@ def build_settings(preset, *, sigma_start, sigma_end, stage_scope, **widgets) ->
     return krea2_nag.NAGSettings(scale=config.strength, tau=config.nag_tau, alpha=config.nag_alpha,
                                  stage_scope=stage_scope, sigma_start=sigma_start, sigma_end=sigma_end,
                                  asag=config)
+
+
+class Krea2ASAGStageOverride:
+    """Replace the shared ASAG window (and optionally strength and compensation) for refinement passes."""
+
+    CATEGORY = "sampling/scale_locked"
+    RETURN_TYPES = (ASAG_TYPE,)
+    RETURN_NAMES = ("asag",)
+    FUNCTION = "apply"
+    ROLES = ("intermediate", "final", "refinement")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "asag": (ASAG_TYPE, {"tooltip": "Output of Krea 2 ASAG Settings (or of another override)."}),
+            "enabled": ("BOOLEAN", {"default": True, "tooltip": "Off passes the input through unchanged."}),
+            "role": (list(cls.ROLES), {"default": "refinement",
+                "tooltip": "Passes whose settings are replaced: intermediate-resolution passes, the output-"
+                           "resolution pass, or both (refinement). The role is selected even if stage_scope "
+                           "excludes it. The planner always keeps the shared settings."}),
+            "sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                "tooltip": "Largest guided denoiser sigma of these passes (inclusive, FP32)."}),
+            "sigma_end": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                "tooltip": "Smallest guided denoiser sigma of these passes (inclusive, FP32)."}),
+            "strength_scale": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 4.0, "step": 0.05,
+                "tooltip": "Replaces refinement_strength_scale for these passes; -1 inherits it."}),
+            "resolution_compensation": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 2.0, "step": 0.05,
+                "tooltip": "Replaces resolution_compensation (beta) for these passes; -1 inherits it."}),
+        }}
+
+    def apply(self, asag, enabled, role, sigma_start, sigma_end, strength_scale, resolution_compensation):
+        if asag is None or not enabled:
+            return (asag,)
+        if not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None:
+            raise ValueError("Krea 2 ASAG Stage Override needs the output of Krea 2 ASAG Settings")
+        roles = krea2_nag.STAGE_OVERRIDE_ROLES if role == "refinement" else (role,)
+        try:
+            items = tuple(krea2_nag.StageOverride(
+                r, sigma_start, sigma_end, None if strength_scale < 0 else strength_scale,
+                None if resolution_compensation < 0 else resolution_compensation) for r in roles)
+            kept = tuple(o for o in asag.stage_overrides if o.role not in roles)
+            return (replace(asag, stage_overrides=kept + items),)
+        except ValueError as exc:
+            raise ValueError(f"Krea 2 ASAG Stage Override: {exc}") from None
 
 
 class _NativeRun:
@@ -273,6 +346,7 @@ class _NativeRun:
             diagnostics = owner.describe_diagnostics(stats)
             if diagnostics is not None:
                 logger.info("Krea 2 ASAG diagnostics (native sampling): %s", diagnostics)
+            krea2_nag.report_resolution(owner, "native", stats)
         return result
 
 
@@ -296,6 +370,9 @@ class Krea2ASAGApply:
             return (model,)
         if not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None:
             raise ValueError("Krea 2 ASAG Apply needs the output of Krea 2 ASAG Settings")
+        if asag.stage_overrides:
+            raise ValueError("Krea 2 ASAG Apply: stage overrides need the Scale-Locked sampler (native sampling "
+                             "has no refinement passes); remove the Stage Override node")
         settings = replace(asag, stage_scope="all", asag=replace(asag.asag, refinement_strength_scale=1.0))
         if not krea2_nag.preflight(model, settings, None, stages=("native",)):
             # Neutral operator: nothing to install, the model is returned unchanged.
@@ -315,9 +392,11 @@ class Krea2ASAGApply:
 NODE_CLASS_MAPPINGS = {
     "Krea2ASAGSettings": Krea2ASAGSettings,
     "Krea2ASAGApply": Krea2ASAGApply,
+    "Krea2ASAGStageOverride": Krea2ASAGStageOverride,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Krea2ASAGSettings": "Krea 2 ASAG Settings (Scale-Locked)",
     "Krea2ASAGApply": "Krea 2 ASAG Apply (Native Sampling)",
+    "Krea2ASAGStageOverride": "Krea 2 ASAG Stage Override (Scale-Locked)",
 }

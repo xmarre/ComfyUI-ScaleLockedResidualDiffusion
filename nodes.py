@@ -355,6 +355,7 @@ def _report_krea2_nag(request) -> None:
         diagnostics = owner.describe_diagnostics() if owner.asag is not None else None
         if diagnostics is not None:
             logger.info("Krea 2 ASAG diagnostics pass %d (%s): %s", index, owner.stage_role, diagnostics)
+        krea2_nag.report_resolution(owner, "pass%d-%s" % (index, owner.stage_role))
         if stats.active_forwards == 0:
             logger.warning("Krea 2 NAG pass %d (%s): no evaluated sigma was inside the NAG sigma window",
                            index, owner.stage_role)

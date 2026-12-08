@@ -493,7 +493,8 @@ def test_widget_is_appended_and_defaults_to_the_original_path():
     exec(compile(ast.Module(body=body, type_ignores=[]), str(ROOT / "asag_nodes.py"), "exec"), namespace)
     node = namespace["Krea2ASAGSettings"]()
     schema = node.INPUT_TYPES()
-    assert list(schema["optional"])[-1] == "anchored_fast_path"
+    # Later appended widgets (resolution compensation) follow it.
+    assert list(schema["optional"])[-6] == "anchored_fast_path"
     assert schema["optional"]["anchored_fast_path"][0] == list(asag.ANCHORED_FAST_PATHS)
     assert schema["optional"]["anchored_fast_path"][1]["default"] == "off"
     kwargs = dict(preset="advanced", enabled=True, strength=2.0, reference_mode="provided_conditioning",

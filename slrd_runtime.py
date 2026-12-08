@@ -686,6 +686,9 @@ class Krea2NAGRequest:
     """Invocation-local NAG configuration and the stage installations it made."""
     settings: krea2_nag.NAGSettings
     owners: list
+    # Latent (h, w) of this invocation's planner: the reference grid of ASAG
+    # resolution compensation with resolution_reference=planner.
+    planner_latent_hw: Optional[tuple] = None
 
 
 _NAG_REQUEST = contextvars.ContextVar("slrd_krea2_nag_request", default=None)
@@ -698,12 +701,21 @@ def krea2_nag_scope(settings: Optional[krea2_nag.NAGSettings]):
     A disabled invocation also sets its own (empty) request, so a nested
     invocation never inherits an enclosing invocation's NAG.
     """
-    request = None if settings is None else Krea2NAGRequest(settings, [])
+    enclosing = _NAG_REQUEST.get()
+    request = None if settings is None else Krea2NAGRequest(
+        settings, [], None if enclosing is None else enclosing.planner_latent_hw)
     token = _NAG_REQUEST.set(request)
     try:
         yield request
     finally:
         _NAG_REQUEST.reset(token)
+
+
+def note_planner_latent(lowres_latent: dict) -> None:
+    """Record the planner grid of the active NAG/ASAG request (no-op without one)."""
+    request = _NAG_REQUEST.get()
+    if request is not None:
+        request.planner_latent_hw = tuple(int(v) for v in lowres_latent["samples"].shape[-2:])
 
 
 def _with_stage_nag(model, model_options: dict, negative, stage: str, positive=None) -> dict:
@@ -713,7 +725,11 @@ def _with_stage_nag(model, model_options: dict, negative, stage: str, positive=N
         return model_options
     import comfy.model_patcher
     options = comfy.model_patcher.create_model_options_clone(model_options)
-    owner = krea2_nag.install(options, model, request.settings, negative, stage, positive=positive)
+    reference = None
+    if request.planner_latent_hw is not None:
+        reference = krea2_nag.image_tokens(krea2_nag._diffusion_model(model), request.planner_latent_hw)
+    owner = krea2_nag.install(options, model, request.settings, negative, stage, positive=positive,
+                              reference_tokens=reference)
     if owner is None:
         _LOGGER.info("Krea 2 NAG: stage=%s is outside nag_stage_scope=%s or its effective operator is an "
                      "identity; native attention", stage, request.settings.stage_scope)
@@ -1148,6 +1164,7 @@ def build_runtime_context_from_advanced(
             non_blocking=True,
         )
     lowres_latent = make_lowres_latent(highres_latent, target_megapixels)
+    note_planner_latent(lowres_latent)
 
     if sigmas.numel() == 0:
         return ScaleLockedRuntimeContext(
@@ -3283,6 +3300,7 @@ def _run_scale_locked_ksampler(
 
     highres_latent = fix_latent_channels(model, latent_image)
     lowres_latent = make_lowres_latent(highres_latent, target_megapixels)
+    note_planner_latent(lowres_latent)
     if denoise <= 0.0:
         out = clean_latent(highres_latent)
         return ScaleLockedSampleResult(output=out, lowres_planner=clean_latent(lowres_latent), denoised_output=out)

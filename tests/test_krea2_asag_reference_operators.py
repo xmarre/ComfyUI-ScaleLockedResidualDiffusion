@@ -520,7 +520,10 @@ def test_node_widget_slots_are_unchanged_and_new_widgets_are_appended():
     # The 33 saved slots (28 required, then the reference-operator widgets) are an unchanged
     # prefix; the continuous-basis coefficients follow them.
     assert list(schema["optional"]) == (["reference_conditioning", "concept_conditioning"] + NEW_WIDGETS
-                                        + ["competition_anchor", "concept_competition_anchor", "anchored_fast_path"])
+                                        + ["competition_anchor", "concept_competition_anchor", "anchored_fast_path"]
+                                        + ["resolution_compensation", "resolution_reference",
+                                           "resolution_reference_tokens", "resolution_diagnostics",
+                                           "resolution_diagnostics_path"])
     optional = schema["optional"]
     assert optional["competition_basis"][0] == list(BASES) + ["continuous"] and optional["competition_basis"][1]["default"] == "symmetric"
     assert optional["concept_decomposition"][0] == ["inherit", "independent"]
