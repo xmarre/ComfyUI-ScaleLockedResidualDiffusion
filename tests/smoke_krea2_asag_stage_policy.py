@@ -100,6 +100,56 @@ def checks(torch, model, package, package_name):
                 assert match in str(exc), str(exc)
             else:
                 raise AssertionError(f"completed-planner source accepted {bad}")
+        # -- Stage noise provenance (actual tensors) --------------------------------------------------
+        runtime = sys.modules[package_name + ".slrd_runtime"]
+        original_build = runtime._build_highres_noise
+        built = []
+
+        def recording_build(*args, **kwargs):
+            out = original_build(*args, **kwargs)
+            built.append(out.detach().clone())
+            return out
+
+        def stage_noises(**kwargs):
+            built.clear()
+            runtime._build_highres_noise = recording_build
+            try:
+                sample(model, asag=late, **kwargs)
+            finally:
+                runtime._build_highres_noise = original_build
+            return list(built)
+
+        noise = {}
+        for restart in ("coupled", "independent"):
+            for name in ("trajectory", "completed_planner_coupled_noise", "completed_planner_independent_noise"):
+                extra = {} if name == "trajectory" else dict(first_stage_source=name)
+                noise[restart, name] = stage_noises(restart_noise=restart, **extra)
+        reference = noise["coupled", "trajectory"]
+        # One noise construction per stage (no discarded first-stage construction), on every arm.
+        assert all(len(v) == len(reference) for v in noise.values()), {k: len(v) for k, v in noise.items()}
+        first = len(reference) - 2  # the last two constructions are the intermediate and final stages
+        assert first >= 0, len(reference)
+        for restart in ("coupled", "independent"):
+            trajectory = noise[restart, "trajectory"]
+            coupled = noise[restart, "completed_planner_coupled_noise"]
+            fresh = noise[restart, "completed_planner_independent_noise"]
+            # The coupled source keeps every stage's noise.
+            assert all(torch.equal(a, b) for a, b in zip(trajectory, coupled)), restart
+            # The independent source changes the first stage's noise.
+            assert not torch.equal(fresh[first], trajectory[first]), restart
+            assert all(torch.equal(a, b) for a, b in zip(trajectory[:first], fresh[:first])), restart
+        # Later stage: lifted from the first stage's noise (coupled) or its own root (independent).
+        assert not torch.equal(noise["coupled", "completed_planner_independent_noise"][first + 1],
+                               noise["coupled", "trajectory"][first + 1])
+        assert torch.equal(noise["independent", "completed_planner_independent_noise"][first + 1],
+                           noise["independent", "trajectory"][first + 1])
+        # The fresh first-stage root is independent of restart_noise.
+        assert torch.equal(noise["coupled", "completed_planner_independent_noise"][first],
+                           noise["independent", "completed_planner_independent_noise"][first])
+        summary["stage_noise"] = {"constructions_per_run": len(reference),
+                                  "independent_restarts_independent_of_source": True,
+                                  "coupled_restarts_follow_first_stage_noise": True}
+
         summary["completed_planner_source"] = {
             "final_differs_across_late_planner_windows": True,
             "blend_zero_equals_trajectory": True,

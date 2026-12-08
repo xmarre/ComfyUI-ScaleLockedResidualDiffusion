@@ -712,10 +712,13 @@ class Krea2TurboFlowAlignedRegenerate:
                                "release. trajectory (default): the clean state of the composition-locked planner "
                                "prefix; planner evaluations after the release do not reach the refinement. "
                                "completed_planner_*: the completed planner latent (blended by first_stage_blend), "
-                               "with the same release sigma, schedule, evaluation counts and later stages. "
-                               "coupled_noise keeps the trajectory's planner-lifted noise (isolates the source; the "
-                               "noise is correlated with the noise that produced the completed planner); "
-                               "independent_noise draws fresh forward noise (an ordinary restart). Needs a trajectory "
+                               "with the same first-stage release sigma, schedule and evaluation count. Later "
+                               "stages restart from the changed stage output; under trajectory_auto their restart "
+                               "sigmas and step counts can change too (regeneration_mode trajectory keeps them "
+                               "fixed). coupled_noise keeps the trajectory's planner-lifted noise (isolates the "
+                               "source; the noise is correlated with the noise that produced the completed planner); "
+                               "independent_noise draws fresh forward noise (an ordinary restart), which coupled "
+                               "restart_noise carries into later stages. Needs a trajectory "
                                "mode with an intermediate stage, the Euler first-stage sampler and zero coarse/mid "
                                "lock strengths."}),
                 "first_stage_blend": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05,

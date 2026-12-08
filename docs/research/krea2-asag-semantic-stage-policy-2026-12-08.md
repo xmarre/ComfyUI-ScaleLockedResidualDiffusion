@@ -100,15 +100,25 @@ domain). A neutral ramp multiplies by exactly 1. A reference with a zero
 multiplier at an evaluation is not encoded or propagated there.
 
 **Delivered attribution.** With `diagnostics` on and both references active,
-the delivered correction is split by the realized per-token map; the parts sum
-exactly to the delivered correction.
+the bounded correction is split by the realized per-token projection/bound map
+(bound factor held fixed). The parts sum to the bounded correction in exact
+arithmetic; the FP32 residual is reported (`attribution_residual_rms`). The
+bounded correction is not the realized displacement `out - B`, which also
+contains the rounding of the addition.
 
 **First-stage source.** `first_stage_source` replaces the first stage's clean
 component by `C_r + b (C_p - C_r)` (`C_p` the completed planner) with the
-planner-coupled noise (single-variable isolation) or fresh noise (ordinary
-restart), keeping the release sigma, schedule, evaluation counts and later
-stages. It is an initialization: the refinement denoises normally afterwards,
-and nothing anchors later evaluations to the planner.
+planner-coupled noise (single-variable isolation of the first stage's
+source) or fresh noise (ordinary restart), keeping the first stage's release
+sigma, schedule and evaluation count. It is an initialization: the
+refinement denoises normally afterwards, and nothing anchors later
+evaluations to the planner. Later stages restart from the stage below, so
+their inputs change with the source; under `trajectory_auto` their restart
+sigmas and evaluation counts are selected from those inputs and can change
+too. `regeneration_mode = trajectory` restarts every later stage at the
+release sigma and is the fixed-schedule comparator. Fresh first-stage noise
+also changes every later stage's noise with `restart_noise = coupled`, not
+with `restart_noise = independent`.
 
 **Per-evaluation provenance.** Each pass logs its effective configuration and,
 per guided evaluation, the sigma, schedule-times-stage weight, ramp
@@ -130,8 +140,8 @@ multipliers.
 
 Hold fixed: checkpoint, LoRAs, the realized prompt, seeds, sampler and
 scheduler, step count, stage sizes, `composition_lock_sigma`, restart policy
-and noise, the global reference, `anchored_fast_path`, and every widget not
-named. Run diagnostics only in separate measurement runs (they change the
+and noise (except where an arm names them), the global reference,
+`anchored_fast_path`, and every widget not named. Run diagnostics only in separate measurement runs (they change the
 execution route; see the ASAG documentation). Select seeds by failure regime
 before running arms: planner success/final failure, planner failure/final
 success, both failing, both succeeding.
@@ -139,8 +149,16 @@ success, both failing, both succeeding.
 **P1 - Handoff dependency (H1, H2).** On seeds where a later planner window
 visibly improves the completed planner:
 `trajectory` vs `completed_planner_coupled_noise` (`b` = 1, then 0.5) vs
-`completed_planner_independent_noise` (`b` = 1). Endpoints: completed planner
-(unchanged across arms), final attribute, fine geometry, identity, additions.
+`completed_planner_independent_noise` (`b` = 1). Run the arms first with
+`regeneration_mode = trajectory` (every later stage restarts at the release
+sigma: same schedule and evaluation counts in every arm), and with
+`restart_noise = independent` for the independent-noise arm so that only the
+first stage's noise differs. Then repeat under the production
+`trajectory_auto` and compare each arm's logged restart sigmas and step
+counts: where they differ, the adaptive result combines the source effect
+with the schedule's response to it and is reported as such. Endpoints:
+completed planner (unchanged across arms), final attribute, fine geometry,
+identity, additions.
 
 **P2 - Planner establishment (A).** Refinement fixed by explicit `refinement`
 override values. Planner override arms: shared; later planner window; planner

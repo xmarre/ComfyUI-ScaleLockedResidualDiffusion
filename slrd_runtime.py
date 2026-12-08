@@ -1575,12 +1575,20 @@ def _run_resolution_ladder(
     ``completed_planner_independent_noise`` replace it by
     ``C_r + first_stage_blend * (C_planner - C_r)``, ``C_planner`` the
     completed planner latent resized like the planner predictions, with the
-    same release sigma, schedule, evaluation count and later stages. The
-    coupled variant keeps the trajectory's planner-lifted noise (a
-    single-variable comparison of the clean source, whose noise is
-    correlated with the noise that generated the completed planner); the
-    independent variant draws fresh deterministic forward noise, the
-    stochastic process of an ordinary completed-latent restart.
+    same release sigma, first-stage schedule and first-stage evaluation
+    count. Later stages restart from the completed output of the stage below,
+    so their input changes with the source; with ``auto_refinement`` their
+    restart sigmas and evaluation counts are selected from that output and
+    can change too (without it, every later stage restarts at the release
+    sigma and the schedule is fixed). The coupled variant keeps the
+    trajectory's planner-lifted noise (a single-variable comparison of the
+    clean source, whose noise is correlated with the noise that generated the
+    completed planner); the independent variant draws fresh deterministic
+    forward noise, the stochastic process of an ordinary completed-latent
+    restart. That noise replaces the first stage's noise, so with
+    ``restart_noise = coupled`` every later stage, which lifts the previous
+    stage's noise, changes as well; with ``restart_noise = independent`` the
+    later stages' noise roots do not depend on the first-stage source.
 
     ``restart_noise`` selects the forward noise of completed-latent restarts
     (every stage after the first). ``coupled`` (legacy) lifts the previous
@@ -1702,7 +1710,13 @@ def _run_resolution_ladder(
         # solver draws increments, also with add_noise disabled).
         independent_increments = finished is not None and restart_noise == "independent"
         independent_restart = independent_increments and torch.count_nonzero(lowres_noise).item() > 0
-        if independent_restart:
+        # completed_planner_independent_noise: the first stage's forward noise is drawn like an
+        # independent restart root (img2img root seed domain, stage 0; later restart stages use
+        # indices >= 1). The root is selected before the stage noise is built. Euler (required)
+        # draws no stochastic increments.
+        independent_first = (finished is None and first_stage_source == "completed_planner_independent_noise"
+                             and torch.count_nonzero(lowres_noise).item() > 0)
+        if independent_restart or independent_first:
             # A completed-latent restart is a new forward corruption
             # q(x_sigma | completed source). Its noise must not be lifted from
             # the field that generated that source, so draw a fresh
@@ -1750,22 +1764,8 @@ def _run_resolution_ladder(
                 "planner-coupled (lifted from the planner noise, as the trajectory source; correlated with the noise "
                 "that generated the completed planner: an isolation arm, not an ordinary forward corruption)"
                 if first_stage_source == "completed_planner_coupled_noise" else
-                "independent forward noise (root seed domain img2img_root[0]); Euler draws no increments")
-        if (finished is None and first_stage_source == "completed_planner_independent_noise"
-                and torch.count_nonzero(lowres_noise).item() > 0):
-            # Fresh forward noise for the completed-planner source (img2img root seed domain, stage 0; later
-            # restart stages use indices >= 1). Euler draws no stochastic increments.
-            restart_root = prepare_noise(
-                lowres_latent["samples"],
-                seed=_img2img_root_seed(stochastic_seed, 0),
-                batch_inds=lowres_latent.get("batch_index"),
-                disable_noise=False,
-            ).to(device=stage_samples.device, dtype=stage_samples.dtype, non_blocking=True)
-            stage_noise = _build_highres_noise(
-                highres_latent=stage_latent, lowres_noise=restart_root, seed=seed,
-                hf_strength=nested_noise_strength, mode=noise_mode,
-            )
-            del restart_root
+                "independent forward noise (root seed domain img2img_root[0]); Euler draws no increments; "
+                "restart_noise=coupled restarts lift this noise, restart_noise=independent restarts draw their own")
 
         stage_start = release
         stage_sigmas = sigmas[stage_start:]

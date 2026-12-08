@@ -1389,13 +1389,21 @@ initialized model:
   and the legacy positional override call (window only). Ramps: exact
   identity at (1, 1), endpoint multipliers at the first and last evaluated
   knot of each pass, window-domain equivalence with the sigma schedule,
-  composed-offset checks. Delivered global/concept attribution sums to the
-  delivered correction for every bounded normalization and projection.
+  composed-offset checks, mixed-sigma rows with different multipliers
+  rejected in both domains for every ramped operator, dormant ramps neutral
+  (Spectrum forecasts, regimes and output equal to the run without them),
+  effective-zero evaluations reported as such. Delivered global/concept
+  attribution reconstructs the bounded correction for every bounded
+  normalization and projection, with its FP32 residual reported.
 - Through the Scale-Locked sampler: planner evaluations after the
   composition-lock release leave the trajectory refinement bitwise unchanged
   (different completed planners, identical final outputs); the
   completed-planner first-stage source propagates them, its blend 0 is
   bitwise the trajectory source, and its independent noise is deterministic.
+  The first stage's noise tensor is the trajectory's with the coupled source
+  and a different, single fresh draw with the independent source; later
+  stages' noise follows it with `restart_noise = coupled` and is bitwise
+  independent of the source with `restart_noise = independent`.
   None of this measures image quality
   ([research record](research/krea2-asag-semantic-stage-policy-2026-12-08.md)).
 - Every operator against a dense block-by-block reference implementation

@@ -214,9 +214,18 @@ this state; with zero coarse and mid lock strengths they reach no later stage
 either. (Band locks, when enabled, read planner predictions after the
 release.)
 
-`first_stage_source` replaces `C_r` for experiments; everything else (release
-sigma, schedule, evaluation counts, later stages, restart policy) is
-unchanged:
+`first_stage_source` replaces `C_r` for experiments. The first stage keeps
+its release sigma, schedule and evaluation count; the restart policy is
+unchanged. Later stages are not held fixed: each restarts from the completed
+output of the stage below, which the source changes. Under
+`trajectory_auto` the restart sigma and evaluation count of every later stage
+are selected from that completed output, so a different source can also
+select a different later schedule and evaluation count. With
+`regeneration_mode = trajectory` every later stage restarts at the release
+sigma with the configured schedule, so the schedule is the same for every
+source (only the stage inputs differ); use it as the fixed-schedule
+comparator, and read the per-stage `trajectory_auto restart` log lines of
+both arms to see whether an adaptive A/B also changed the later schedule.
 
 | Value | Clean component | Forward noise |
 |---|---|---|
@@ -232,7 +241,12 @@ The coupled variant changes only the clean source, so a comparison with
 `trajectory` isolates it; its noise is correlated with the noise that
 produced the completed planner, so it is not an ordinary forward corruption.
 The independent variant is that ordinary corruption (the stochastic process
-of a completed-latent restart) and changes both the source and the noise.
+of a completed-latent restart) and changes both the source and the noise. Its
+noise replaces the first stage's planner-coupled noise; with
+`restart_noise = coupled` every later stage lifts the previous stage's noise,
+so the later stages' noise changes too. With `restart_noise = independent`
+each later stage draws its own root, which does not depend on the
+first-stage source.
 Requires a trajectory mode with an intermediate stage, the Euler first-stage
 sampler and zero coarse and mid lock strengths; `compare_first_handoff` is
 rejected with it. The log reports the source, blend, release sigma, the RMS
