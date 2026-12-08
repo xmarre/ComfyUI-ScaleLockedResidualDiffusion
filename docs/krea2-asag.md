@@ -571,24 +571,152 @@ this integration.
 ### Stage overrides
 
 `Krea 2 ASAG Stage Override (Scale-Locked)` takes an ASAG configuration and
-replaces, for intermediate-resolution passes, the output-resolution pass, or
-both (`refinement`):
+replaces settings for one role: `planner`, `intermediate`, `final`, or both
+refinement roles (`refinement`). Every replacement is optional; an unset
+value inherits the shared `Krea 2 ASAG Settings` value.
 
-- `sigma_start`, `sigma_end`: the pass's sigma window (required);
-- `strength_scale`: `refinement_strength_scale` (exactly -1 inherits);
-- `resolution_compensation`: `beta` (exactly -1 inherits).
+| Widget | Replaces | Inherit |
+|---|---|---|
+| `sigma_start`, `sigma_end` | the role's sigma window | `sigma_window = inherit` |
+| `strength_scale` | `refinement_strength_scale` (refinement roles only) | -1 |
+| `resolution_compensation` | `beta` | -1 |
+| `strength` | global contrast strength | -1 |
+| `concept_strength` | concept contrast strength | -1 |
+| `text_attention_gain` | text attention gain | -1 |
+| `sigma_schedule` | the shared sigma schedule | `inherit` |
+| `*_ramp_start`, `*_ramp_end` | an operator ramp (below) | both -1 |
+| `ramp_domain` | the ramp progress domain | `inherit` |
 
-Other negative values are rejected.
+The widgets after `resolution_compensation` are appended optional inputs, so
+saved workflows keep their behavior: the window is replaced (the previous,
+mandatory behavior; `sigma_window = replace` is the default) and nothing else
+changes. Values below -1, or a ramp with only one edge set, are rejected.
 
-The planner always keeps the shared settings. An override selects its role
-even when `stage_scope` excludes it, so `stage_scope = planner_only` with a
-`final` override guides the planner and the final pass only. Overrides chain
-(the later node replaces an earlier override of the same role). Windows are
-absolute flow sigmas of each evaluation, as for the shared window; a
-composition-locked step evaluates no model and consumes no schedule state.
-Native sampling rejects overrides. The first-handoff experiment
-(`compare_first_handoff`) widens the window of the role's own settings, so its
-guided first prediction is guided whatever the role's override window.
+**Inheritance and precedence.** A role's configuration is the shared
+configuration with that role's replacements applied to a copy; the shared
+configuration is never modified, and no role's values reach another role.
+The last override node addressing a role replaces that role's whole override:
+a `refinement` override followed by a `final` override leaves the
+intermediate role with the `refinement` values and the final role with only
+the `final` node's values (its inherited fields take the shared values, not
+the earlier `refinement` values). An explicit 0 (for example `strength = 0`)
+disables that operator in the role; -1 inherits.
+
+**Absolute values and the stage multiplier.** `strength`, `concept_strength`
+and `text_attention_gain` are absolute values of the role. In refinement roles
+the stage multiplier (`refinement_strength_scale`, or the override's
+`strength_scale`) still multiplies the global and concept strengths, the log
+of the gain and the text residual, exactly as for the shared values, so a
+legacy `strength_scale` keeps its meaning. To set a refinement strength
+directly, leave `strength_scale` at 1 (or inherit a shared 1) and set
+`strength`. The planner has no stage multiplier; a planner override rejects
+`strength_scale`. Resolution compensation is not multiplied by the stage
+multiplier.
+
+**Role-local validation.** Every overridden role's configuration is validated
+when the node runs, with the same rules as the shared settings: a role
+`concept_strength > 0` needs `concept_conditioning` on the Settings node, a
+role `text_attention_gain != 1` needs partition statistics or a key-bias
+route, and a strict `anchored_fast_path` (`required`, `lse_only`,
+`arithmetic_only`) needs an eligible reference in every guided role (use
+`auto` when some role has none, for example a role with `strength = 0`).
+Reference streams are installed per role: a concept stream is propagated only
+in roles whose concept contrast is active.
+
+**Selection.** An override selects its role even when `stage_scope` excludes
+it, so `stage_scope = planner_only` with a `final` override guides the planner
+and the final pass only. Windows are absolute flow sigmas of each evaluation,
+as for the shared window; a composition-locked step evaluates no model and
+consumes no schedule state. Native sampling rejects overrides. The
+first-handoff experiment (`compare_first_handoff`) widens the window of the
+role's own settings, so its guided first prediction is guided whatever the
+role's override window.
+
+**Logging.** The sampler logs the resolved configuration of every role before
+sampling (`Krea 2 ASAG resolved <role> configuration: ...`) and, after each
+pass, the configuration the pass actually ran with and one entry per guided
+evaluation: its sigma (where read), the schedule-times-stage weight, the ramp
+multipliers (when ramped) and the compensation offset.
+
+### Operator ramps
+
+A ramp multiplies one operator by `m(u) = end + (start - end) u`, `u` in
+[0, 1], on top of the sigma schedule, block and stage multipliers:
+
+| Ramp | Multiplies |
+|---|---|
+| `global` | the global contrast coefficient |
+| `concept` | the concept contrast coefficient |
+| `gain` | `log(text_attention_gain)`: the odds multiplier is `gain^m`, a geometric interpolation in odds |
+| `compensation` | the resolution-compensation offset `beta log(N / N_ref)` |
+
+`ramp_domain` defines `u`:
+
+- `pass` (default): `u = (sigma - s_last) / (s_first - s_last)`, where
+  `s_first` and `s_last` are the first and last evaluated knots of the pass's
+  sampler sigmas (`sample_sigmas`, the penultimate entry being the last
+  evaluated knot). The first evaluation of a pass gets `start`, its last
+  evaluation `end`; a one-evaluation pass gets `start`. Solver sub-steps
+  between knots get intermediate values; values outside the knots are clamped.
+  For a first trajectory stage with a non-Euler solver, the pass's sigmas
+  include the composition-locked knots (answered by planner predictions).
+- `window`: `u` is the position in the role's guided sigma window, the domain
+  of `sigma_schedule`.
+
+With two final-stage evaluations and `pass`, `start` and `end` are exactly
+the two applied multipliers. Ramps change nothing at `(1, 1)` (the default):
+the coefficients are multiplied by exactly 1. A ramp with peak 0 disables its
+operator; a reference whose ramp is 0 at an evaluation is neither encoded nor
+propagated in that evaluation. Composed-coefficient bounds use the ramp peak;
+the composed text-key offset (ramped gain plus ramped compensation) is checked
+at every evaluation. Ramped operators are not constant, so Spectrum never
+shares forecast history between evaluations with different multipliers. The
+`pass` domain reads the pass's sigma list once per sigma tensor (a small host
+read).
+
+### Concept guidance with a matched counterfactual
+
+The concept contrast compares the positive prompt with `concept_conditioning`
+and is independent of the global (appearance) reference. For a semantic
+attribute, encode a counterfactual of the same realized prompt that removes
+the attribute (omission) or states the competing attribute (opposition), and
+change nothing else; expand wildcards once and derive both prompts from the
+same text. Omission and opposition are different interventions.
+
+At fixed Q/K/V, a competition-only contrast changes only how much each image
+token attends to text in aggregate, `(p - q)(T - I)` in the positive-anchored
+basis: it cannot by itself prefer the tokens that differ between the prompts.
+The content part, `q (T - R)` (positive-anchored) or `m (T - R)` (symmetric),
+is the difference of what the image reads from the two texts and is where a
+matched counterfactual can be attribute-specific. Neither part is spatially
+localized by construction: contextual text encoding and later blocks spread a
+one-attribute prompt difference over all tokens.
+
+`concept_decomposition = independent` gives the concept its own basis and
+weights; `concept_content_strength`, `concept_competition_strength` and
+`concept_competition_anchor` select competition-only, content-only or both.
+A content-bearing concept reads its reference value output, so it uses the
+full reference partition even when the global reference uses the value-free
+fast path; `arithmetic_only` continues to serve the eligible global reference
+(the concept term is never dropped). Cost per guided block: one reference
+text-stream propagation (reference text queries over the reference text and
+image keys) plus one image-query reference partition with value output over
+the concept's text keys; no extra image-key attention. Restrict it in stages
+and blocks with Stage Override values (`concept_strength`, ramps) and
+`block_selection`.
+
+The global and concept corrections share one bound. With `diagnostics` on, the
+log reports each reference's weighted correction, their RMS ratio and cosine
+before projection and bound (`joint_references`), the pooled bound statistics,
+and `delivered_attribution`: the delivered correction split by the realized
+per-token linear map of the projection and bound (for `correction_l1`,
+`correction_l2` and `none`; the two parts sum exactly to the delivered
+correction; `concept_energy_share` is the concept part's projection on the
+delivered correction). This attribution is exact for the realized bound
+factors and projection signs; it is not the correction each reference would
+deliver alone. `legacy_nag` normalization is affine in the correction and is
+reported as unattributable. Diagnostics read every reference value output, so
+they need `anchored_fast_path = off` or `auto`.
 
 ### Compute at refinement resolutions
 
@@ -1211,6 +1339,22 @@ prompts) is not supported by the analysis.
 Verified on CPU with the real ComfyUI Krea 2 model code and a small randomly
 initialized model:
 
+- Per-role overrides: inheritance from the shared settings only, last-node
+  precedence per role, explicit zero versus inherit, role-local reference and
+  execution validation, configuration immutability, a planner role that
+  rebalances while refinement roles keep the shared configuration object,
+  and the legacy positional override call (window only). Ramps: exact
+  identity at (1, 1), endpoint multipliers at the first and last evaluated
+  knot of each pass, window-domain equivalence with the sigma schedule,
+  composed-offset checks. Delivered global/concept attribution sums to the
+  delivered correction for every bounded normalization and projection.
+- Through the Scale-Locked sampler: planner evaluations after the
+  composition-lock release leave the trajectory refinement bitwise unchanged
+  (different completed planners, identical final outputs); the
+  completed-planner first-stage source propagates them, its blend 0 is
+  bitwise the trajectory source, and its independent noise is deterministic.
+  None of this measures image quality
+  ([research record](research/krea2-asag-semantic-stage-policy-2026-12-08.md)).
 - Every operator against a dense block-by-block reference implementation
   (maximum absolute error below 1e-5 in FP32), including the decomposition,
   one-sided projection and key-bias rebalancing.

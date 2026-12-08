@@ -155,6 +155,17 @@ def checks(torch, model, package, package_name):
                 assert all(e[0] is not None for e in entries)
         summary["ramps"] = {o.stage_role: [(e[0], round(e[2], 6)) for e in o.stats.evaluations]
                             for o in request.owners[1:]}
+        # A zero multiplier at an evaluation skips that evaluation's operator and reference stream.
+        text_ref = build(preset="advanced", strength=1.0, reference_mode="zero_conditioning",
+                         execution="partitioned", stage_scope="final_only", sigma_start=1.0, sigma_end=0.0)
+        tapered, = override_node.apply(text_ref, True, "final", 1.0, 0.0, -1.0, -1.0, sigma_window="inherit",
+                                       global_ramp_start=1.0, global_ramp_end=0.0)
+        _, request = sample(model, asag=tapered)
+        final = request.owners[0]
+        assert final.stats.forwards == 2 and final.stats.active_forwards == 1, final.describe_stats()
+        assert final.stats.reference_propagations == final.blocks, final.describe_stats()
+        summary["zero_ramp_skip"] = {"forwards": final.stats.forwards, "guided": final.stats.active_forwards,
+                                     "reference_propagations": final.stats.reference_propagations}
 
         # -- Delivered attribution with global and concept references ---------------------------------
         both = build(preset="advanced", strength=1.0, reference_mode="zero_conditioning", execution="partitioned",

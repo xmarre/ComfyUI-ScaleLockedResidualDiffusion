@@ -202,6 +202,42 @@ modes and without intermediate stages. The investigation behind this
 option, and the production comparison procedure, are in
 [High-resolution handoff investigation](krea2-highres-handoff-investigation.md).
 
+## First trajectory stage source (`first_stage_source`, experimental)
+
+The first trajectory stage starts at the composition-lock release sigma
+`s_r` from `x = s_r * noise + (1 - s_r) * C`, where the default
+(`trajectory`) clean component `C_r` is the clean state of the
+composition-locked planner prefix: the planner predictions before the
+release, resized to the stage grid, combined by the flow Euler recurrence.
+Planner evaluations after the release change the completed planner but never
+this state; with zero coarse and mid lock strengths they reach no later stage
+either. (Band locks, when enabled, read planner predictions after the
+release.)
+
+`first_stage_source` replaces `C_r` for experiments; everything else (release
+sigma, schedule, evaluation counts, later stages, restart policy) is
+unchanged:
+
+| Value | Clean component | Forward noise |
+|---|---|---|
+| `trajectory` (default) | `C_r` | planner-coupled (lifted from the planner noise) |
+| `completed_planner_coupled_noise` | `C_r + b (C_p - C_r)` | planner-coupled, as `trajectory` |
+| `completed_planner_independent_noise` | `C_r + b (C_p - C_r)` | fresh deterministic noise |
+
+`C_p` is the completed planner latent resized with the interpolation of the
+planner predictions, and `b` is `first_stage_blend` (default 1: the completed
+planner; 0: `C_r`). Both are clean components on the same grid; the blend is
+taken in the internal latent space and noise is added once, by the sampler.
+The coupled variant changes only the clean source, so a comparison with
+`trajectory` isolates it; its noise is correlated with the noise that
+produced the completed planner, so it is not an ordinary forward corruption.
+The independent variant is that ordinary corruption (the stochastic process
+of a completed-latent restart) and changes both the source and the noise.
+Requires a trajectory mode with an intermediate stage, the Euler first-stage
+sampler and zero coarse and mid lock strengths; `compare_first_handoff` is
+rejected with it. The log reports the source, blend, release sigma, the RMS
+of `C_p - C_r` and the noise provenance.
+
 ## Composition-lock release and available high-resolution intervals
 
 By default, completed-latent restart stages (later trajectory stages) use the

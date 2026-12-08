@@ -124,7 +124,9 @@ runtime and does not load weights independently.
   completed-latent restart stages independently of the planner schedule,
   `stage_profiling` (default off) enables synchronized per-stage timing, and
   `restart_noise` (default `coupled`) selects independent forward noise for
-  completed-latent restarts.
+  completed-latent restarts. `first_stage_source` (default `trajectory`,
+  experimental) can start the first trajectory stage from the completed
+  planner instead of the composition-locked prefix.
   The defaults keep the previous single-solver behavior exactly. See
   [Per-stage sampler selection](docs/krea2-highres-sampler.md).
   - **Locked steps cost no target-resolution model evaluations with any

@@ -1103,12 +1103,14 @@ class Krea2NAG:
     def negative_text(self, batch: int, device, dtype, options: dict) -> torch.Tensor:
         return self._encode("negative", self.negative, batch, device, dtype, options)
 
-    def reference_texts(self, txt: torch.Tensor, options: dict):
-        """Fused text rows of every ASAG reference stream, in sequence order."""
+    def reference_texts(self, txt: torch.Tensor, options: dict, skip=()):
+        """Fused text rows of every ASAG reference stream (except kinds in ``skip``), in sequence order."""
         batch, length = txt.shape[0], txt.shape[1]
         inner = self.inner
         out = []
         for kind, tensor in self.references:
+            if kind in skip:
+                continue
             if tensor is None:
                 # ConditioningZeroOut of the positive prompt: zeros of its length.
                 context = torch.zeros((batch, length, inner.txtlayers * inner.txtdim),
@@ -1145,6 +1147,7 @@ class Krea2NAG:
                     compensation_reference_tokens=self.reference_tokens,
                     schedule_weight=float(call.weight), stage_scale=float(self._stage_scale),
                     execution=call.execution, unmeasured_execution=call.unmeasured_execution,
+                    ramp_multipliers=list(call.ramps),
                     experiment_id=self._run_id, image_kernel=("int8" if call.image_kernel is not None
                                                             and call.image_kernel is not call.kernel else "exact"),
                     routes=describe_routes(call.routes), operator=cfg.describe())
@@ -1395,7 +1398,12 @@ class _PostInput:
         stats.note_execution(execution)
         if describe_routes(routes) not in stats.routes:
             stats.routes = stats.routes + (describe_routes(routes),)
-        streams = owner.reference_texts(txt, options)
+        # A reference whose ramp multiplier is 0 at this evaluation contributes nothing in any block:
+        # its stream is neither encoded nor propagated (streams are rebuilt at every evaluation).
+        # (Sol-Krea2 serves its snapshotted reference context itself: its streams are kept.)
+        skip = () if any(r.kind == "sol_krea2" for r in routes) else tuple(
+            kind for kind, m in (("global", ramps[0]), ("concept", ramps[1])) if m == 0.0)
+        streams = owner.reference_texts(txt, options, skip)
         rows, start = [], txt.shape[1] + img.shape[1]
         for kind, text in streams:
             if text.shape[0] != txt.shape[0] or text.shape[2] != img.shape[2]:

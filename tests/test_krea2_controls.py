@@ -204,8 +204,13 @@ def test_existing_widget_slots_and_explicit_defaults():
         "img2img_step_increment",
         # Socket-only input (no widget slot): saved widget values keep their positions.
         "asag",
+        # Appended after every earlier widget.
+        "first_stage_source",
+        "first_stage_blend",
     ]
     assert schema["optional"]["asag"][0] == "KREA2_ASAG"
+    assert schema["optional"]["first_stage_source"][1]["default"] == "trajectory"
+    assert schema["optional"]["first_stage_blend"][1]["default"] == 1.0
     assert schema["optional"]["highres_sampler_name"][0] == ["same_as_planner", *SAMPLERS]
     assert schema["optional"]["highres_sampler_name"][1]["default"] == "same_as_planner"
     assert schema["optional"]["final_sampler_name"][0] == ["same_as_highres", *SAMPLERS]
@@ -1322,3 +1327,13 @@ def test_resolution_role_preflight(scope, mode, stages, expected, monkeypatch):
     else:
         node.sample(*args, **kwargs)
         assert len(calls) == 1 and seen == [expected]
+
+
+def test_first_stage_source_is_forwarded_only_when_not_the_trajectory():
+    node, calls, args = _node()
+    node.sample(*args)
+    assert "first_stage_source" not in calls[0] and "first_stage_blend" not in calls[0]
+    node, calls, args = _node()
+    node.sample(*args, first_stage_source="completed_planner_independent_noise", first_stage_blend=0.5)
+    assert calls[0]["first_stage_source"] == "completed_planner_independent_noise"
+    assert calls[0]["first_stage_blend"] == 0.5
