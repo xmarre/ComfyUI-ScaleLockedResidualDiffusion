@@ -201,13 +201,15 @@ def analyze(records: list) -> dict:
             for kind in references:
                 for field in ("logit_ref", "diff_eff"):
                     values = series(f"ref:{kind}:{field}")
-                    if values is not None:
-                        entry[f"{kind}_{field}_slope"] = _quantiles(_slope(x, values))
+                    quantiles = None if values is None else _quantiles(_slope(x, values))
+                    if quantiles is not None and quantiles["mean"] is not None:
+                        entry[f"{kind}_{field}_slope"] = quantiles
             for name in ("base_rms", "correction_rms"):
                 values = series(name)
-                if values is not None:
-                    # d log(RMS) / d log(N) per block: 0 = magnitude unchanged with resolution.
-                    entry[f"{name}_log_slope"] = _quantiles(_slope(x, values.log()))
+                # d log(RMS) / d log(N) per block: 0 = magnitude unchanged with resolution.
+                quantiles = None if values is None else _quantiles(_slope(x, values.log()))
+                if quantiles is not None and quantiles["mean"] is not None:
+                    entry[f"{name}_log_slope"] = quantiles
             # Seed spread of the mean log-odds at each size (noise contribution).
             entry["logit_seed_std"] = [
                 torch.stack([torch.nanmean(m["logit"]) for m in by_size[n]]).std().item()

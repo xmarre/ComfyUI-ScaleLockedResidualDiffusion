@@ -641,8 +641,13 @@ class OperatorPlan:
     @property
     def identity(self) -> bool:
         """No block of this stage can change any model output."""
-        return not (any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
-                    or any(r > 0.0 for r in self.residual) or self.compensation or self.measures)
+        return not (self.operates or self.compensation or self.measures)
+
+    @property
+    def operates(self) -> bool:
+        """Some block has an operator other than resolution compensation and measurement."""
+        return (any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
+                or any(r > 0.0 for r in self.residual))
 
     @property
     def needs_global_text(self) -> bool:

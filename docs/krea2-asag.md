@@ -322,8 +322,11 @@ both masses move by the same offset, so the competition `p - q` is not
 monotone in `beta` (it decreases again once both masses saturate). It needs
 `partitioned`, `partitioned_int8`, `backend_key_bias` or `auto` execution;
 where a block already runs partitioned it adds no attention work, otherwise
-`auto` re-routes the compensated evaluations through partitions. `|b|` plus
-the gain's offset must stay within 30 nats. The pass log reports
+`auto` re-routes the compensated evaluations through partitions. An
+evaluation whose offset is 0 (its token count equals `N_ref`) and that has
+no other operator runs native attention without resolving any kernel. The
+offset each block applies (its rebalancing offset plus `b`; offsets of
+opposite sign cancel) must stay within 30 nats. The pass log reports
 `resolution_compensation=<tokens>tok:<offset>` and `reference_tokens`.
 
 ### Content and competition
@@ -572,8 +575,10 @@ replaces, for intermediate-resolution passes, the output-resolution pass, or
 both (`refinement`):
 
 - `sigma_start`, `sigma_end`: the pass's sigma window (required);
-- `strength_scale`: `refinement_strength_scale` (-1 inherits);
-- `resolution_compensation`: `beta` (-1 inherits).
+- `strength_scale`: `refinement_strength_scale` (exactly -1 inherits);
+- `resolution_compensation`: `beta` (exactly -1 inherits).
+
+Other negative values are rejected.
 
 The planner always keeps the shared settings. An override selects its role
 even when `stage_scope` excludes it, so `stage_scope = planner_only` with a
@@ -581,7 +586,9 @@ even when `stage_scope` excludes it, so `stage_scope = planner_only` with a
 (the later node replaces an earlier override of the same role). Windows are
 absolute flow sigmas of each evaluation, as for the shared window; a
 composition-locked step evaluates no model and consumes no schedule state.
-Native sampling rejects overrides.
+Native sampling rejects overrides. The first-handoff experiment
+(`compare_first_handoff`) widens the window of the role's own settings, so its
+guided first prediction is guided whatever the role's override window.
 
 ### Compute at refinement resolutions
 
@@ -1035,39 +1042,76 @@ evaluations, and change no output.
 
 `resolution_diagnostics` measures, at every in-window evaluation and in every
 block, the image-query partition statistics per head: sums of the image and
-text log-sum-exps `L_I`, `L_T` and their squares, the native and effective
-(offset) text log-odds `L_T - L_I` and masses, and for the first text
-reference stream `L_R`, its log-odds and masses and the cancellation-free
-effective mass difference. It also keeps a per-block histogram of the native
-log-odds (64 bins on [-24, 8], edge bins clamp) and a 4 x 4 grid of
-normalized query positions per block (log-odds, `L_T`, `L_I`, averaged over
-heads). Log-sum-exps, log-odds and probabilities are separate fields; their
-means are not interchangeable. `lme = L - log(N)` separates the cardinality
-term from the score distribution.
+text log-sum-exps `L_I`, `L_T` and their squares, and the native and
+effective (offset) text log-odds `L_T - L_I` and masses. For every text
+reference stream it records `L_R`, its log-odds and masses and the
+cancellation-free effective mass difference `p' - q'` (a reference partition
+exists only where that reference's correction coefficient is above 0). Where
+a block forms a correction, it records the baseline `B`, the pooled
+correction before projection, after projection (before the bound) and after
+the bound, the bound activations and mean bound factor, and, for
+positive-anchored competition, the coefficient `c` of `c (p' - q') (T - I)`.
+It also keeps a per-block histogram of the native log-odds (64 bins on
+[-24, 8], edge bins clamp) and a 4 x 4 grid of normalized query positions per
+block (log-odds, `L_T`, `L_I`, summed over heads). Log-sum-exps, log-odds and
+probabilities are separate fields; their means are not interchangeable.
+`lme = L - log(N)` separates the cardinality term from the score
+distribution. A record describes one sigma: a batch whose rows have
+different sigmas is rejected.
+
+Each record also lists the route of every measured block: `operator` (the
+block runs partitioned for its correction or offset anyway) or
+`measurement_only` (the block would otherwise run its native kernel).
 
 After each pass one line per evaluation reports role, sigma, grid, token
-counts, applied offset, mean `L_I`, `lme_image`, `L_T`, `lme_text`, mean and
-histogram quantiles (0.5-nat bins) of the log-odds, mean native and effective
-masses, the per-block range of mean log-odds and the spread over heads, and
-the reference's values. With `resolution_diagnostics_path` the full records
-are saved with `torch.save` (one file per pass).
+counts, applied offset, route and the number of `measurement_only` blocks,
+mean `L_I`, `lme_image`, `L_T`, `lme_text`, mean and histogram quantiles
+(0.5-nat bins) of the log-odds, mean native and effective masses, the
+per-block range of mean log-odds and the spread over heads, each reference's
+values and effective coefficient, and the baseline and correction RMS values
+and bound activation. With `resolution_diagnostics_path` the full records are
+saved with `torch.save`, one file per pass under a unique name (timestamp
+and random id), written to a temporary name and renamed into place.
 
-Cost: measurement needs partition statistics, so every measured block runs
-partitioned. With no correction configured, the output is the exact partition
-recombination of native attention (equal to the fused route within kernel
-rounding, not bitwise); with an active partitioned operator, diagnostics do
-not change the output. Reductions stay on the device; the evaluation's sigma
-is read once per evaluation and every record is transferred once after the
-pass. `partitioned_int8` measures with the INT8 image log-sum-exp (approximate,
-within its qualification bound). Not available with `backend` or
-`backend_key_bias` execution.
+**Output parity.** Measurement needs partition statistics. A block already on
+an operator route is measured without changing its output (bitwise). A
+`measurement_only` block computes the exact partition recombination of
+native attention instead of the native kernel (with `partitioned_int8`, an
+INT8 image partition), so its output, and the input of every later block,
+can differ slightly. Diagnostics are therefore output-neutral only when the
+record lists no `measurement_only` block; keep them off for image-quality
+comparisons unless that holds for the exact configuration.
+
+Cost: reductions accumulate in FP64, chunk by chunk; the histogram and
+position grid use no global floating-point atomics; no host read is issued
+per block (not profiled on a GPU). The evaluation's
+sigmas are read once per evaluation and every record is transferred to the
+host in one copy after the pass. The reductions touch every (image token,
+head) of every measured block: their cost at high resolutions is not
+negligible and has not been measured on a GPU. `partitioned_int8` measures
+with the INT8 image log-sum-exp (approximate, within its qualification
+bound). Not available with `backend` or `backend_key_bias` execution.
 
 `Krea 2 ASAG Resolution Probe (research)` runs one measured model evaluation
 per (grid scale, sigma, noise seed) of a completed source latent with the
-connected model and conditioning, and fits the slopes of these statistics
-against `log(N)` per block, head and sigma (`beta = -slope` of the log-odds),
-including a per-position `beta` grid. Its analysis is returned as JSON and,
-with `output_path`, saved with the records. Use
+connected model and conditioning, in one of two modes:
+
+- `native_attention` (default): every ASAG operator neutral (strength and
+  concept strength 0, gain 1, no text residual, no compensation, fast path
+  off), whatever the connected settings; measures native text/image
+  competition. No reference stream exists in this mode.
+- `production_asag`: the connected operator as configured, at stage
+  multiplier 1 over the full sigma range; measures its reference streams and
+  the correction it delivers.
+
+The analysis groups records by provenance (mode, operator, role, route, text
+and reference streams, batch, reference tokens, source latent) and fits,
+within each group, the slopes against `log(N)` per block, head and sigma:
+`beta = -slope` of the log-odds (quantiles over `beta`), the `L_I`, `lme`,
+`L_T` slopes, a per-position `beta` grid (empty cells excluded), and, where
+present, the reference log-odds and mass-difference slopes and the slope of
+`log` correction RMS. Its analysis is returned as JSON and, with
+`output_path`, saved with the records under unique names. Use
 `resolution_reference = fixed_tokens` for compensation inside the probe.
 
 ## Compatibility
@@ -1214,6 +1258,26 @@ initialized model:
 - Block, sigma and stage scheduling, FP32 window boundaries, batch
   independence, interruption cleanup, repeatability, the native apply node,
   and Spectrum forecasting with constant and ramped schedules.
+- Resolution compensation: exactly the shared text-key offset (bitwise equal
+  to the matching `text_attention_gain`, alone and with a positive-anchored
+  reference); the duplication control (restored attention and anchored
+  operator) and non-monotone competition in exact arithmetic; an equal-token
+  evaluation is bitwise native without resolving a kernel; composed offsets
+  bounded per block; the planner reference leaves the planner bitwise
+  unchanged through the sampler.
+- Stage overrides select their role and window; only -1 inherits; the
+  first-handoff experiment's guided first prediction is guided under a role
+  override that excludes the released sigma (unguided before this fix).
+- Resolution diagnostics: record statistics against direct computation (two
+  reference streams, chunking, position grid, histogram paths); correction
+  statistics leave `apply_correction` bitwise unchanged and equal the pass
+  diagnostics; bitwise output parity where every block runs its operator
+  (including `arithmetic_only`); measurement-only and mixed-route runs within
+  6e-6 of native and listed as such; mixed-sigma batches rejected; one record
+  per guided evaluation, saved under unique names.
+- Resolution probe: both measurement modes through the real model; `beta`
+  quantiles of heterogeneous exponents; provenance separation; empty cells
+  excluded.
 
 `partitioned_int8` (CPU, stand-in kernels): it is resolved only when
 requested. Its image-key kernel receives only image-over-image problems. An
@@ -1237,4 +1301,6 @@ do not run:
   one-time FP64 self-check;
 - Comfy Kitchen INT8 key-bias execution and its prepared-mask path;
 - Comfy Kitchen INT8 attention with `return_lse`;
-- the Triton LSE-only kernel on CUDA, and its time and memory effect.
+- the Triton LSE-only kernel on CUDA, and its time and memory effect;
+- the GPU cost of resolution diagnostics, and any effect of resolution
+  compensation on real images.

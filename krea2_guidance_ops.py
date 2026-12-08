@@ -1788,7 +1788,7 @@ class ResolutionRecord:
         mass_eff = torch.sigmoid(eff) if log_offset else mass
 
         def put(target, index, value):
-            # FP64 accumulation inside the reduction, without an FP64 copy.
+            # FP64 accumulation (per-chunk temporaries; the chunk bounds their size).
             target[:, index] += value.sum(dim=(0, 2), dtype=torch.float64)
 
         st[:, RES["count"]] += lt.shape[0] * lt.shape[2]

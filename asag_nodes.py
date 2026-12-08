@@ -220,11 +220,13 @@ class Krea2ASAGSettings:
                     "tooltip": "Measure per-(block, head) image-query partition statistics (log-sum-exps, "
                                "log-mean-exps, text log-odds and masses, histograms, a 4x4 spatial summary) at "
                                "every in-window evaluation, also when no correction is configured. Runs every "
-                               "measured block partitioned (not the selected fused route): a measurable cost. "
-                               "Reductions stay on the device; one transfer per evaluation after the pass."}),
+                               "measured block partitioned: blocks without an operator then use the partition "
+                               "recombination instead of their native kernel (slightly different output; the "
+                               "record lists them). Keep off for image comparisons. Reductions stay on the "
+                               "device; one transfer per evaluation after the pass."}),
                 "resolution_diagnostics_path": ("STRING", {"default": "",
-                    "tooltip": "Directory for the per-evaluation records (torch.save); empty logs summaries "
-                               "only."}),
+                    "tooltip": "Directory for the per-evaluation records (torch.save, one uniquely named file "
+                               "per pass); empty logs summaries only."}),
             },
         }
 

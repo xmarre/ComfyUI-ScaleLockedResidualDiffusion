@@ -1241,7 +1241,8 @@ class _PostInput:
             # reference token count gets offset 0.
             compensation = owner.asag.compensation_offset(int(data["img"].shape[1]), owner.reference_tokens)
             _check_offsets(owner, schedule, compensation, int(data["img"].shape[1]))
-        if weight <= 0.0 and compensation == 0.0 and not plan.measures:
+        if (weight <= 0.0 or not plan.operates) and compensation == 0.0 and not plan.measures:
+            # Nothing acts at this evaluation: native attention, no override armed.
             return data
         stats = owner.stats
         if sigma is not None:

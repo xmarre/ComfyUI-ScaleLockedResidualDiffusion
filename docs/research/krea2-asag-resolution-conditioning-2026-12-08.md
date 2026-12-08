@@ -36,9 +36,14 @@ of frequencies whose phase stays below pi/2 across the grid is 9 of 24 at a
 2 MP 2:3 planner (about 72 x 108 tokens) and 5 of 24 at a 20 MP output
 (about 228 x 342 tokens). The same semantic location therefore sees text keys
 at a roughly 3.2x larger relative offset in the final grid than in the
-planner grid. Whether Krea 2 routes text attention through the position-free
-channel (making this irrelevant) is not knowable from the code; it is
-measurable (section 6).
+planner grid. RoPE is an orthogonal rotation, not a distance decay: a larger
+offset changes the phases at which query and key components meet, and
+whether that raises or lowers a text logit depends on the learned query and
+key content of each frequency. Whether Krea 2 routes text attention through
+the position-free channel (making this irrelevant) is not knowable from the
+code. A spatial pattern in measured text log-odds does not isolate it either
+(content, image-key similarity and head specialization also vary with
+position); the fixed-Q/K experiment of section 5 does.
 
 F2. **Every stage uses the same conditioning.** `create_cfg_guider` receives
 the same `positive`/`negative` objects for the planner and for every
@@ -153,65 +158,157 @@ corrected.
 
 ## 4. Prior work, by the problem it addresses
 
-The entries below are summarized from abstracts, not from full-text
-review, and are cited for orientation only.
+The table entries are summarized from abstracts and cited for orientation.
+TIDE is discussed below from its reported method and ablation.
 
 | Problem | Work | Relation to this case |
 |---|---|---|
 | Entropy / concentration with token count | Jin et al., *Training-free Diffusion Model Adaptation for Variable-Sized Text-to-Image Synthesis* (NeurIPS 2023), attention scale `sqrt(log_T N / d)` | Temperature on all logits; addresses concentration, not the text/image balance. |
 | Concentration, high-resolution DiT | UltraImage (2025), SEGA (2026), randomized positional encodings with `log N` scaling (2025) | Entropy-guided or spectral attention scaling; image-image attention. |
 | Positional extrapolation | DyPE (2025), ResDiT (2025), position interpolation lineage | RoPE behaviour at unseen offsets; relevant to F1. |
-| Text dilution in joint attention | TIDE (2026): text anchoring against attention dilution plus step-aware temperature; Native View Attention (2026) reports text attention share falling from about 16 % to 2-4 % at 4096^2 | Closest to the hypothesis; reported for other MM-DiTs, not Krea 2. |
+| Text dilution in joint attention | TIDE (2026), see below; Native View Attention (2026) reports text attention share falling from about 16 % to 2-4 % at 4096^2 | Closest to the hypothesis; reported for other MM-DiTs, not Krea 2. |
 | Early-step text attention deficit | TSGate (2026) | Timestep dependence of image-to-text attention. |
 | Attention sinks / register tokens | *Text Template Tokens Are Implicit Semantic Registers in DiTs* (2026); attention-sink causal analysis (2026) | A uniform text-key offset also amplifies template/register tokens. |
 | Receptive field / structure | ScaleCrafter, HiDiffusion, DemoFusion, FreeSwim, PixArt-Sigma KV compression | Local structure and duplication at high resolution; not text balance. |
 | Attribute binding | Attend-and-Excite lineage, attention regulation (2024), ConceptAttention (2025), AnchorDiff (2026) | Token-selective mechanisms (candidate C). |
+
+**TIDE** (*Text-Informed Dynamic Extrapolation with Step-Aware Temperature
+Control for Diffusion Transformers*, arXiv 2603.08928, March 2026). Its
+text-anchoring component derives the same cardinality correction as this
+record: a text-specific attention bias `b = ln(lambda) = 2 ln(s)` for an
+image-area expansion `lambda` (per-axis `s`), i.e. `beta = 1` relative to the
+training resolution, reinforcing image-query/text-key scores as here. It has
+no counterpart of ASAG's reference stream, and its reference is the
+training resolution rather than a planner pass; its per-layer and per-step
+application was not checked for this record. Its ablation (Section 4.5, Table 3;
+FLUX.1-dev, 50 prompts, 4096 x 4096) separates text anchoring from its
+dynamic temperature:
+
+| Configuration | CLIP score | ImageReward | Aesthetic score |
+|---|---:|---:|---:|
+| Baseline | 23.60 | -0.44 | 5.64 |
+| Dynamic temperature only | 23.28 | -0.30 | 5.65 |
+| Text anchoring only | 26.60 | 0.66 | 6.54 |
+| Both | 26.76 | 0.86 | 6.46 |
+
+The values are as reported by the paper; they were neither reproduced nor
+re-checked against the published table for this record, and the exact bias
+placement should be confirmed in the paper before relying on a detail of
+it. Taken as reported, they are direct
+evidence on another MM-DiT that the text/image cardinality balance, rather
+than attention temperature, carries most of the prompt-adherence loss at
+high resolution, and that the analytical `beta = 1` correction helps without
+calibration. They do not transfer to Krea 2 with ASAG, LoRAs, CFG 1 and
+trajectory-locked refinement without measurement: this case differs in model,
+in starting from a completed planner composition, and in an existing
+contrastive operator whose competition term reacts non-monotonically to a
+shared offset (section 3).
 
 No prior work found establishes the scaling exponent for Krea 2 or separates
 the positional mechanism of F1 for text keys at a fixed RoPE origin.
 
 ## 5. Hypotheses and discriminating signatures
 
-| Hypothesis | Probe signature (`analyze`) |
+| Hypothesis | Signature |
 |---|---|
-| H1 pure cardinality | `beta` near 1 across blocks/heads/sigmas; `lse_image` slope 1, `lme_image` slope 0, `lse_text` slope 0; spatially uniform `beta` grid |
+| H1 pure cardinality | probe `beta` near 1 across blocks/heads/sigmas; `lse_image` slope 1, `lme_image` slope 0, `lse_text` slope 0 |
 | H2 image-score distribution change | `lme_image` slope clearly non-zero (positive: more similar keys, stronger dilution) |
-| H3 positional text-logit drift (F1) | `lse_text` slope non-zero and `beta_spatial_grid` varying from the top-left bin (small) to far bins (large) |
+| H3 positional text-logit drift (F1) | necessary: `lse_text` slope non-zero; spatially varying `beta_spatial_grid`. Sufficient only with the fixed-Q/K experiment below |
 | H4 head specialization | wide `beta` q10-q90 with a stable per-head pattern across sigmas |
-| H5 dilution irrelevant to the attribute | `beta` near 1 but compensation does not restore the attribute; then loss is in the handoff (F3 a/b) or coverage (F4) |
-| H6 coverage | extending the refinement window (arm C) restores the attribute without compensation |
+| H5 delivered guidance weakens | production-ASAG probe: effective mass difference or `correction_rms` falls with `log N` (negative `correction_rms_log_slope`), or the bound activates more often |
+| H6 coverage | extending the refinement window helps without compensation |
+| H7 text-stream change | text-query attention over image keys changes with `N`, so the text rows that later blocks read differ; an image-query offset cannot repair this |
+
+**Fixed-Q/K RoPE experiment (H3).** For a measured block, keep the pre-RoPE
+queries, keys and values of one evaluation and compare the image-query text
+partition under the native positions with the same partition under positions
+scaled back to the reference grid:
+
+```
+L_T^native     = LSE_j( q_I(x, y) . k_T,j / sqrt(d) )          q_I(x, y) = R(x, y) q_I
+L_T^normalized = LSE_j( R(x / s_x, y / s_y) q_I . k_T,j / sqrt(d) )
+Delta_RoPE     = L_T^normalized - L_T^native
+```
+
+Text keys sit at the origin (`R(0) = identity`), so `k_T` is the same in
+both. RoPE rotations of one frequency compose additively in phase, so
+`R(x / s, y / s) q_I = R(-(1 - 1/s) x, -(1 - 1/s) y) q_I(x, y)`: the
+normalized partition needs only a per-token rotation of the already rotated
+image queries and one more text-key partition (linear in image tokens,
+`N_I x N_T`), no further image-key attention. The image-key partition is left
+unchanged, so `Delta_RoPE` is the positional contribution to the text side at
+that block with everything else fixed. A systematic `Delta_RoPE` that grows
+with `s` and with distance from the origin supports H3; one near 0 rejects it
+for that block. A correction suggested by a positive result would rescale
+positions for image-to-text logits only, leaving image-to-image geometry (and
+high-resolution detail) untouched. This experiment is designed, not
+implemented: it must use the model's own frequency layout and position ids,
+and it is warranted once the probe shows a non-zero `lse_text` slope or a
+structured spatial grid.
+
+**Text-query direction (H7).** Text queries attend over `[text | image]`
+too; their image partition also grows with `N`, so the text features that
+every later block uses as keys and values change with resolution. Measuring
+it needs text-query partition statistics (`L_I` and `L_T` for text queries),
+which the current records do not collect.
+
+**Interpretation limits.** A successful intervention shows that more text
+influence helps under the tested conditions, not that cardinality dilution
+caused the loss. A failed compensation does not exclude dilution: `beta` may
+be wrong for the relevant heads, the positive/reference competition can
+saturate (section 3), or the attribute can be lost before the first guided
+evaluation (F3 a/b).
 
 ## 6. Implementation (this branch)
 
 * **Resolution diagnostics** (`resolution_diagnostics`, partitioned
   execution): per evaluation, per block and head, sums of `L_I`, `L_T`,
-  their squares, native and effective log-odds, masses, the first text
-  reference's `L_R`, log-odds, masses and the cancellation-free effective
-  mass difference; a per-block histogram of native log-odds (64 bins on
-  [-24, 8]); a 4 x 4 grid of normalized query positions per block (log-odds,
-  `L_T`, `L_I`). Probabilities, log-odds and LSEs are kept separately.
-  Metadata: role, sigma, image/text/reference token counts, grid, applied
-  offset. Everything stays on the device; one transfer per evaluation after
-  the pass; optional `torch.save` records. With no correction configured the
-  evaluation is measured with the exact partition recombination of native
-  attention (verified within 6e-6 of the native model on the fixture); with
-  an active operator the output is bitwise unchanged by diagnostics.
+  their squares, native and effective log-odds and masses; for **every** text
+  reference stream `L_R`, its log-odds, masses and the cancellation-free
+  effective mass difference; per block, where a correction is formed, the
+  baseline, pre-projection, pre-bound and bounded correction squares and the
+  bound activations, and the effective positive-anchored coefficient
+  `c (p' - q')`; a per-block histogram of native log-odds (64 bins on
+  [-24, 8]); a 4 x 4 grid of normalized query positions per block. Metadata:
+  role, sigma (mixed-sigma batches are rejected), token counts, grid, applied
+  offset, operator, route and the route of every measured block (`operator`,
+  or `measurement_only` where the block would otherwise run its native
+  kernel). Reductions accumulate in FP64 chunk by chunk; the histogram and
+  spatial grid use no global floating-point atomics; one device-to-host
+  transfer per evaluation after the pass.
+* **Diagnostics parity.** With every measured block already on an operator
+  route, diagnostics do not change the output (bitwise on the fixture, also
+  for the anchored fast path and together with the pass diagnostics). A
+  block re-routed only for the measurement computes the exact partition
+  recombination of native attention instead of the native kernel (and with
+  `partitioned_int8` an INT8 image partition), so its output, and every later
+  block's input, can differ: on the fixture by about 3e-6 for a selection
+  that corrects one of three blocks. Records list these blocks.
 * **Resolution compensation** (`resolution_compensation = beta`,
   `resolution_reference = planner | fixed_tokens`): text-key offset
   `beta log(N / N_ref)` for image queries in every block of every in-window
   evaluation, shared by the positive and every text-reference partition,
   added to the `text_attention_gain` offset (verified bitwise equal to the
-  matching gain on the fixture). `N` is the evaluation's actual image-token
-  count after patch padding; `N_ref` the planner's token count of the same
-  run, so the planner offset is 0 by construction and the planner is never
-  re-routed (verified bitwise). Text queries are unchanged.
+  matching gain on the fixture). The composed offset is bounded per block.
+  `N` is the evaluation's actual image-token count after patch padding;
+  `N_ref` the planner's token count of the same run, so the planner offset
+  is 0 by construction and the planner is never re-routed (verified
+  bitwise). An evaluation whose offset is 0 and that has no other operator
+  returns before any kernel is resolved. Text queries are unchanged.
 * **Stage overrides** (`Krea 2 ASAG Stage Override`): replace the sigma
   window, `refinement_strength_scale` and/or `beta` of intermediate, final or
-  both refinement roles; the planner keeps the shared settings.
+  both refinement roles; the planner keeps the shared settings. The
+  first-handoff experiment widens the window of the role's own settings.
 * **Resolution probe** (`Krea 2 ASAG Resolution Probe`): matched-state
   measurement, one evaluation per (grid scale, sigma, seed) of a shared
-  completed latent with the production model and conditioning, plus the
-  slope fit of section 5.
+  completed latent with the production model and conditioning, in two
+  modes: `native_attention` (every ASAG operator neutral; native
+  text/image competition, no reference stream) and `production_asag` (the
+  connected operator at stage multiplier 1; reference streams and the
+  delivered correction are measured). The analysis separates records with
+  different provenance, takes `beta` quantiles over `beta` itself, excludes
+  empty spatial cells, and fits slopes of the reference statistics and of
+  `log correction_rms`.
 
 Candidate B (calibrated per block/head/sigma exponents) and candidate C
 (token- or head-selective, matched-prompt concept reinforcement) are not
@@ -221,45 +318,69 @@ matched-prompt path for C.
 
 ## 7. Qualification protocol (real checkpoint)
 
-Keep seeds, prompt, LoRAs and the planner identical across arms (planner
-parity is guaranteed for refinement-only arms by construction and should be
-confirmed bitwise from the saved planner latent).
+**Reproducibility first.** Fix the effective seed and the fully expanded
+positive conditioning (a wildcard or seed-generator upstream of the sampler
+must not re-roll between arms), keep prompt, LoRAs and planner settings
+identical, and confirm from the saved planner latent that the planner output
+is bitwise identical across arms. The refinement policy may choose a
+different restart sigma ladder when the intermediate image changes: record
+the evaluated sigmas of every pass (pass log); if they differ between arms,
+repeat the comparison with a fixed ladder before attributing a difference to
+attention alone.
 
-1. **Probe** (no sampling change): save the completed planner latent of the
-   failing seed (handoff diagnostics), run the probe with scales
-   `1.0,1.5,2.0,3.162`, sigmas `0.9,0.75,0.6,0.5`, 3 seeds, the production
-   ASAG settings at strength 0, `execution=partitioned` (exact LSE) if memory
-   allows, else `partitioned_int8` (approximate image LSE). Read `beta`,
-   slopes and the spatial grid (section 5).
-2. **Coverage control (arm C)**: Stage Override `refinement`, sigma
-   1.0 -> 0.0, `strength_scale -1`, `resolution_compensation -1`.
-3. **Compensation only (arm B1)**: Stage Override `refinement`, sigma
-   1.0 -> 0.5 (unchanged window), `resolution_compensation 1.0`.
-4. **Both (arm B2)**: window 1.0 -> 0.0 with `resolution_compensation` at the
-   probe's median `beta` (or 1.0).
-5. Optionally `beta` 0.5 to bracket.
+**Phase 1 - four matched generations (factorial, diagnostics off).** Keep the
+production ASAG settings; insert a Stage Override (`refinement`) between ASAG
+Settings and the sampler. Use the same `beta` in both compensated arms.
 
-Score per arm: attribute retention conditional on planner success and
-unconditional success (eye aspect ratio from facial landmarks for the wink;
-distinguish closure from squint, occlusion and malformed eyes), identity and
-composition against the planner, anatomy, texture, seed diversity, wall time
-and peak allocation. Global CLIP-type scores are secondary.
+| Arm | Refinement window | `resolution_compensation` |
+|---|---|---|
+| A baseline | 1.0 -> 0.5 | 0 |
+| B compensation | 1.0 -> 0.5 | 1.0 |
+| C coverage | 1.0 -> 0.0 | 0 |
+| D both | 1.0 -> 0.0 | 1.0 |
 
-Interpretation: B1 restores and C does not -> dilution during refinement;
-C restores and B1 does not -> coverage; neither -> handoff (F3 a/b) or
-non-cardinality mechanisms, run the probe's spatial grid and the existing
-first-handoff experiment; B2 needed -> both.
+With `beta = 1` and the planner reference the text-odds gain is the area
+ratio to the planner (for a 2 MP planner: about 3.16x at 6.3 MP, 10x at
+20 MP). It multiplies odds, not the attention output or the ASAG strength.
+Keep resolution diagnostics off for image comparisons (they can re-route
+blocks; see section 6).
+
+**Phase 2 - minimal attention probe.** On the failing seed's completed
+planner latent: scales `1.0,1.778,3.162`, the two refinement sigmas the
+baseline log shows (one inside, one below the original window), 1 seed;
+`measurement = native_attention` and, separately, `production_asag` with the
+production settings. Prefer `execution = partitioned` (exact image LSE) where
+memory allows. Read `beta` and its spread, the `lme_image` and `lse_text`
+slopes, the spatial grid, and in the production run the reference
+mass-difference and `correction_rms` slopes. Extend to more seeds and every
+evaluated sigma once a signal justifies it; calibrated `beta` values are a
+later arm, not part of the factorial.
+
+**Scoring.** Attribute retention conditional on planner success, and
+unconditional success (for an eye state: eye aspect ratio from facial
+landmarks; separate closure from squint, occlusion and malformed eyes);
+identity and composition against the planner; anatomy and texture; seed
+diversity; wall time and peak allocation. Global CLIP-type scores are
+secondary.
+
+**Reading the factorial.** B and D over A and C indicate that more text
+influence during refinement helps; C over A, coverage; an interaction (D
+only) both. None of these alone identifies the mechanism (section 5,
+interpretation limits); the probe and, if warranted, the fixed-Q/K
+experiment do. No arm helping points to the handoff (F3 a/b) or to a
+non-cardinality mechanism; the existing first-handoff experiment separates
+the two handoffs.
 
 ## 8. Reassessment once evidence exists
 
 * If `beta` is near 1 and compensation restores attributes, the production
   ASAG strength 2.0 may be partly compensating dilution; test lower strength
   with compensation.
-* If the spatial grid shows positional drift (H3), raw token-count
-  compensation is the wrong correction: a positional correction for text keys
-  (evaluating image-to-text logits at planner-scaled query positions, which
-  partitioned execution permits at linear cost) becomes the leading
-  candidate.
+* If the fixed-Q/K experiment shows positional drift (H3), raw token-count
+  compensation is the wrong correction: image-to-text position scaling
+  becomes the leading candidate.
+* If `correction_rms` falls with `N` while masses are restored, the bound or
+  the projection, not the attention balance, limits the delivered guidance.
 * Improved refinement conditioning may permit a lower composition lock or
   fewer refinement evaluations; neither follows automatically.
 * The single-stream text-at-origin design is shared by other DiTs with
@@ -272,6 +393,10 @@ No real-checkpoint measurement has been made: no Krea 2 scaling exponent,
 timing or image-quality result is claimed. The CPU fixture's `beta` (about
 1.06 on random weights) is a plumbing check only. Diagnostics on
 `partitioned_int8` inherit the INT8 image-LSE error bound (see the quantized
-partition record). The compensation is uniform over text tokens and blocks;
-it cannot target an attribute and also raises attention to template or
-register tokens.
+partition record). Diagnostic overhead on a GPU is unmeasured: at about
+78,000 image tokens, 48 heads and 28 blocks every measured evaluation reduces
+about 10^8 (token, head) samples per statistic; the reductions run on the
+device without host synchronization, but their cost relative to the
+attention itself must be measured before long campaigns. The compensation is
+uniform over text tokens and blocks; it cannot target an attribute and also
+raises attention to template or register tokens.

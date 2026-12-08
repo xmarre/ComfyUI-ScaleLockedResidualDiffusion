@@ -6,7 +6,11 @@ matching text_attention_gain, with and without a positive-anchored
 reference), measurement-only diagnostics reproduce native attention and
 collect one record per evaluation, diagnostics on/off output parity, the
 planner reference leaves the planner bitwise unchanged, stage overrides
-select their role and window, and records are saved. These are execution
+select their role and window, records carry every reference stream, the
+correction statistics and each block's route, mixed-route parity is bounded
+rather than bitwise, mixed-sigma batches are rejected, the probe runs in
+both measurement modes with unique files, and the first-handoff experiment
+widens a role's own window. These are execution
 and numerical checks; they establish nothing about image quality, GPU
 backends or speed.
 """
@@ -40,13 +44,13 @@ def transformer_checks(torch, model, base, nag, asag):
     provided = torch.randn(1, 5, 32, generator=g)
     results = {}
 
-    def run(cfg, stage="final", window=(1.0, 0.0), reference_tokens=None):
+    def run(cfg, stage="final", window=(1.0, 0.0), reference_tokens=None, sigmas=(0.6, 0.6)):
         settings = nag.NAGSettings(asag=cfg, sigma_start=window[0], sigma_end=window[1])
         options = {}
         owner = nag.install(options, model, settings, None, stage, positive=[[pos_entry, {}]],
                             reference_tokens=reference_tokens)
         trans = dict(options.get("transformer_options", {}))
-        trans.update({"sigmas": torch.full((2,), 0.6), "cond_or_uncond": [0]})
+        trans.update({"sigmas": torch.tensor(sigmas), "cond_or_uncond": [0]})
         with torch.no_grad(), owner.run_scope() as stats:
             out = inner(x, timesteps, positive, transformer_options=trans)
             owner.verify()
@@ -79,11 +83,12 @@ def transformer_checks(torch, model, base, nag, asag):
                                                     resolution_reference="fixed_tokens",
                                                     resolution_reference_tokens=n_ref))
     assert nag.install({}, model, settings, None, "final") is None
-    # Equal resolution (N = N_ref): zero offset, the evaluation is not re-routed.
+    # Equal resolution (N = N_ref): zero offset, known before any kernel is resolved; the
+    # evaluation returns before arming an override (no route, no reference rows).
     same, owner, stats = run(asag.ASAGConfig(execution="partitioned", strength=0.0, resolution_compensation=1.0,
                                              resolution_reference="fixed_tokens",
                                              resolution_reference_tokens=tokens))
-    assert stats.compensations == ((tokens, 0.0),) and stats.rebalanced_calls == 0
+    assert stats.compensations == () and stats.active_forwards == 0 and stats.executions == ()
     assert stats.partition_attention_calls == 0 and torch.equal(same, native)
     results["equal_resolution_native_bitwise"] = True
 
@@ -95,8 +100,10 @@ def transformer_checks(torch, model, base, nag, asag):
     host = owner.resolution_report(stats)[0]
     meta = host["meta"]
     assert meta["image_tokens"] == tokens and meta["text_tokens"] == 3 and meta["grid_hw"] == (3, 5)
-    assert meta["reference_kind"] is None and abs(meta["sigma"] - 0.6) < 1e-6
+    assert meta["reference_streams"] == [] and abs(meta["sigma"] - 0.6) < 1e-6
     assert host["blocks_measured"] == list(range(blocks))
+    # Every block was re-routed only for the measurement: recorded as such.
+    assert meta["measurement_only_blocks"] == list(range(blocks))
     counts = host["stats"][..., 0]
     assert torch.all(counts == 2 * tokens), counts
     assert host["hist"].sum().item() == blocks * inner.heads * 2 * tokens
@@ -114,14 +121,63 @@ def transformer_checks(torch, model, base, nag, asag):
     on, owner, stats = run(asag.ASAGConfig(resolution_diagnostics=True, **production))
     assert torch.equal(off, on)
     host = owner.resolution_report(stats)[0]
-    assert host["meta"]["reference_kind"] == "global" and host["meta"]["reference_tokens"] == 5
+    assert host["meta"]["reference_streams"] == [("global", 5)]
+    assert host["meta"]["measurement_only_blocks"] == []  # every block runs its operator anyway
     st = host["stats"]
     ref = nag.ops.RES
-    assert torch.all(st[..., ref["ref_count"]] == 2 * tokens)
+    assert torch.all(host["refs"][..., 0, nag.ops.REF["count"]] == 2 * tokens)
     # Effective log-odds = native + offset for every (block, head).
     torch.testing.assert_close(st[..., ref["logit_eff"]] - st[..., ref["logit"]],
                                st[..., ref["count"]] * 0.5 * math.log(tokens / n_ref), rtol=1e-9, atol=1e-6)
-    results["diagnostics_parity_bitwise"] = True
+    summary = nag.ops.summarize_resolution(host)
+    assert summary["correction_rms"] > 0 and summary["base_rms"] > 0
+    assert summary["correction_pre_bound_rms"] >= summary["correction_rms"] - 1e-12
+    assert 0.0 <= summary["bound_active_fraction"] <= 1.0
+    assert "coefficient_mean" in summary["references"]["global"]
+    results["diagnostics_parity_bitwise"] = {k: summary[k] for k in (
+        "base_rms", "correction_pre_projection_rms", "correction_pre_bound_rms", "correction_rms",
+        "bound_active_fraction")}
+
+    # The production fast path (arithmetic_only) is measured without changing its output.
+    fast = dict(production, anchored_fast_path="arithmetic_only")
+    off, _, _ = run(asag.ASAGConfig(**fast))
+    on, owner, stats = run(asag.ASAGConfig(resolution_diagnostics=True, **fast))
+    assert torch.equal(off, on) and stats.shared_direction_terms > 0
+    assert "correction_rms" in nag.ops.summarize_resolution(owner.resolution_report(stats)[0])
+    results["arithmetic_only_parity_bitwise"] = True
+
+    # With the pass diagnostics on as well, both receive the same correction statistics.
+    full = dict(production, anchored_fast_path="off", diagnostics=True)
+    off, plain_owner, plain_stats = run(asag.ASAGConfig(**full))
+    on, owner, stats = run(asag.ASAGConfig(resolution_diagnostics=True, **full))
+    assert torch.equal(off, on)
+    record = owner.resolution_report(stats)[0]["correction"].sum(0)
+    D = nag.ops.DIAG
+    for name in ("correction_sq", "pre_bound_sq", "clipped", "correction_elements"):
+        a, b = stats.diagnostics[D[name]].item(), plain_stats.diagnostics[D[name]].item()
+        assert math.isclose(a, b, rel_tol=1e-12), (name, a, b)
+        assert math.isclose(record[D[name]].item(), a, rel_tol=1e-12), (name, record[D[name]].item(), a)
+    results["pass_diagnostics_agree"] = True
+
+    # Mixed routes: only block 0 corrects. The measurement re-routes the other blocks through
+    # partitions, so diagnostics on/off parity is not bitwise there; the record says which blocks.
+    mixed = dict(production, resolution_compensation=0.0, block_selection="0")
+    off, _, _ = run(asag.ASAGConfig(**mixed))
+    on, owner, stats = run(asag.ASAGConfig(resolution_diagnostics=True, **mixed))
+    meta = owner.resolution_report(stats)[0]["meta"]
+    assert meta["block_routes"][0] == "operator"
+    assert meta["measurement_only_blocks"] == list(range(1, blocks)), meta["block_routes"]
+    error = (off - on).abs().max().item()
+    assert error < 1e-4, error
+    results["mixed_routes"] = {"measurement_only_blocks": meta["measurement_only_blocks"], "max_abs": error}
+
+    # A record describes one sigma: mixed-sigma batches are rejected.
+    try:
+        run(asag.ASAGConfig(execution="auto", strength=0.0, resolution_diagnostics=True), sigmas=(0.6, 0.5))
+    except RuntimeError as exc:
+        assert "different sigmas" in str(exc), str(exc)
+    else:
+        raise AssertionError("a mixed-sigma batch was measured")
     return results
 
 
@@ -196,6 +252,13 @@ def node_checks(torch, base, model, package, package_name):
     assert sorted(o.role for o in both.stage_overrides) == ["final", "intermediate"]
     passthrough, = override_node.apply(planner_only, False, "final", 0.6, 0.0, -1.0, 1.0)
     assert passthrough is planner_only
+    for bad in ((-0.5, 1.0), (-1.0, -0.25)):
+        try:
+            override_node.apply(planner_only, True, "final", 0.6, 0.0, *bad)
+        except ValueError as exc:
+            assert "-1 (inherit)" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"Stage Override accepted {bad}")
     summary["overrides"] = {"roles": roles, "final_window": [0.0, 0.6],
                             "final_compensations": final.stats.compensations}
 
@@ -217,6 +280,21 @@ def node_checks(torch, base, model, package, package_name):
         summary["diagnostics_records"] = {"records": len(records), "roles": roles, "image_tokens": tokens,
                                           "sigmas": [round(r["meta"]["sigma"], 4) for r in records]}
 
+    # Planner-only window whose only planner sigma has schedule weight 0: rejected as ineffective, but
+    # accepted when resolution diagnostics (or compensation) act there independently of the weight.
+    edge = dict(preset="advanced", stage_scope="planner_only", sigma_start=1.0, sigma_end=0.99,
+                sigma_schedule="linear_rise", execution="auto")
+    try:
+        sample(model, asag=build(**edge))
+    except ValueError as exc:
+        assert "weight 0" in str(exc), str(exc)
+    else:
+        raise AssertionError("a planner window with only zero-weight sigmas was accepted")
+    _, request = sample(model, asag=build(resolution_diagnostics=True, **edge))
+    assert [o.stage_role for o in request.owners] == ["planner"]
+    assert len(request.owners[0].stats.resolution_records) == 1
+    summary["planner_zero_weight_measured"] = True
+
     # Native sampling: the planner reference has no planner.
     try:
         apply_node.apply(model, comp)
@@ -235,23 +313,76 @@ def node_checks(torch, base, model, package, package_name):
     else:
         raise AssertionError("native Apply accepted stage overrides")
     # Matched-state probe: one measured evaluation per (scale, sigma, seed), fitted slopes.
+    asag = sys.modules[package_name + ".krea2_asag"]
     probe = package.NODE_CLASS_MAPPINGS["Krea2ASAGResolutionProbe"]()
     source = {"samples": torch.randn(1, 16, 8, 12, generator=g)}
-    probe_settings = build(preset="advanced", strength=0.0, sigma_end=0.0, execution="auto")
-    with tempfile.TemporaryDirectory() as directory:
-        out = probe.probe(model, positive, source, probe_settings, "1.0,1.5,2.0", "0.8,0.5", 2, 3, "bicubic",
-                          directory)
-        saved = torch.load(next(Path(directory).glob("*.pt")), weights_only=False)
-    analysis = json.loads(out["result"][0])
-    assert len(saved["records"]) == 3 * 2 * 2
-    assert sorted(analysis["sigmas"]) == ["0.5", "0.8"]
-    entry = analysis["sigmas"]["0.8"]
-    assert entry["image_tokens"] == [24, 54, 96] and entry["realizations"] == [2, 2, 2], entry["image_tokens"]
-    assert len(entry["beta"]["per_block"]) == len(base.diffusion_model.blocks)
-    assert len(entry["beta_spatial_grid"]) == 4 and all(math.isfinite(v) for row in entry["beta_spatial_grid"]
-                                                        for v in row)
-    summary["probe"] = {s_: {"beta": e["beta"]["q50"], "lme_image_slope": e["lme_image_slope"]["mean"]}
-                        for s_, e in analysis["sigmas"].items()}
+    # A production-like operator (arithmetic_only fast path, strength 2) cannot itself run at strength 0;
+    # native_attention neutralizes it, production_asag measures it with its reference stream.
+    production = nag.NAGSettings(asag=asag.ASAGConfig(
+        preset="advanced", strength=2.0, reference_mode="provided_conditioning",
+        reference=torch.randn(1, 5, 32, generator=g), competition_basis="positive_anchored", content_strength=0.0,
+        competition_strength=1.0, normalization="correction_l2", execution="partitioned",
+        anchored_fast_path="arithmetic_only"), sigma_start=1.0, sigma_end=0.5)
+    summary["probe"] = {}
+    for mode in ("native_attention", "production_asag"):
+        with tempfile.TemporaryDirectory() as directory:
+            out = probe.probe(model, positive, source, production, "1.0,1.5,2.0", "0.8,0.5", 2, 3, "bicubic",
+                              directory, mode)
+            again = probe.probe(model, positive, source, production, "1.0,2.0", "0.8", 1, 3, "bicubic",
+                                directory, mode)
+            files = sorted(p.name for p in Path(directory).iterdir())
+            assert len(files) == 4 and not any(name.endswith(".partial") for name in files), files
+            saved = torch.load(next(Path(directory).glob("*.pt")), weights_only=False)
+        analysis = json.loads(out["result"][0])
+        assert analysis["measurement"] == mode and len(analysis["populations"]) == 1
+        assert len(saved["records"]) in (3 * 2 * 2, 2)
+        sigmas = analysis["populations"][0]["sigmas"]
+        assert sorted(sigmas) == ["0.5", "0.8"]
+        entry = sigmas["0.8"]
+        assert entry["image_tokens"] == [24, 54, 96] and entry["realizations"] == [2, 2, 2], entry["image_tokens"]
+        assert len(entry["beta"]["per_block"]) == len(base.diffusion_model.blocks)
+        assert entry["beta"]["q10"] <= entry["beta"]["q50"] <= entry["beta"]["q90"]
+        assert len(entry["beta_spatial_grid"]) == 4 and all(math.isfinite(v) for row in entry["beta_spatial_grid"]
+                                                            for v in row)
+        if mode == "native_attention":
+            assert "global_diff_eff_slope" not in entry and "correction_rms_log_slope" not in entry
+        else:
+            assert entry["global_diff_eff_slope"]["mean"] is not None
+            assert entry["correction_rms_log_slope"]["mean"] is not None
+        summary["probe"][mode] = {s_: {"beta": e["beta"], "lme_image_slope": e["lme_image_slope"]["mean"]}
+                                  for s_, e in sigmas.items()}
+
+    # First-handoff experiment: a role override whose window excludes the first released sigma
+    # must not leave "first_prediction_nag_on" unguided.
+    import folder_paths
+    runtime = sys.modules[package_name + ".slrd_runtime"]
+    narrow, = override_node.apply(build(preset="advanced", strength=2.0, stage_scope="all", sigma_end=0.0,
+                                        execution="partitioned"), True, "refinement", 1.0, 0.99, -1.0, -1.0)
+    captured = {}
+    original_experiment = runtime.run_first_handoff_experiment
+
+    def recording_experiment(diagnostics, **kwargs):
+        original_experiment(diagnostics, **kwargs)
+        captured["results"] = dict(diagnostics.handoff_experiment)
+        captured["sigma"] = float(kwargs["stage_sigmas"][kwargs["release_step"]])
+        captured["nag_stage"] = kwargs.get("nag_stage")
+
+    previous_output = folder_paths.get_output_directory()
+    with tempfile.TemporaryDirectory() as output_dir:
+        folder_paths.set_output_directory(output_dir)
+        runtime.run_first_handoff_experiment = recording_experiment
+        try:
+            sample(model, asag=narrow, handoff_diagnostics="compare_first_handoff")
+        finally:
+            runtime.run_first_handoff_experiment = original_experiment
+            folder_paths.set_output_directory(previous_output)
+    assert captured, "the first-handoff experiment did not run"
+    assert not narrow.for_role(captured["nag_stage"]).contains(captured["sigma"]), captured
+    difference = captured["results"]["first_prediction_nag_on_vs_off"]
+    value = difference if isinstance(difference, (int, float)) else next(iter(difference.values()))
+    assert value > 0, captured["results"]
+    summary["handoff_widening"] = {"role": captured["nag_stage"], "first_released_sigma": captured["sigma"],
+                                   "nag_on_vs_off": difference}
     nodes_module._report_krea2_nag = original_report
     return summary
 
