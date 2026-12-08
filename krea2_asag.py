@@ -95,6 +95,21 @@ RANGES = {
 }
 RESOLUTION_REFERENCE_TOKENS = (1, 1 << 24)
 
+# Operator ramps: per-operator multipliers linear in a progress u in [0, 1],
+# m(u) = end + (start - end) * u, applied on top of the sigma schedule, block
+# and stage multipliers. (1, 1) is the exact identity (constant operator).
+# Domains of u:
+#   pass:   the sampler sigmas of the current pass (``sample_sigmas``):
+#           u = (sigma - s_last) / (s_first - s_last), s_first the first and
+#           s_last the last evaluated knot (the penultimate entry); the first
+#           evaluation of a pass gets ``start`` and its last ``end``.
+#   window: the guided sigma window, u = (sigma - sigma_end) / (sigma_start -
+#           sigma_end), the domain of ``sigma_schedule``.
+RAMP_OPERATORS = ("global", "concept", "gain", "compensation")
+RAMP_DOMAINS = ("pass", "window")
+RAMP_RANGE = (0.0, 4.0)
+NEUTRAL_RAMP = (1.0, 1.0)
+
 # Defaults of the reference-operator fields: the symmetric basis, and a
 # concept contrast that inherits the global operator.
 _DEFAULT_REFERENCE_OPERATORS = dict(competition_basis="symmetric", concept_decomposition="inherit",
@@ -243,6 +258,14 @@ class ASAGConfig:
     resolution_diagnostics: bool = False
     # Directory for the per-evaluation records ("" logs summaries only).
     resolution_diagnostics_path: str = ""
+    # Operator ramps (appended; (1, 1) = constant): (start, end) multipliers of
+    # the global contrast, concept contrast, text-attention log gain and
+    # resolution-compensation offset, in ``ramp_domain`` progress.
+    global_ramp: tuple = NEUTRAL_RAMP
+    concept_ramp: tuple = NEUTRAL_RAMP
+    gain_ramp: tuple = NEUTRAL_RAMP
+    compensation_ramp: tuple = NEUTRAL_RAMP
+    ramp_domain: str = "pass"
     preset: str = "advanced"
     # Private snapshots of the optional CONDITIONING tensors (installation copies them again).
     reference: Optional[torch.Tensor] = field(default=None, repr=False)
@@ -282,6 +305,14 @@ class ASAGConfig:
                 raise ASAGUnsupported(f"{name} must be a boolean")
         for name, (lo, hi) in RANGES.items():
             set_(name, _finite(getattr(self, name), name, lo, hi))
+        if self.ramp_domain not in RAMP_DOMAINS:
+            raise ASAGUnsupported(f"ramp_domain must be one of {', '.join(RAMP_DOMAINS)}")
+        for kind in RAMP_OPERATORS:
+            name = f"{kind}_ramp"
+            ramp = getattr(self, name)
+            if not isinstance(ramp, (tuple, list)) or len(ramp) != 2:
+                raise ASAGUnsupported(f"{name} must be a (start, end) pair")
+            set_(name, tuple(_finite(v, f"{name} {edge}", *RAMP_RANGE) for v, edge in zip(ramp, ("start", "end"))))
         try:
             ops.parse_block_spec(self.block_selection)
             ops.parse_block_spec(self.text_residual_blocks)
@@ -343,6 +374,34 @@ class ASAGConfig:
         return math.log(self.text_attention_gain)
 
     @property
+    def ramped(self) -> bool:
+        """Some operator ramp is not constant (its multiplier varies with progress)."""
+        return any(self.ramp(kind)[0] != self.ramp(kind)[1] for kind in RAMP_OPERATORS)
+
+    def ramp(self, kind: str) -> tuple:
+        return getattr(self, f"{kind}_ramp")
+
+    def ramp_peak(self, kind: str) -> float:
+        return max(self.ramp(kind))
+
+    def ramp_multipliers(self, progress: Optional[float]) -> tuple:
+        """(global, concept, gain, compensation) multipliers at ``progress`` u.
+
+        ``progress`` None (constant ramps only) gives the start values, which
+        equal the end values. Exactly 1.0 for neutral ramps.
+        """
+        out = []
+        for kind in RAMP_OPERATORS:
+            start, end = self.ramp(kind)
+            if start == end:
+                out.append(start)
+            else:
+                if progress is None:
+                    raise ValueError("a non-constant operator ramp needs the evaluation's progress")
+                out.append(end + (start - end) * progress)
+        return tuple(out)
+
+    @property
     def uses_global_text_reference(self) -> bool:
         return self.strength > 0.0 and self.reference_mode != "image_only"
 
@@ -356,12 +415,12 @@ class ASAGConfig:
 
     @property
     def rebalances(self) -> bool:
-        return self.text_attention_gain != 1.0
+        return self.text_attention_gain != 1.0 and self.ramp_peak("gain") > 0.0
 
     @property
     def compensates(self) -> bool:
         """Resolution compensation is configured (it acts where N != N_ref)."""
-        return self.resolution_compensation > 0.0
+        return self.resolution_compensation > 0.0 and self.ramp_peak("compensation") > 0.0
 
     def compensation_active(self, stage: str) -> bool:
         """Whether compensation can be non-zero in ``stage``.
@@ -415,7 +474,7 @@ class ASAGConfig:
     @property
     def global_contrast(self) -> bool:
         """Whether the global contrast can be non-zero."""
-        if self.strength <= 0.0 or not self._correction_survives:
+        if self.strength <= 0.0 or not self._correction_survives or self.ramp_peak("global") <= 0.0:
             return False
         if self.reference_mode == "image_only":
             return True
@@ -423,7 +482,8 @@ class ASAGConfig:
 
     @property
     def concept_contrast(self) -> bool:
-        if self.concept_strength <= 0.0 or not self._correction_survives:
+        if (self.concept_strength <= 0.0 or not self._correction_survives
+                or self.ramp_peak("concept") <= 0.0):
             return False
         return not self.concept_operator.zero
 
@@ -514,25 +574,30 @@ class ASAGConfig:
         # text reference with its own (or inherited) decomposition weights; an
         # image_only global contrast keeps its direct coefficient.
         global_decomposition = self.global_operator.weight if self.reference_mode != "image_only" else 1.0
-        contrasts = (("strength", self.strength, global_decomposition),
-                     ("concept_strength", self.concept_strength, self.concept_operator.weight))
+        # Operator ramps multiply each coefficient by at most their peak.
+        contrasts = (("strength", self.strength, global_decomposition, self.ramp_peak("global")),
+                     ("concept_strength", self.concept_strength, self.concept_operator.weight,
+                      self.ramp_peak("concept")))
+        gain_peak = self.ramp_peak("gain")
         for index, (weight, res) in enumerate(zip(correction, residual)):
-            composed = (weight, res, abs(self.log_gain) * weight,
-                        *(value * factor * weight for _, value, factor in contrasts))
+            composed = (weight, res, abs(self.log_gain) * weight * gain_peak,
+                        *(value * factor * peak * weight for _, value, factor, peak in contrasts))
             if not all(math.isfinite(v) for v in composed):
                 raise ASAGUnsupported(f"block {index}: a composed ASAG coefficient is not finite")
-            for name, value, factor in contrasts:
-                if value * factor * weight > MAX_EFFECTIVE_STRENGTH:
+            for name, value, factor, peak in contrasts:
+                if value * factor * peak * weight > MAX_EFFECTIVE_STRENGTH:
                     raise ASAGUnsupported(
                         f"{name} {value:g} x block {index} multiplier {correction_blocks[index]:g} x stage "
                         f"multiplier {scale:g}" + (f" x decomposition weight {factor:g}"
                                                     if factor != 1.0 else "")
+                        + (f" x ramp peak {peak:g}" if peak != 1.0 else "")
                         + f" exceeds the supported effective strength {MAX_EFFECTIVE_STRENGTH:g}"
                     )
-            if self.rebalances and abs(self.log_gain) * weight > MAX_LOG_ODDS_OFFSET:
+            if self.rebalances and abs(self.log_gain) * weight * gain_peak > MAX_LOG_ODDS_OFFSET:
                 raise ASAGUnsupported(
                     f"text_attention_gain {self.text_attention_gain:g} x block {index} multiplier "
-                    f"{correction_blocks[index]:g} x stage multiplier {scale:g} gives a log-odds offset beyond "
+                    f"{correction_blocks[index]:g} x stage multiplier {scale:g} x gain ramp peak {gain_peak:g} "
+                    f"gives a log-odds offset beyond "
                     f"+/-{MAX_LOG_ODDS_OFFSET:g}"
                 )
             if res > MAX_TEXT_RESIDUAL:
@@ -602,6 +667,10 @@ class ASAGConfig:
                          f"resolution_reference={reference}")
         if self.resolution_diagnostics:
             parts.append("resolution_diagnostics=on")
+        ramps = [f"{kind}={self.ramp(kind)[0]:g}->{self.ramp(kind)[1]:g}" for kind in RAMP_OPERATORS
+                 if self.ramp(kind) != NEUTRAL_RAMP]
+        if ramps:
+            parts.append(f"ramps({self.ramp_domain}: " + " ".join(ramps) + ")")
         return "ASAG " + " ".join(parts)
 
 

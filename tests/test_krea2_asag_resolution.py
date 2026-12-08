@@ -241,7 +241,7 @@ def test_inheriting_override_changes_only_the_window():
 
 def test_override_validation():
     with pytest.raises(nag.Krea2NAGUnsupported, match="role"):
-        nag.StageOverride("planner", 1.0, 0.0)
+        nag.StageOverride("native", 1.0, 0.0)
     with pytest.raises(nag.Krea2NAGUnsupported, match="window"):
         nag.StageOverride("final", 0.3, 0.3)
     with pytest.raises(nag.Krea2NAGUnsupported, match="at most one"):

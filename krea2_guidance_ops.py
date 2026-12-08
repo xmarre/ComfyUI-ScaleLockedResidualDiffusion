@@ -1276,6 +1276,11 @@ DIAG_FIELDS = DIAG_FIELDS + (
     # Pooled correction before projection and after projection (before the
     # bound), on the correction population (appended).
     "pre_projection_sq", "pre_bound_sq",
+    # Delivered (bounded, projected) correction attributed to the global and
+    # concept references by the realized per-token linear map of the
+    # projection and bound (correction_l1/l2 and none only; appended). The two
+    # attributed parts sum exactly to the delivered correction.
+    "delivered_elements", "delivered_global_sq", "delivered_concept_sq", "delivered_dot",
 )
 DIAG = {name: i for i, name in enumerate(DIAG_FIELDS)}
 _DIAG_MIN = tuple(DIAG[p + f] for p in ("global_ref_", "concept_ref_")
@@ -1458,19 +1463,36 @@ def _parallel_coefficient(correction: torch.Tensor, base: torch.Tensor) -> torch
     return torch.where(live, dot / torch.where(live, energy, torch.ones_like(energy)), torch.zeros_like(dot))
 
 
+def attribution_supported(spec: CorrectionSpec) -> bool:
+    """Whether the delivered correction is a per-token linear map of the pre-projection correction."""
+    return spec.normalization != "legacy_nag"
+
+
 def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: CorrectionSpec,
-                     diag: Optional[torch.Tensor] = None) -> torch.Tensor:
+                     diag: Optional[torch.Tensor] = None,
+                     components: Optional[tuple] = None) -> torch.Tensor:
     """Inject ``correction`` into ``base`` (both FP32 (..., tokens, features)).
 
     ``correction`` may be modified in place. Returns the FP32 result. Exact
     identities: a zero correction returns ``base`` exactly for every
     normalization; ``legacy_nag`` with ``alpha = 0`` returns ``base``; the
     neutral projection leaves ``correction`` unchanged.
+
+    ``components`` (diagnostics only, with ``diag``): ``(global, concept)``
+    pre-projection parts that sum to ``correction``. For correction_l1/l2
+    and none the delivered correction is ``L_t(correction)``, where ``L_t``
+    is the per-token linear map fixed by the realized projection sign and
+    bound factor; ``L_t`` of each part is accumulated (they sum to the
+    delivered correction). The output is unchanged.
     """
+    attribute = components is not None and diag is not None and attribution_supported(spec)
+    expansive_sign = None
     if diag is not None:
         diag[DIAG["pre_projection_sq"]] += sq_sum(correction)
     if spec.project and (not spec.projection_identity or diag is not None):
         coef = _parallel_coefficient(correction, base)
+        if attribute and spec.one_sided:
+            expansive_sign = coef > 0
         if diag is not None:
             parallel = base * coef
             diag[DIAG["parallel_sq"]] += sq_sum(parallel)
@@ -1526,7 +1548,30 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
         else:
             diag[DIAG["factor_sum"]] += factor.double().sum()
             diag[DIAG["clipped"]] += (factor < 1.0).sum()
+        if attribute:
+            parts = [_delivered_part(base, part, spec, expansive_sign, factor) for part in components]
+            diag[DIAG["delivered_elements"]] += base.numel()
+            diag[DIAG["delivered_global_sq"]] += sq_sum(parts[0])
+            diag[DIAG["delivered_concept_sq"]] += sq_sum(parts[1])
+            diag[DIAG["delivered_dot"]] += (parts[0] * parts[1]).sum(-1).double().sum()
+            del parts
     return result
+
+
+def _delivered_part(base, part, spec, positive, factor):
+    """``L_t(part)``: the realized projection and bound of one token applied to one part (linear)."""
+    out = part.clone()
+    if spec.project and not spec.projection_identity:
+        k = _parallel_coefficient(part, base)
+        o = spec.orthogonal
+        if not spec.one_sided:
+            scale = spec.parallel * spec.expansive - o
+        else:
+            scale = torch.where(positive, spec.parallel * spec.expansive, spec.parallel * spec.contractive) - o
+        out.mul_(o).addcmul_(base, k * scale)
+    if factor is not None:
+        out.mul_(factor)
+    return out
 
 
 def decomposed_contrast(image: torch.Tensor, text: torch.Tensor, mass: torch.Tensor,

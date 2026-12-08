@@ -283,43 +283,105 @@ def build_settings(preset, *, sigma_start, sigma_end, stage_scope, **widgets) ->
 
 
 class Krea2ASAGStageOverride:
-    """Replace the shared ASAG window (and optionally strength and compensation) for refinement passes."""
+    """Replace shared ASAG settings for one stage role (planner, intermediate, final or both refinements)."""
 
     CATEGORY = "sampling/scale_locked"
     RETURN_TYPES = (ASAG_TYPE,)
     RETURN_NAMES = ("asag",)
     FUNCTION = "apply"
-    ROLES = ("intermediate", "final", "refinement")
+    # "planner" is appended: saved workflows store the role by name.
+    ROLES = ("intermediate", "final", "refinement", "planner")
+    INHERIT_CHOICE = "inherit"
 
     @classmethod
     def INPUT_TYPES(cls):
+        ramp = lambda name, edge: ("FLOAT", {"default": -1.0, "min": -1.0, "max": krea2_asag.RAMP_RANGE[1],  # noqa: E731
+                                              "step": 0.05,
+            "tooltip": f"Multiplier of the {name} at the {edge} of the ramp (see ramp_domain); -1 inherits. "
+                       "Set both edges or neither. Equal edges give a constant multiplier."})
         return {"required": {
             "asag": (ASAG_TYPE, {"tooltip": "Output of Krea 2 ASAG Settings (or of another override)."}),
             "enabled": ("BOOLEAN", {"default": True, "tooltip": "Off passes the input through unchanged."}),
             "role": (list(cls.ROLES), {"default": "refinement",
                 "tooltip": "Passes whose settings are replaced: intermediate-resolution passes, the output-"
-                           "resolution pass, or both (refinement). The role is selected even if stage_scope "
-                           "excludes it. The planner always keeps the shared settings."}),
+                           "resolution pass, both (refinement), or the low-resolution planner. The role is "
+                           "selected even if stage_scope excludes it. A later override node for the same role "
+                           "replaces this node's override for that role entirely; fields it leaves at inherit "
+                           "take the shared ASAG Settings value, never an earlier override's value."}),
             "sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
-                "tooltip": "Largest guided denoiser sigma of these passes (inclusive, FP32)."}),
+                "tooltip": "Largest guided denoiser sigma of these passes (inclusive, FP32). Ignored with "
+                           "sigma_window=inherit."}),
             "sigma_end": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
-                "tooltip": "Smallest guided denoiser sigma of these passes (inclusive, FP32)."}),
+                "tooltip": "Smallest guided denoiser sigma of these passes (inclusive, FP32). Ignored with "
+                           "sigma_window=inherit."}),
             "strength_scale": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 4.0, "step": 0.05,
-                "tooltip": "Replaces refinement_strength_scale for these passes; -1 inherits it."}),
+                "tooltip": "Replaces refinement_strength_scale for these passes: the stage multiplier of the "
+                           "global and concept strengths, the log of text_attention_gain and the text residual "
+                           "(not of resolution compensation). -1 inherits it. Refinement roles only."}),
             "resolution_compensation": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 2.0, "step": 0.05,
                 "tooltip": "Replaces resolution_compensation (beta) for these passes; -1 inherits it."}),
+        }, "optional": {
+            # Appended widgets: optional, so saved workflows without them keep the previous behavior.
+            "sigma_window": (["replace", "inherit"], {"default": "replace",
+                "tooltip": "replace (previous behavior): sigma_start/sigma_end replace the role's window. "
+                           "inherit: the role keeps the shared window."}),
+            "strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 30.0, "step": 0.05,
+                "tooltip": "Absolute global contrast strength of these passes (replaces the shared strength; "
+                           "strength_scale still multiplies it in refinement passes). -1 inherits; 0 disables "
+                           "the global contrast in these passes."}),
+            "concept_strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 30.0, "step": 0.05,
+                "tooltip": "Absolute concept contrast strength of these passes; needs concept_conditioning on "
+                           "the ASAG Settings node when > 0. -1 inherits; 0 disables the concept contrast here."}),
+            "text_attention_gain": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 20.0, "step": 0.05,
+                "tooltip": "Absolute text attention gain of these passes (>= 0.05; 1 is native). -1 inherits."}),
+            "sigma_schedule": ([cls.INHERIT_CHOICE] + list(ops.SIGMA_SCHEDULES), {"default": cls.INHERIT_CHOICE,
+                "tooltip": "Shared sigma schedule of these passes (all operators except resolution "
+                           "compensation); inherit keeps the shared one."}),
+            "global_ramp_start": ramp("global contrast", "start"),
+            "global_ramp_end": ramp("global contrast", "end"),
+            "concept_ramp_start": ramp("concept contrast", "start"),
+            "concept_ramp_end": ramp("concept contrast", "end"),
+            "gain_ramp_start": ramp("text-attention log gain (odds interpolate geometrically)", "start"),
+            "gain_ramp_end": ramp("text-attention log gain (odds interpolate geometrically)", "end"),
+            "compensation_ramp_start": ramp("resolution-compensation offset", "start"),
+            "compensation_ramp_end": ramp("resolution-compensation offset", "end"),
+            "ramp_domain": ([cls.INHERIT_CHOICE] + list(krea2_asag.RAMP_DOMAINS), {"default": cls.INHERIT_CHOICE,
+                "tooltip": "Progress u of the ramps, m = end + (start - end) * u. pass (default): u is the "
+                           "position of the evaluated sigma between the first and the last evaluated knot of "
+                           "the pass's sampler sigmas, so the first evaluation of each pass gets start and its "
+                           "last gets end (a one-step pass gets start). window: u is the position in the guided "
+                           "sigma window, the domain of sigma_schedule. inherit keeps the shared domain."}),
         }}
 
-    def apply(self, asag, enabled, role, sigma_start, sigma_end, strength_scale, resolution_compensation):
+    def apply(self, asag, enabled, role, sigma_start, sigma_end, strength_scale, resolution_compensation,
+              sigma_window="replace", strength=-1.0, concept_strength=-1.0, text_attention_gain=-1.0,
+              sigma_schedule="inherit", global_ramp_start=-1.0, global_ramp_end=-1.0,
+              concept_ramp_start=-1.0, concept_ramp_end=-1.0, gain_ramp_start=-1.0, gain_ramp_end=-1.0,
+              compensation_ramp_start=-1.0, compensation_ramp_end=-1.0, ramp_domain="inherit"):
         if asag is None or not enabled:
             return (asag,)
         if not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None:
             raise ValueError("Krea 2 ASAG Stage Override needs the output of Krea 2 ASAG Settings")
-        roles = krea2_nag.STAGE_OVERRIDE_ROLES if role == "refinement" else (role,)
+        roles = ("intermediate", "final") if role == "refinement" else (role,)
         try:
-            items = tuple(krea2_nag.StageOverride(
-                r, sigma_start, sigma_end, _inherit(strength_scale, "strength_scale"),
-                _inherit(resolution_compensation, "resolution_compensation")) for r in roles)
+            if sigma_window not in ("replace", "inherit"):
+                raise ValueError("sigma_window must be replace or inherit")
+            window = (sigma_start, sigma_end) if sigma_window == "replace" else (None, None)
+            fields = dict(
+                strength_scale=_inherit(strength_scale, "strength_scale"),
+                resolution_compensation=_inherit(resolution_compensation, "resolution_compensation"),
+                strength=_inherit(strength, "strength"),
+                concept_strength=_inherit(concept_strength, "concept_strength"),
+                text_attention_gain=_inherit(text_attention_gain, "text_attention_gain"),
+                sigma_schedule=_inherit_choice(sigma_schedule, "sigma_schedule"),
+                ramp_domain=_inherit_choice(ramp_domain, "ramp_domain"),
+                global_ramp=_inherit_pair(global_ramp_start, global_ramp_end, "global_ramp"),
+                concept_ramp=_inherit_pair(concept_ramp_start, concept_ramp_end, "concept_ramp"),
+                gain_ramp=_inherit_pair(gain_ramp_start, gain_ramp_end, "gain_ramp"),
+                compensation_ramp=_inherit_pair(compensation_ramp_start, compensation_ramp_end,
+                                                "compensation_ramp"),
+            )
+            items = tuple(krea2_nag.StageOverride(r, window[0], window[1], **fields) for r in roles)
             kept = tuple(o for o in asag.stage_overrides if o.role not in roles)
             return (replace(asag, stage_overrides=kept + items),)
         except ValueError as exc:
@@ -339,6 +401,21 @@ def _inherit(value, name: str):
     if value < 0.0:
         raise ValueError(f"{name} must be -1 (inherit) or a value >= 0, got {value:g}")
     return float(value)
+
+
+def _inherit_choice(value, name: str):
+    """None for the "inherit" choice; the choice itself otherwise."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    return None if value == Krea2ASAGStageOverride.INHERIT_CHOICE else value
+
+
+def _inherit_pair(start, end, name: str):
+    """None when both ramp edges inherit; the (start, end) pair when both are set."""
+    start, end = _inherit(start, f"{name} start"), _inherit(end, f"{name} end")
+    if (start is None) != (end is None):
+        raise ValueError(f"{name}: set both edges (start and end) or leave both at -1 (inherit)")
+    return None if start is None else (start, end)
 
 
 class _NativeRun:

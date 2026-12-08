@@ -98,45 +98,103 @@ class Krea2NAGUnsupported(ValueError):
     """A configuration that this NAG implementation cannot execute correctly."""
 
 
-# Refinement roles an ASAG stage override can address ("refinement" = both).
-STAGE_OVERRIDE_ROLES = ("intermediate", "final")
+# Roles an ASAG stage override can address ("refinement" in the node = intermediate + final).
+STAGE_OVERRIDE_ROLES = ("intermediate", "final", "planner")
+# ASAGConfig fields a stage override can replace with an absolute value (None inherits).
+OVERRIDE_OPERATOR_FIELDS = ("strength", "concept_strength", "text_attention_gain", "sigma_schedule",
+                            "resolution_compensation", "global_ramp", "concept_ramp", "gain_ramp",
+                            "compensation_ramp", "ramp_domain")
 
 
 @dataclass(frozen=True)
 class StageOverride:
-    """ASAG settings of one refinement role that replace the shared ones.
+    """ASAG settings of one stage role that replace the shared ones.
 
-    ``sigma_start``/``sigma_end`` replace the sigma window of that role's
-    passes; ``strength_scale`` replaces ``refinement_strength_scale`` and
-    ``resolution_compensation`` the compensation exponent (None inherits).
-    The planner always keeps the shared settings.
+    Every field other than ``role`` is optional; None inherits the shared
+    (ASAG Settings) value, never another override. ``sigma_start`` and
+    ``sigma_end`` replace that role's sigma window (both or neither);
+    ``strength_scale`` replaces ``refinement_strength_scale``, the legacy
+    multiplier of every refinement coefficient (refinement roles only).
+    ``strength``, ``concept_strength``, ``text_attention_gain``,
+    ``sigma_schedule``, ``resolution_compensation``, the ``*_ramp`` pairs and
+    ``ramp_domain`` replace the shared ASAG field of the same name. The stage
+    multiplier still applies on top of the replaced strengths and gain.
     """
     role: str
-    sigma_start: float
-    sigma_end: float
+    sigma_start: Optional[float] = None
+    sigma_end: Optional[float] = None
     strength_scale: Optional[float] = None
     resolution_compensation: Optional[float] = None
+    strength: Optional[float] = None
+    concept_strength: Optional[float] = None
+    text_attention_gain: Optional[float] = None
+    sigma_schedule: Optional[str] = None
+    global_ramp: Optional[tuple] = None
+    concept_ramp: Optional[tuple] = None
+    gain_ramp: Optional[tuple] = None
+    compensation_ramp: Optional[tuple] = None
+    ramp_domain: Optional[str] = None
 
     def __post_init__(self):
         if self.role not in STAGE_OVERRIDE_ROLES:
             raise Krea2NAGUnsupported(f"ASAG stage override role must be one of {', '.join(STAGE_OVERRIDE_ROLES)}")
-        start = _finite_number(self.sigma_start, "override sigma_start")
-        end = _finite_number(self.sigma_end, "override sigma_end")
-        if not 0.0 <= end < start <= 1.0:
-            raise Krea2NAGUnsupported(f"the {self.role} override sigma window needs 0 <= sigma_end < sigma_start <= 1")
-        object.__setattr__(self, "sigma_start", start)
-        object.__setattr__(self, "sigma_end", end)
-        for name in ("strength_scale", "resolution_compensation"):
+        if (self.sigma_start is None) != (self.sigma_end is None):
+            raise Krea2NAGUnsupported(f"the {self.role} override replaces both sigma window edges or neither")
+        if self.sigma_start is not None:
+            start = _finite_number(self.sigma_start, "override sigma_start")
+            end = _finite_number(self.sigma_end, "override sigma_end")
+            if not 0.0 <= end < start <= 1.0:
+                raise Krea2NAGUnsupported(
+                    f"the {self.role} override sigma window needs 0 <= sigma_end < sigma_start <= 1")
+            object.__setattr__(self, "sigma_start", start)
+            object.__setattr__(self, "sigma_end", end)
+        for name in ("strength_scale", "resolution_compensation", "strength", "concept_strength",
+                     "text_attention_gain"):
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, _finite_number(value, f"override {name}"))
+        if self.role == "planner" and self.strength_scale is not None:
+            raise Krea2NAGUnsupported(
+                "the planner override cannot set strength_scale (the stage multiplier of refinement passes); "
+                "set strength, concept_strength or text_attention_gain directly")
+        for name in ("global_ramp", "concept_ramp", "gain_ramp", "compensation_ramp"):
+            value = getattr(self, name)
+            if value is not None:
+                if not isinstance(value, (tuple, list)) or len(value) != 2:
+                    raise Krea2NAGUnsupported(f"override {name} must be a (start, end) pair")
+                object.__setattr__(self, name, tuple(_finite_number(v, f"override {name}") for v in value))
+        for name in ("sigma_schedule", "ramp_domain"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise Krea2NAGUnsupported(f"override {name} must be a string")
+
+    @property
+    def replaces_window(self) -> bool:
+        return self.sigma_start is not None
+
+    def operator_changes(self) -> dict:
+        """ASAGConfig field replacements of this override."""
+        changes = {name: getattr(self, name) for name in OVERRIDE_OPERATOR_FIELDS if getattr(self, name) is not None}
+        if self.strength_scale is not None:
+            changes["refinement_strength_scale"] = self.strength_scale
+        return changes
 
     def describe(self) -> str:
-        parts = [f"{self.role}: sigma_window=[{self.sigma_end:g}, {self.sigma_start:g}]"]
+        window = (f"sigma_window=[{self.sigma_end:g}, {self.sigma_start:g}]" if self.replaces_window
+                  else "sigma_window=inherit")
+        parts = [f"{self.role}: {window}"]
         if self.strength_scale is not None:
             parts.append(f"strength_scale={self.strength_scale:g}")
-        if self.resolution_compensation is not None:
-            parts.append(f"resolution_compensation={self.resolution_compensation:g}")
+        for name in OVERRIDE_OPERATOR_FIELDS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, tuple):
+                parts.append(f"{name}={value[0]:g}->{value[1]:g}")
+            elif isinstance(value, str):
+                parts.append(f"{name}={value}")
+            else:
+                parts.append(f"{name}={value:g}")
         return " ".join(parts)
 
 
@@ -216,21 +274,20 @@ class NAGSettings:
         return None
 
     def for_role(self, role: str) -> "NAGSettings":
-        """The settings a pass of resolution ``role`` runs with (self when not overridden)."""
+        """The settings a pass of resolution ``role`` runs with (self when not overridden).
+
+        Each overridden field is replaced on a copy; the shared configuration
+        is never mutated. A role's settings carry no overrides.
+        """
         item = self.override(role)
         if item is None:
-            # One pass's settings carry no overrides.
             return replace(self, stage_overrides=()) if self.stage_overrides else self
-        changes = {}
-        if item.strength_scale is not None:
-            changes["refinement_strength_scale"] = item.strength_scale
-        if item.resolution_compensation is not None:
-            changes["resolution_compensation"] = item.resolution_compensation
+        changes = item.operator_changes()
         try:
             asag = replace(self.asag, **changes) if changes else self.asag
-            # The role's settings carry no overrides: they are one pass's settings.
-            return replace(self, sigma_start=item.sigma_start, sigma_end=item.sigma_end, asag=asag,
-                           stage_overrides=())
+            window = (dict(sigma_start=item.sigma_start, sigma_end=item.sigma_end) if item.replaces_window
+                      else {})
+            return replace(self, asag=asag, stage_overrides=(), **window)
         except Krea2NAGUnsupported:
             raise
         except ValueError as exc:
@@ -283,6 +340,8 @@ class NAGSettings:
     @property
     def constant_operator(self) -> bool:
         """Whether the guided operator is the same at every sigma in the window."""
+        if self.asag is not None and self.asag.ramped:
+            return False
         return (self.asag is None or self.asag.sigma_schedule == "constant"
                 or self._start32 == self._end32)
 
@@ -381,6 +440,10 @@ class NAGStats:
     weight_max: Optional[float] = None
     # Resolution compensation: (image tokens, text-key logit offset) of guided evaluations.
     compensations: tuple = ()
+    # ASAG: one (sigma or None, schedule weight x stage multiplier, global, concept, gain,
+    # compensation ramp multipliers, compensation offset) entry per armed evaluation,
+    # in execution order. sigma is None where it is not read (full window, constant operator).
+    evaluations: list = field(default_factory=list)
     executions: tuple = ()
     routes: tuple = ()
     # On-device FP64 accumulator (krea2_guidance_ops.DIAG_FIELDS) when ASAG diagnostics are on.
@@ -811,6 +874,7 @@ class Krea2NAG:
         set_(self, "_scope_stats", ContextVar("krea2_nag_scope_stats", default=None))
         set_(self, "post_input", _PostInput(self))
         set_(self, "_device_context", {})
+        set_(self, "_ramp_knots", None)
         streams = ()
         if settings.asag is not None:
             # (kind, private snapshot or None for zeros of the positive length)
@@ -954,6 +1018,39 @@ class Krea2NAG:
         # evaluation, independently of the correction's schedule weight.
         return weight > 0.0 or self.plan.compensation or self.plan.measures, sigma, weight
 
+    def progress(self, options: dict, sigma: Optional[float]) -> Optional[float]:
+        """Ramp progress u in [0, 1] of an evaluation (None when every ramp is constant).
+
+        ``pass``: position of ``sigma`` between the first and the last
+        evaluated knot of the pass's ``sample_sigmas`` (u = 1 at the first
+        knot; a one-step pass is u = 1). ``window``: position in the guided
+        sigma window (the ``sigma_schedule`` domain). Values are clamped, so
+        solver sub-steps outside the knots use the nearest edge.
+        """
+        cfg = self.asag
+        if cfg is None or not cfg.ramped:
+            return None
+        if sigma is None:
+            raise RuntimeError("Krea 2 ASAG: an operator ramp needs the evaluation's sigma")
+        if cfg.ramp_domain == "window":
+            hi, lo = self.settings._start32, self.settings._end32
+        else:
+            knots = options.get("sample_sigmas")
+            if not torch.is_tensor(knots) or knots.numel() < 2:
+                raise RuntimeError(
+                    "Krea 2 ASAG: ramp_domain=pass needs the sampler sigmas of the pass (transformer_options "
+                    "sample_sigmas); use ramp_domain=window with this sampler")
+            cached = self._ramp_knots
+            if cached is None or cached[0] is not knots:
+                values = ops.sigma_values(knots)
+                cached = (knots, values[0], values[-2])
+                object.__setattr__(self, "_ramp_knots", cached)
+            hi, lo = cached[1], cached[2]
+        span = hi - lo
+        if span <= 0.0:
+            return 1.0
+        return min(1.0, max(0.0, (ops.f32(sigma) - lo) / span))
+
     def active(self, options: dict) -> bool:
         """Whether NAG modifies the model evaluation described by ``options``.
 
@@ -978,11 +1075,13 @@ class Krea2NAG:
         settings = self.settings
         if settings.full_window and settings.constant_operator:
             return None
-        active, _, weight = self._evaluation(options)
+        active, sigma, weight = self._evaluation(options)
         if not active:
             return False
         if settings.constant_operator:
             return True
+        if self.asag.ramped:
+            return ("asag", weight) + self.asag.ramp_multipliers(self.progress(options, sigma))
         return ("asag", weight)
 
     # -- execution -----------------------------------------------------------
@@ -1088,7 +1187,8 @@ class Krea2NAG:
                          f"{n}tok:{o:+.4g}" for n, o in s.compensations) + f" reference_tokens={self.reference_tokens}"
                         if s.compensations else "")
                      + f" execution={'+'.join(s.executions) or 'none'}"
-                     f" routes={' | '.join(s.routes) or 'none'}{weights}")
+                     f" routes={' | '.join(s.routes) or 'none'}{weights}"
+                     + f" evaluations={describe_evaluations(s.evaluations, self.asag.ramped)}")
         return text
 
     def describe_diagnostics(self, stats: Optional[NAGStats] = None) -> Optional[str]:
@@ -1173,6 +1273,20 @@ class Krea2NAG:
                          f"global_weighted_rms={rms('joint_global_sq', 'joint_elements')} "
                          f"concept_weighted_rms={rms('joint_concept_sq', 'joint_elements')} "
                          f"concept_to_global_rms_ratio={ratio} weighted_cosine={cosine}")
+        if d["delivered_elements"] > 0:
+            g, c, dot = d["delivered_global_sq"], d["delivered_concept_sq"], d["delivered_dot"]
+            denom = math.sqrt(max(g, 0.0) * max(c, 0.0))
+            cosine = f"{dot / denom:.4g}" if denom > 0 else "undefined(zero_norm)"
+            total = g + c + 2.0 * dot
+            share = f"{(c + dot) / total:.4g}" if total > 0 else "undefined(zero_delivered)"
+            parts.append(f"delivered_attribution(realized_per_token_projection_and_bound)"
+                         f"[elements={d['delivered_elements']:.0f}]: "
+                         f"global_rms={rms('delivered_global_sq', 'delivered_elements')} "
+                         f"concept_rms={rms('delivered_concept_sq', 'delivered_elements')} "
+                         f"cosine={cosine} concept_energy_share={share}")
+        elif d["joint_elements"] > 0 and getattr(self, "asag", None) is not None \
+                and not ops.attribution_supported(self.asag.correction_spec):
+            parts.append("delivered_attribution=unavailable(legacy_nag bound is affine in the correction)")
         return " ".join(parts)
 
     def verify(self) -> None:
@@ -1240,13 +1354,16 @@ class _PostInput:
         plan = owner.plan
         if not inside:
             return data
+        ramps = owner.asag.ramp_multipliers(owner.progress(options, sigma))
         compensation = 0.0
         if plan.compensation:
             # Known before any kernel is resolved: an evaluation at the
             # reference token count gets offset 0.
             compensation = owner.asag.compensation_offset(int(data["img"].shape[1]), owner.reference_tokens)
-            _check_offsets(owner, schedule, compensation, int(data["img"].shape[1]))
-        if (weight <= 0.0 or not plan.operates) and compensation == 0.0 and not plan.measures:
+            if ramps[3] != 1.0:
+                compensation *= ramps[3]
+            _check_offsets(owner, schedule, compensation, int(data["img"].shape[1]), ramps[2])
+        if (weight <= 0.0 or not _operates_now(plan, ramps)) and compensation == 0.0 and not plan.measures:
             # Nothing acts at this evaluation: native attention, no override armed.
             return data
         stats = owner.stats
@@ -1288,8 +1405,9 @@ class _PostInput:
         call = _Call(owner, txt.shape[1], img.shape[1], sum(r[2] for r in rows),
                      streams=tuple(rows), weight=weight, schedule=schedule, execution=execution,
                      kernel=kernel, image_kernel=image_kernel, routes=routes, lse_only_kernel=lse_only,
-                     compensation=compensation,
+                     compensation=compensation, ramps=ramps,
                      unmeasured_execution=_unmeasured_execution(owner, routes, execution))
+        stats.evaluations.append((sigma, float(weight)) + tuple(float(m) for m in ramps) + (float(compensation),))
         if plan.compensation:
             stats.note_compensation(int(img.shape[1]), compensation)
         if plan.measures:
@@ -1305,16 +1423,36 @@ class _PostInput:
         return out
 
 
-def _check_offsets(owner: "Krea2NAG", schedule: float, compensation: float, image_tokens: int) -> None:
+def describe_evaluations(entries, ramped: bool) -> str:
+    """Per-evaluation coefficients: sigma, schedule x stage weight, ramps (when ramped), compensation offset."""
+    items = []
+    for sigma, weight, g, c, gain, comp, offset in entries:
+        text = ("sigma=unread" if sigma is None else f"sigma={sigma:.6g}") + f":w={weight:.4g}"
+        if ramped:
+            text += f":ramps(global={g:.4g},concept={c:.4g},gain={gain:.4g},compensation={comp:.4g})"
+        if offset:
+            text += f":compensation_offset={offset:+.4g}"
+        items.append(text)
+    return "[" + "; ".join(items) + "]"
+
+
+def _operates_now(plan, ramps) -> bool:
+    """Whether an operator other than compensation and measurement acts at this evaluation's ramp multipliers."""
+    return ((any(plan.global_contrast) and ramps[0] > 0.0) or (any(plan.concept_contrast) and ramps[1] > 0.0)
+            or (any(plan.rebalance) and ramps[2] > 0.0) or any(r > 0.0 for r in plan.residual))
+
+
+def _check_offsets(owner: "Krea2NAG", schedule: float, compensation: float, image_tokens: int,
+                   gain_ramp: float = 1.0) -> None:
     """Reject a composed text-key logit offset beyond the supported range, per block.
 
     The offset a block applies is its rebalancing offset (log gain x sigma
-    schedule x block multiplier, where rebalancing acts) plus the resolution
-    compensation; offsets of opposite sign cancel.
+    schedule x block multiplier x gain ramp, where rebalancing acts) plus the
+    (ramped) resolution compensation; offsets of opposite sign cancel.
     """
     cfg, plan = owner.asag, owner.plan
     for block, multiplier in enumerate(plan.correction):
-        offset = (cfg.log_gain * schedule * multiplier if plan.rebalance[block] else 0.0) + compensation
+        offset = (cfg.log_gain * schedule * multiplier * gain_ramp if plan.rebalance[block] else 0.0) + compensation
         if abs(offset) > asag_config.MAX_LOG_ODDS_OFFSET:
             raise Krea2NAGUnsupported(
                 "Krea 2 ASAG block %d: text-key logit offset %.4g (resolution compensation %.4g: beta %g, %d image "
@@ -1632,6 +1770,7 @@ class _Call:
     compensation: float = 0.0  # resolution compensation: text-key logit offset of every guided block
     measurement: Any = None    # resolution diagnostics record of this evaluation
     unmeasured_execution: Optional[str] = None  # execution with resolution diagnostics off
+    ramps: tuple = (1.0, 1.0, 1.0, 1.0)  # global, concept, gain, compensation ramp multipliers
 
     @property
     def total(self) -> int:
@@ -1780,9 +1919,11 @@ class _AttentionOverride:
                 "(block %d); another patch replaced the dispatcher during the evaluation" % block
             )
         w = call.schedule * plan.correction[block]
-        global_coef = cfg.strength * w if plan.global_contrast[block] else 0.0
-        concept_coef = cfg.concept_strength * w if plan.concept_contrast[block] else 0.0
-        log_gain = cfg.log_gain * w if plan.rebalance[block] else 0.0
+        ramp_global, ramp_concept, ramp_gain, _ = call.ramps
+        # A neutral ramp multiplies by exactly 1.0 (bitwise unchanged coefficients).
+        global_coef = cfg.strength * w * ramp_global if plan.global_contrast[block] else 0.0
+        concept_coef = cfg.concept_strength * w * ramp_concept if plan.concept_contrast[block] else 0.0
+        log_gain = cfg.log_gain * w * ramp_gain if plan.rebalance[block] else 0.0
         # Resolution compensation shares the text-key offset of rebalancing:
         # the positive and every reference text partition get the same offset.
         log_gain += call.compensation
@@ -1975,6 +2116,8 @@ class _AttentionOverride:
             image_only = not owner.plan.text_reference
             _diag_contributions(diag, [(kind, coef, None if kind == "global" and image_only else ref)
                                        for kind, coef, ref in references], self._krea2_nag_call.streams)
+        # Delivered global/concept attribution: both contrasts present, diagnostics on.
+        attribute = diag is not None and {kind for kind, _, _ in references} == {"global", "concept"}
         tokens = base_rows.shape[1]
         step = ops.token_step(base_rows.shape[0] * base_rows.shape[2])
         for s in range(0, tokens, step):
@@ -1984,6 +2127,7 @@ class _AttentionOverride:
                 ops.diag_baseline(diag, base)
             correction = None
             previous = None
+            parts = {} if attribute else None
             for kind, coef, ref in references:
                 term = base - ref[:, s:e].float()
                 if diag is not None:
@@ -1992,8 +2136,12 @@ class _AttentionOverride:
                 if diag is not None:
                     _diag_weighted(diag, kind, term, previous)
                     previous = (kind, term)
+                if parts is not None:
+                    parts[kind] = term.clone()
                 correction = term if correction is None else correction.add_(term)
-            result = ops.apply_correction(base, correction, spec, diag)
+            result = ops.apply_correction(base, correction, spec, diag,
+                                          None if parts is None else (parts["global"], parts["concept"]))
+            parts = None
             if diag is not None:
                 if rebalanced:
                     diag[ops.DIAG["unmeasured_native_elements"]] += base.numel()
@@ -2103,6 +2251,8 @@ class _AttentionOverride:
         lean = shared_refs > 0 and all(lse_ref is None or kind in shared for kind, _, _, lse_ref in references)
         if diag is not None:
             _diag_contributions(diag, references, call.streams)
+        # Delivered global/concept attribution: both contrasts present, diagnostics on.
+        attribute = diag is not None and {r[0] for r in references} == {"global", "concept"}
         spec = owner._spec
         plan = owner.plan
         record = call.measurement
@@ -2154,6 +2304,7 @@ class _AttentionOverride:
                 del native
             correction = None
             previous = None
+            parts = {} if attribute else None
             for kind, coef, ref, lse_ref in references:
                 if lse_ref is None:
                     # Image-only reference: B - I = p (T - I).
@@ -2214,7 +2365,11 @@ class _AttentionOverride:
                 if diag is not None:
                     _diag_weighted(diag, kind, term, previous)
                     previous = (kind, term)
+                if parts is not None:
+                    parts[kind] = term.clone()
                 correction = term if correction is None else correction.add_(term)
+            components = None if parts is None else (parts["global"], parts["concept"])
+            parts = None
             del img_c, txt_c, mass, direction
             base = _heads_last(base)
             if slot is not None:
@@ -2223,12 +2378,12 @@ class _AttentionOverride:
             if correction is None:
                 result = base
             elif slot is None:
-                result = ops.apply_correction(base, correction, spec, diag)
+                result = ops.apply_correction(base, correction, spec, diag, components)
             else:
                 # The record's per-block accumulator collects the correction
                 # statistics (sums only); the pass diagnostics get the same increments.
                 before = slot.clone() if diag is not None else None
-                result = ops.apply_correction(base, correction, spec, slot)
+                result = ops.apply_correction(base, correction, spec, slot, components)
                 if diag is not None:
                     diag += slot - before
                     del before
@@ -2237,7 +2392,7 @@ class _AttentionOverride:
                 diag[ops.DIAG["total_sq"]] += ops.sq_sum(
                     result - (base if native_base is None else _heads_last(native_base)))
             out[:, p + s:p + e] = result.to(out.dtype)
-            del base, correction, result, native_base
+            del base, correction, result, native_base, components
         return out
 
 

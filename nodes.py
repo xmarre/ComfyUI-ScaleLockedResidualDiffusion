@@ -289,6 +289,9 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
     # sigmas, spectral-progressive alignment, restart retiming); they are
     # checked against the sigmas actually evaluated after the run.
     if stages == ("planner",):
+        # The planner pass runs with its role settings (a planner Stage Override replaces the shared ones).
+        shared = settings
+        settings = settings.for_role("planner")
         knots = set(raw[:-1].tolist()) | set(effective[:-1].tolist())
         inside = [float(s) for s in knots if settings.contains(float(s))]
         if not inside:
@@ -310,6 +313,7 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
                 "choose another sigma_schedule"
                 % (settings.sigma_end, settings.sigma_start, settings.asag.sigma_schedule, scope)
             )
+        settings = shared
     trajectory = regeneration_mode in ("trajectory", "trajectory_auto", "trajectory_auto_native")
     if (scope in ("refinement_only", "final_only") and trajectory and not stage_hw and composition_lock_sigma is not None
             and full_lock_prefix_length(refinement.tolist(), float(composition_lock_sigma)) >= len(schedule) - 1):
@@ -330,6 +334,12 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
         raise krea2_nag.Krea2NAGUnsupported(str(exc)) from None
     logger.info("Krea 2 %s enabled: %s; attention dispatch: %s",
                 label, settings.describe(), krea2_nag.describe_backend(model))
+    if settings.asag is not None:
+        for stage in stages:
+            role = settings.for_role(stage)
+            logger.info("Krea 2 ASAG resolved %s configuration: %s sigma_window=[%g, %g] stage_multiplier=%g",
+                        stage, role.asag.describe(), role.sigma_end, role.sigma_start,
+                        role.asag.stage_scale("planner" if stage == "planner" else "highres"))
     return settings
 
 
@@ -356,6 +366,10 @@ def _report_krea2_nag(request) -> None:
             continue
         logger.info("Krea 2 NAG pass %d (%s): requested_predictions=%d %s", index, owner.stage_role,
                     stats.requests, owner.describe_stats())
+        if owner.asag is not None:
+            logger.info("Krea 2 ASAG pass %d (%s) effective configuration: %s sigma_window=[%g, %g] "
+                        "stage_multiplier=%g", index, owner.stage_role, owner.asag.describe(),
+                        owner.settings.sigma_end, owner.settings.sigma_start, owner.plan.stage_scale)
         diagnostics = owner.describe_diagnostics() if owner.asag is not None else None
         if diagnostics is not None:
             logger.info("Krea 2 ASAG diagnostics pass %d (%s): %s", index, owner.stage_role, diagnostics)

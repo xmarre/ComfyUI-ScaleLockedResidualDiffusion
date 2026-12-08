@@ -111,7 +111,7 @@ jobs:
         working-directory: tests
         env:
           ASAG_REQUIRE_TRITON_TESTS: "1"
-        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py test_krea2_asag_resolution.py
+        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py test_krea2_asag_resolution.py test_krea2_asag_stage_policy.py
 
   native-krea2-cpu:
     runs-on: ubuntu-latest
