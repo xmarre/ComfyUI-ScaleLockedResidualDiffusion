@@ -31,6 +31,7 @@ documentation for the published methods it draws on.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import dataclasses
 import math
 from typing import Optional
 
@@ -383,6 +384,20 @@ class ASAGConfig:
 
     def ramp_peak(self, kind: str) -> float:
         return max(self.ramp(kind))
+
+    def without_dormant_ramps(self, plan: "OperatorPlan") -> "ASAGConfig":
+        """This configuration with the ramps of operators inactive in ``plan`` made neutral.
+
+        A ramp of an operator that acts in no block of the stage (global or
+        concept contrast, rebalancing, compensation) changes nothing; it is
+        replaced by the neutral ramp so that it does not make the stage's
+        operator sigma-dependent. Returns ``self`` when nothing changes.
+        """
+        active = {"global": any(plan.global_contrast), "concept": any(plan.concept_contrast),
+                  "gain": any(plan.rebalance), "compensation": plan.compensation}
+        dormant = {f"{kind}_ramp": NEUTRAL_RAMP for kind in RAMP_OPERATORS
+                   if not active[kind] and self.ramp(kind)[0] != self.ramp(kind)[1]}
+        return dataclasses.replace(self, **dormant) if dormant else self
 
     def ramp_multipliers(self, progress: Optional[float]) -> tuple:
         """(global, concept, gain, compensation) multipliers at ``progress`` u.

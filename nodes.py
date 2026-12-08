@@ -347,7 +347,7 @@ def _report_krea2_nag(request) -> None:
     """Log per-stage NAG execution and reject a NAG run that guided nothing."""
     if request is None:
         return
-    guided = 0
+    guided = inert = 0
     for index, owner in enumerate(request.owners):
         owner.verify()
         stats = owner.stats
@@ -375,10 +375,24 @@ def _report_krea2_nag(request) -> None:
             logger.info("Krea 2 ASAG diagnostics pass %d (%s): %s", index, owner.stage_role, diagnostics)
         krea2_nag.report_resolution(owner, "pass%d-%s" % (index, owner.stage_role))
         if stats.active_forwards == 0:
-            logger.warning("Krea 2 NAG pass %d (%s): no evaluated sigma was inside the NAG sigma window",
-                           index, owner.stage_role)
+            if stats.inert_forwards:
+                logger.warning(
+                    "Krea 2 ASAG pass %d (%s): %d evaluation(s) were inside the sigma window, but the "
+                    "effective operator was zero at each (sigma-schedule weight, stage multiplier or operator "
+                    "ramp multipliers); the pass ran natively", index, owner.stage_role, stats.inert_forwards)
+            else:
+                logger.warning("Krea 2 NAG pass %d (%s): no evaluated sigma was inside the NAG sigma window",
+                               index, owner.stage_role)
         guided += stats.active_forwards
+        inert += stats.inert_forwards
     if guided == 0:
+        if inert:
+            raise RuntimeError(
+                "Krea 2 ASAG was enabled but its effective operator was zero at every evaluation inside the "
+                "sigma window (%d evaluation(s): sigma-schedule weight, stage multiplier or operator ramp "
+                "multipliers of 0, for example a pass-domain ramp that starts at 0 in one-step passes); "
+                "nothing was guided. Change the ramps, schedule or stage multiplier, or disable ASAG" % inert
+            )
         raise RuntimeError(
             "Krea 2 NAG was enabled but no model evaluation fell inside nag_stage_scope and the NAG "
             "sigma window (fully composition-locked steps evaluate no model); widen the window or scope"

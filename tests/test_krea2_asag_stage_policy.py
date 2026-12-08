@@ -369,3 +369,146 @@ def test_legacy_nag_bound_is_not_attributed():
     diag = ops.new_diagnostics("cpu").double()
     ops.apply_correction(base, g + c, ops.CorrectionSpec(normalization="legacy_nag"), diag, (g, c))
     assert diag[ops.DIAG["delivered_elements"]] == 0
+
+
+# -- mixed-sigma evaluations with ramps -------------------------------------
+def _scheduler(cfg, start=1.0, end=0.0):
+    settings = nag.NAGSettings(sigma_start=start, sigma_end=end, asag=cfg)
+    owner = SimpleNamespace(asag=cfg, settings=settings, _ramp_knots=None)
+    owner._window = lambda options: nag.Krea2NAG._window(owner, options)
+    owner.progress = lambda options, sigma: nag.Krea2NAG.progress(owner, options, sigma)
+    return lambda options: nag.Krea2NAG._schedule(owner, options)
+
+
+RAMPED_OPERATORS = {
+    "global": dict(global_ramp=(1.0, 0.0)),
+    "concept": dict(concept_strength=0.5, concept_ramp=(1.0, 0.0)),
+    "gain": dict(text_attention_gain=1.5, gain_ramp=(1.0, 0.0)),
+    "compensation": dict(resolution_compensation=0.5, resolution_reference="fixed_tokens",
+                         resolution_reference_tokens=64, compensation_ramp=(1.0, 0.0)),
+}
+KNOTS = torch.tensor([0.8, 0.5, 0.2, 0.0])
+
+
+@pytest.mark.parametrize("domain", ["pass", "window"])
+@pytest.mark.parametrize("operator", sorted(RAMPED_OPERATORS))
+def test_mixed_sigma_rows_with_different_ramp_multipliers_are_rejected(domain, operator):
+    schedule = _scheduler(_cfg(ramp_domain=domain, **RAMPED_OPERATORS[operator]))
+    options = {"sigmas": torch.tensor([0.8, 0.2]), "sample_sigmas": KNOTS}
+    with pytest.raises(RuntimeError, match="different operator ramp multipliers"):
+        schedule(options)
+    # One shared sigma is accepted, with the first row's sigma.
+    inside, sigma, weight = schedule({"sigmas": torch.tensor([0.5, 0.5]), "sample_sigmas": KNOTS})
+    assert inside and math.isclose(sigma, 0.5, rel_tol=1e-6) and weight == 1.0
+
+
+def test_mixed_sigma_rows_at_equal_ramp_multipliers_are_accepted():
+    # Both rows clamp to u = 0 below the last evaluated knot of the pass.
+    schedule = _scheduler(_cfg(global_ramp=(1.0, 0.0)))
+    assert schedule({"sigmas": torch.tensor([0.15, 0.1]), "sample_sigmas": KNOTS})[0]
+
+
+@pytest.mark.parametrize("operator", sorted(RAMPED_OPERATORS))
+def test_constant_operators_keep_mixed_sigma_batches(operator):
+    changes = {k: v for k, v in RAMPED_OPERATORS[operator].items() if not k.endswith("_ramp")}
+    cfg = _cfg(**changes)
+    settings = nag.NAGSettings(sigma_start=1.0, sigma_end=0.0, asag=cfg)
+    assert settings.constant_operator and settings.full_window
+    assert _scheduler(cfg)({"sigmas": torch.tensor([0.8, 0.2])}) == (True, None, 1.0)
+    # Partial window: rows are read, the constant operator is shared.
+    inside, sigma, weight = _scheduler(cfg, 0.9, 0.1)({"sigmas": torch.tensor([0.8, 0.2])})
+    assert inside and math.isclose(sigma, 0.8, rel_tol=1e-6) and weight == 1.0
+
+
+# -- dormant ramps -----------------------------------------------------------
+@pytest.mark.parametrize("operator,dormant", [
+    ("global", dict(strength=0.0, concept_strength=0.5)),
+    ("concept", dict(concept_strength=0.0)),
+    ("gain", dict(text_attention_gain=1.0)),
+    ("compensation", dict(resolution_compensation=0.0, resolution_reference="fixed_tokens",
+                          resolution_reference_tokens=64)),
+])
+def test_dormant_ramps_are_neutral_in_the_stage_plan(operator, dormant):
+    ramp = {f"{operator}_ramp": (1.0, 0.0)}
+    cfg = _cfg(**dict(dormant, **ramp))
+    plan = cfg.plan(2, "planner")
+    effective = cfg.without_dormant_ramps(plan)
+    assert cfg.ramped and not effective.ramped
+    assert effective.ramp(operator) == asag.NEUTRAL_RAMP
+    reference = _cfg(**dormant)
+    assert nag.NAGSettings(sigma_start=1.0, sigma_end=0.0, asag=effective).constant_operator
+    assert effective.describe() == reference.describe()
+    assert effective.plan(2, "planner") == reference.plan(2, "planner")
+    # An active operator keeps its ramp.
+    active = _cfg(**dict(RAMPED_OPERATORS[operator]))
+    assert active.without_dormant_ramps(active.plan(2, "planner")) is active
+
+
+def test_stage_multiplier_zero_makes_contrast_ramps_dormant():
+    cfg = _cfg(global_ramp=(1.0, 0.0), refinement_strength_scale=0.0, text_attention_gain=1.5,
+               gain_ramp=(0.5, 1.0))
+    highres = cfg.without_dormant_ramps(cfg.plan(2, "highres"))
+    assert highres.global_ramp == asag.NEUTRAL_RAMP and highres.gain_ramp == asag.NEUTRAL_RAMP
+    assert cfg.without_dormant_ramps(cfg.plan(2, "planner")) is cfg
+
+
+# -- effective-zero evaluations versus bypass --------------------------------
+def _report_function(logs):
+    import ast
+    source = ast.parse((ROOT / "nodes.py").read_text())
+    fn = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == "_report_krea2_nag")
+    logger = SimpleNamespace(info=lambda *a: logs.append(("info", a[0] % a[1:])),
+                             warning=lambda *a: logs.append(("warning", a[0] % a[1:])))
+    namespace = {"logger": logger, "krea2_nag": SimpleNamespace(report_resolution=lambda *a: [])}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "nodes.py", "exec"), namespace)
+    return namespace["_report_krea2_nag"]
+
+
+def _pass(role, forwards, active, inert):
+    stats = nag.NAGStats(requests=forwards, forwards=forwards, active_forwards=active, inert_forwards=inert)
+    return SimpleNamespace(stats=stats, stage_role=role, asag=None, verify=lambda: None,
+                           describe_stats=lambda: "")
+
+
+def test_effective_zero_passes_are_reported_as_such():
+    logs = []
+    report = _report_function(logs)
+    report(SimpleNamespace(owners=[_pass("intermediate", 1, 0, 1), _pass("final", 2, 1, 1)]))
+    warnings = [text for level, text in logs if level == "warning"]
+    assert len(warnings) == 1 and "effective operator was zero" in warnings[0] and "window" in warnings[0]
+    with pytest.raises(RuntimeError, match="effective operator was zero at every evaluation"):
+        report(SimpleNamespace(owners=[_pass("final", 1, 0, 1)]))
+    with pytest.raises(RuntimeError, match="no model evaluation fell inside"):
+        report(SimpleNamespace(owners=[_pass("final", 1, 0, 0)]))
+    # A bypassing wrapper (requests without native forwards) is still rejected first.
+    bypass = _pass("final", 0, 0, 0)
+    bypass.stats.requests = 3
+    with pytest.raises(RuntimeError, match="replaced the native forward"):
+        report(SimpleNamespace(owners=[bypass]))
+
+
+# -- resolution probe ramps --------------------------------------------------
+def _probe():
+    spec = importlib.util.spec_from_file_location("slrd_stage_policy_probe", ROOT / "krea2_resolution_probe.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["krea2_guidance_ops"] = ops
+    sys.modules["krea2_nag"] = nag
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_probe_native_mode_neutralizes_ramps_and_states_production_semantics():
+    probe = _probe()
+    cfg = _cfg(global_ramp=(0.5, 1.0), text_attention_gain=1.5, gain_ramp=(1.0, 0.0), ramp_domain="window")
+    settings = nag.NAGSettings(sigma_start=1.0, sigma_end=0.0, asag=cfg)
+    native = probe.probe_settings(settings, "native_attention").asag
+    assert not native.ramped and all(native.ramp(k) == asag.NEUTRAL_RAMP for k in asag.RAMP_OPERATORS)
+    assert probe.ramp_semantics(native) is None
+    production = probe.probe_settings(settings, "production_asag").asag
+    assert production.ramped and "u = sigma" in probe.ramp_semantics(production)
+    passing = probe.probe_settings(replace_cfg(settings, ramp_domain="pass"), "production_asag").asag
+    assert "start multiplier" in probe.ramp_semantics(passing)
+
+
+def replace_cfg(settings, **changes):
+    return dataclasses.replace(settings, asag=dataclasses.replace(settings.asag, **changes))

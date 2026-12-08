@@ -163,8 +163,12 @@ def checks(torch, model, package, package_name):
         _, request = sample(model, asag=tapered)
         final = request.owners[0]
         assert final.stats.forwards == 2 and final.stats.active_forwards == 1, final.describe_stats()
+        # The zero-multiplier evaluation is counted as an in-window, effectively-zero evaluation.
+        assert final.stats.inert_forwards == 1, final.describe_stats()
+        assert "zero_operator_in_window_forwards=1" in final.describe_stats()
         assert final.stats.reference_propagations == final.blocks, final.describe_stats()
         summary["zero_ramp_skip"] = {"forwards": final.stats.forwards, "guided": final.stats.active_forwards,
+                                     "zero_operator": final.stats.inert_forwards,
                                      "reference_propagations": final.stats.reference_propagations}
 
         # -- Delivered attribution with global and concept references ---------------------------------

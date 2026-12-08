@@ -274,6 +274,11 @@ def probe_settings(asag, mode: str):
     ``production_asag``: the connected operator unchanged (stage multiplier
     1, full window), so its reference streams are evaluated and measured.
     Both: resolution diagnostics on, full sigma window, every role.
+
+    Operator ramps: ``native_attention`` makes every ramp neutral. In
+    ``production_asag`` each measurement is its own one-evaluation pass over
+    the probe's full window [0, 1] (see ``ramp_semantics``), so it measures
+    the operator at those ramp multipliers, not a production pass schedule.
     """
     try:
         from . import krea2_nag
@@ -285,13 +290,26 @@ def probe_settings(asag, mode: str):
     changes = dict(resolution_diagnostics=True, refinement_strength_scale=1.0,
                    execution=("auto" if cfg.execution in ("backend", "backend_key_bias") else cfg.execution))
     if mode == "native_attention":
+        neutral = {f"{kind}_ramp": krea2_nag.asag_config.NEUTRAL_RAMP for kind in krea2_nag.asag_config.RAMP_OPERATORS}
         changes.update(strength=0.0, concept_strength=0.0, text_attention_gain=1.0, text_residual_strength=0.0,
-                       resolution_compensation=0.0, anchored_fast_path="off")
+                       resolution_compensation=0.0, anchored_fast_path="off", ramp_domain="pass", **neutral)
     try:
         return replace(asag, stage_scope="all", sigma_start=1.0, sigma_end=0.0, stage_overrides=(),
                        asag=replace(cfg, **changes))
     except krea2_nag.Krea2NAGUnsupported as exc:
         raise ValueError(f"Krea 2 ASAG Resolution Probe ({mode}): {exc}") from None
+
+
+def ramp_semantics(cfg) -> Optional[str]:
+    """How the probe evaluates ``cfg``'s non-constant operator ramps (None: every ramp constant)."""
+    if not cfg.ramped:
+        return None
+    if cfg.ramp_domain == "pass":
+        return ("pass-domain ramps: every probe measurement is a one-evaluation pass, so each ramp is at its "
+                "start multiplier (u = 1) at every sigma; later evaluations of a multi-step production pass "
+                "are not represented")
+    return ("window-domain ramps: evaluated over the probe's full sigma window [0, 1] (u = sigma), not over "
+            "the configured sigma window")
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +346,9 @@ class Krea2ASAGResolutionProbe:
             "measurement": (list(MEASUREMENT_MODES), {"default": "native_attention",
                 "tooltip": "native_attention: every ASAG operator neutral (native text/image competition; no "
                            "reference stream). production_asag: the connected operator as configured (its "
-                           "reference streams and corrections are measured; stage multiplier 1)."}),
+                           "reference streams and corrections are measured; stage multiplier 1). Each "
+                           "measurement is a one-evaluation pass: pass-domain operator ramps are at their start "
+                           "multiplier, window-domain ramps at u = sigma (the analysis states which)."}),
         }}
 
     def probe(self, model, positive, source_latent, asag, scales, sigmas, seeds, seed, upscale_method,
@@ -389,6 +409,10 @@ class Krea2ASAGResolutionProbe:
         analysis = analyze(records)
         analysis["measurement"] = measurement
         analysis["configuration"] = settings.describe()
+        semantics = ramp_semantics(settings.asag)
+        if semantics is not None:
+            analysis["ramp_semantics"] = semantics
+            _LOGGER.warning("Krea 2 ASAG resolution probe: %s", semantics)
         analysis["elapsed_seconds"] = time.perf_counter() - started
         text = json.dumps(analysis, indent=1, allow_nan=False)
         if output_path:

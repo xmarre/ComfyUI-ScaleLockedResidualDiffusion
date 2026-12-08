@@ -674,6 +674,30 @@ shares forecast history between evaluations with different multipliers. The
 `pass` domain reads the pass's sigma list once per sigma tensor (a small host
 read).
 
+A ramp is effective only where its operator acts in some block of the role's
+stage: the global or concept contrast, rebalancing (`text_attention_gain`
+other than 1) or resolution compensation. A non-constant ramp of an operator
+that acts nowhere in that stage (strength 0, gain 1, compensation 0, or a
+stage multiplier of 0) is dormant: it is made neutral when the stage is
+installed, so the stage runs, reads sigmas and reports its forecaster regime
+exactly as without the ramp, and the per-pass effective configuration omits
+it.
+
+A batch evaluated with different sigmas per row is accepted only when every
+row gets the same ramp multipliers (constant ramps, or rows clamped to the
+same `u`); otherwise it is rejected, as for a sigma-varying `sigma_schedule`.
+
+A non-constant ramp can be 0 at every evaluation a pass actually makes, for
+example a `pass` ramp that starts at 0 in one-evaluation passes, or a
+`window` ramp whose zero edge is the only evaluated sigma. Those evaluations
+are inside the sigma window but run natively; the pass reports them
+(`zero_operator_in_window_forwards`) and warns that its effective operator
+was zero at each, rather than that no sigma was inside the window. A run in
+which no evaluation of any pass was guided is still rejected after sampling,
+with the cause stated. Whether a `pass` ramp reaches its nonzero values
+depends on the pass's evaluation count, which adaptive restart schedules fix
+only during sampling; it is not rejected beforehand.
+
 ### Concept guidance with a matched counterfactual
 
 The concept contrast compares the positive prompt with `concept_conditioning`
@@ -1248,7 +1272,15 @@ connected model and conditioning, in one of two modes:
   competition. No reference stream exists in this mode.
 - `production_asag`: the connected operator as configured, at stage
   multiplier 1 over the full sigma range; measures its reference streams and
-  the correction it delivers.
+  the correction it delivers. Each measurement is its own one-evaluation
+  pass over the window [0, 1]: a `pass`-domain ramp is at its start
+  multiplier at every probed sigma, and a `window`-domain ramp at `u = sigma`
+  rather than at its position in the configured window. The probe therefore
+  measures the operator at those multipliers (recorded per evaluation and
+  stated in the analysis as `ramp_semantics`), not the late evaluations of a
+  multi-step production pass or a role's own window.
+
+`native_attention` also makes every ramp neutral.
 
 The analysis groups records by provenance (experiment, mode, operator, role,
 route, text and reference streams, batch, reference tokens, source size) and

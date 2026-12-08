@@ -418,6 +418,9 @@ class NAGStats:
     sol_negative_sparse: int = 0
     sol_unwitnessed: int = 0
     active_forwards: int = 0
+    # ASAG in-window evaluations whose effective operator was zero (sigma-schedule weight, stage
+    # multiplier or operator ramp multipliers) and that ran natively; not guided, not a bypass.
+    inert_forwards: int = 0
     guided_attention_calls: int = 0
     passthrough_attention_calls: int = 0
     active_sigma_min: Optional[float] = None
@@ -889,6 +892,14 @@ class Krea2NAG:
                     raise Krea2NAGUnsupported(str(exc)) from None
             if plan.blocks != len(inner.blocks) or plan.stage != stage:
                 raise Krea2NAGUnsupported("ASAG operator plan does not match the model or stage")
+            # Ramps of operators that act in no block of this stage are dormant: neutral, so the
+            # stage's operator (sigma reads, forecaster regime) is what a neutral ramp gives.
+            effective = cfg.without_dormant_ramps(plan)
+            if effective is not cfg:
+                cfg = effective
+                settings = replace(settings, asag=cfg)
+                set_(self, "settings", settings)
+                set_(self, "asag", cfg)
             set_(self, "_stage_scale", plan.stage_scale)
             set_(self, "_spec", cfg.correction_spec)
         if plan is not None and plan.compensation and reference_tokens is None:
@@ -999,6 +1010,13 @@ class Krea2NAG:
                 "Krea 2 ASAG: batch rows have different sigma-schedule weights in one evaluation; batched rows "
                 "must share one sigma (use a constant schedule for mixed-sigma batches)"
             )
+        if len(rows) > 1 and self.asag.ramped:
+            multipliers = {self.asag.ramp_multipliers(self.progress(options, v)) for v in rows}
+            if len(multipliers) != 1:
+                raise RuntimeError(
+                    "Krea 2 ASAG: batch rows have different operator ramp multipliers in one evaluation; "
+                    "batched rows must share one sigma (use constant ramps for mixed-sigma batches)"
+                )
         return True, sigma, weights.pop()
 
     def _evaluation(self, options: dict):
@@ -1174,6 +1192,10 @@ class Krea2NAG:
             weights = ""
             if s.weight_max is not None:
                 weights = f" schedule_weight_range=[{s.weight_min:.4g}, {s.weight_max:.4g}]"
+            if s.inert_forwards:
+                # In-window evaluations whose effective operator was zero ran natively (counted in
+                # unguided_forwards).
+                text += f" zero_operator_in_window_forwards={s.inert_forwards}"
             text += (f" image_correction_calls={s.image_correction_calls}"
                      f" rebalanced_calls={s.rebalanced_calls}"
                      f" text_residual_calls={s.text_residual_calls}"
@@ -1377,7 +1399,10 @@ class _PostInput:
                 compensation *= ramps[3]
             _check_offsets(owner, schedule, compensation, int(data["img"].shape[1]), ramps[2])
         if (weight <= 0.0 or not _operates_now(plan, ramps)) and compensation == 0.0 and not plan.measures:
-            # Nothing acts at this evaluation: native attention, no override armed.
+            # Nothing acts at this evaluation: native attention, no override armed. Counted as an
+            # in-window evaluation whose effective operator is zero (schedule weight, stage
+            # multiplier or ramp multipliers), not as a bypass.
+            owner.stats.inert_forwards += 1
             return data
         stats = owner.stats
         if sigma is not None:

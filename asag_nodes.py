@@ -298,7 +298,9 @@ class Krea2ASAGStageOverride:
         ramp = lambda name, edge: ("FLOAT", {"default": -1.0, "min": -1.0, "max": krea2_asag.RAMP_RANGE[1],  # noqa: E731
                                               "step": 0.05,
             "tooltip": f"Multiplier of the {name} at the {edge} of the ramp (see ramp_domain); -1 inherits. "
-                       "Set both edges or neither. Equal edges give a constant multiplier."})
+                       "Set both edges or neither. Equal edges give a constant multiplier. A ramp of an "
+                       "operator that is off in the role's stage has no effect. Different ramp multipliers "
+                       "across rows of one mixed-sigma batch are rejected."})
         return {"required": {
             "asag": (ASAG_TYPE, {"tooltip": "Output of Krea 2 ASAG Settings (or of another override)."}),
             "enabled": ("BOOLEAN", {"default": True, "tooltip": "Off passes the input through unchanged."}),
@@ -349,7 +351,8 @@ class Krea2ASAGStageOverride:
                 "tooltip": "Progress u of the ramps, m = end + (start - end) * u. pass (default): u is the "
                            "position of the evaluated sigma between the first and the last evaluated knot of "
                            "the pass's sampler sigmas, so the first evaluation of each pass gets start and its "
-                           "last gets end (a one-step pass gets start). window: u is the position in the guided "
+                           "last gets end (a one-step pass gets start, so a pass ramp starting at 0 guides "
+                           "nothing in one-step passes). window: u is the position in the guided "
                            "sigma window, the domain of sigma_schedule. inherit keeps the shared domain."}),
         }}
 

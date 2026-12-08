@@ -1600,6 +1600,37 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         assert reports[0]["forecast"] > 0, reports
         assert "ASAG" in reports[0]["nag"]["configuration"]
         summary["spectrum_constant"] = [{k: r[k] for k in ("actual", "forecast", "stage")} for r in reports]
+        # A ramp of an operator that acts in no block (here the gain ramp with gain 1) is dormant: the
+        # operator stays constant, so forecasts, regimes and output equal the run without the ramp.
+        from dataclasses import replace as _replace
+        plain = build(stage_scope="all", sigma_end=0.0)
+        assert plain.asag.text_attention_gain == 1.0
+        dormant = _replace(plain, asag=_replace(plain.asag, gain_ramp=(1.0, 0.0)))
+        assert dormant.asag.ramped and not dormant.constant_operator
+        dormant_reports = []
+        token = spectrum.reports.set(dormant_reports)
+        try:
+            dormant_result, dormant_request, _ = sample(selected, count=False, asag=dormant, steps=12,
+                                                        stage_megapixels="0.02")
+        finally:
+            spectrum.reports.reset(token)
+        assert [{k: r[k] for k in ("actual", "forecast", "stage")} for r in dormant_reports] \
+            == summary["spectrum_constant"], dormant_reports
+        assert all(o.settings.constant_operator and not o.asag.ramped for o in dormant_request.owners)
+        assert torch.equal(dormant_result[0]["samples"], result[0]["samples"])
+        summary["spectrum_dormant_ramp_parity"] = True
+        # An active ramp changes the operator with sigma: no forecast crosses it.
+        active = _replace(plain, stage_scope="planner_only",
+                          asag=_replace(plain.asag, global_ramp=(1.0, 0.5), ramp_domain="window"))
+        reports = []
+        token = spectrum.reports.set(reports)
+        try:
+            sample(selected, count=False, asag=active, steps=12, stage_megapixels="0.02")
+        finally:
+            spectrum.reports.reset(token)
+        assert reports[0]["fallback"] is None and reports[0]["nag"]["qualified"], reports[0]
+        assert reports[0]["nag"]["nag_forecast"] == 0, reports[0]["nag"]
+        summary["spectrum_active_ramp"] = {k: reports[0]["nag"][k] for k in ("nag_actual", "nag_forecast")}
         # A sigma-varying schedule changes the operator at every evaluation: no forecast crosses it.
         reports = []
         token = spectrum.reports.set(reports)
