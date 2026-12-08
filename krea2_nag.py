@@ -1204,9 +1204,16 @@ class Krea2NAG:
           rebalancing acts, else the native attention.
         * ``global_*`` / ``concept_*``: blocks with that contrast, before
           weights. ``content``/``competition``: decomposed contrasts.
-        * ``pooled_correction_*``: the bounded FP32 sum of the global and
-          concept corrections, relative to the baseline, before the cast;
-          blocks that inject a correction only. Rebalancing is not part of it.
+        * ``pooled_correction_rms``: the realized displacement ``out - B``
+          (FP32, before the cast) of blocks that inject a correction,
+          including the rounding of the addition. ``bounded_correction_rms``
+          is the bounded correction tensor itself (before the addition) and
+          ``realization_residual_rms`` the difference of the two. Rebalancing
+          is not part of either.
+        * ``delivered_attribution``: the bounded correction split by the
+          realized per-token projection/bound map (bound factor held fixed)
+          into global and concept parts; ``attribution_residual_rms`` is the
+          FP32 residual of their sum against the bounded correction.
         * ``native_attention_rms`` / ``rebalance_displacement_rms``: rebalanced
           rows whose native baseline was measured (partitioned execution).
         * ``total_displacement_rms``: output minus native attention, over every
@@ -1244,6 +1251,8 @@ class Krea2NAG:
         if d["correction_elements"] > 0:
             tokens = d["correction_tokens"]
             parts.append(f"pooled_correction_rms={rms('correction_sq', 'correction_elements')} "
+                         f"bounded_correction_rms={rms('bounded_sq', 'correction_elements')} "
+                         f"realization_residual_rms={rms('displacement_residual_sq', 'correction_elements')} "
                          f"clip_fraction={d['clipped'] / tokens:.4g} "
                          f"mean_bound_factor={d['factor_sum'] / tokens:.4g}")
             if d["parallel_sq"] > 0 or d["orthogonal_sq"] > 0:
@@ -1286,7 +1295,8 @@ class Krea2NAG:
                          f"[elements={d['delivered_elements']:.0f}]: "
                          f"global_rms={rms('delivered_global_sq', 'delivered_elements')} "
                          f"concept_rms={rms('delivered_concept_sq', 'delivered_elements')} "
-                         f"cosine={cosine} concept_energy_share={share}")
+                         f"cosine={cosine} concept_energy_share={share} "
+                         f"attribution_residual_rms={rms('delivered_residual_sq', 'delivered_elements')}")
         elif d["joint_elements"] > 0 and getattr(self, "asag", None) is not None \
                 and not ops.attribution_supported(self.asag.correction_spec):
             parts.append("delivered_attribution=unavailable(legacy_nag bound is affine in the correction)")
@@ -2483,9 +2493,11 @@ def report_resolution(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] =
                        if "mixture_coefficient_mean" in r else "")
                     for kind, r in summary.get("references", {}).items()),
             (" | base_rms=%.4g correction_rms pre_projection/pre_bound/bounded=%.4g/%.4g/%.4g "
-             "bound_active=%.4g" % (summary["base_rms"], summary["correction_pre_projection_rms"],
-                                    summary["correction_pre_bound_rms"], summary["correction_rms"],
-                                    summary["bound_active_fraction"]))
+             "realized_displacement_rms=%.4g (residual %.3g) bound_active=%.4g"
+             % (summary["base_rms"], summary["correction_pre_projection_rms"],
+                summary["correction_pre_bound_rms"], summary["correction_bounded_rms"],
+                summary["correction_rms"], summary["displacement_residual_rms"],
+                summary["bound_active_fraction"]))
             if "correction_rms" in summary else "")
     path = owner.asag.resolution_diagnostics_path
     if path and records:

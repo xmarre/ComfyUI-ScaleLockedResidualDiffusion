@@ -1214,7 +1214,8 @@ DIAG_FIELDS = (
     "content_competition", # sum <content, competition>
     # Pooled correction population (blocks where a contrastive correction is injected).
     "correction_tokens", "correction_elements",
-    "correction_sq",       # sum (bounded pooled FP32 correction)^2 = sum (out - B)^2 before the cast
+    "correction_sq",       # sum (out - B)^2 before the cast: realized displacement, including the
+                           # FP32 rounding of the addition B + correction (see bounded_sq)
     "clipped",             # tokens whose bound factor < 1
     "factor_sum",          # sum of bound factors
     "parallel_sq",         # sum (parallel part of the pre-bound pooled correction)^2
@@ -1276,11 +1277,22 @@ DIAG_FIELDS = DIAG_FIELDS + (
     # Pooled correction before projection and after projection (before the
     # bound), on the correction population (appended).
     "pre_projection_sq", "pre_bound_sq",
-    # Delivered (bounded, projected) correction attributed to the global and
-    # concept references by the realized per-token linear map of the
-    # projection and bound (correction_l1/l2 and none only; appended). The two
-    # attributed parts sum exactly to the delivered correction.
+    # Bounded correction attributed to the global and concept references by
+    # the realized per-token linear map of the projection and bound
+    # (correction_l1/l2 and none only; appended). In exact arithmetic the two
+    # attributed parts sum to the bounded correction; delivered_residual_sq
+    # holds sum (part_global + part_concept - bounded)^2 as evaluated in FP32.
     "delivered_elements", "delivered_global_sq", "delivered_concept_sq", "delivered_dot",
+    "delivered_residual_sq",
+    # Bounded correction, on the correction population (appended): the FP32
+    # tensor the production arithmetic adds to B (bound factor x projected
+    # correction for correction_l1/l2, the projected correction for none,
+    # alpha (factor (B + C) - B) for legacy_nag), before the addition. For
+    # correction_l1/l2 and none, bounded_sq <= pre_bound_sq holds exactly
+    # (factor <= 1, monotone rounding). displacement_residual_sq is
+    # sum ((out - B) - bounded)^2: the rounding of the addition and the
+    # subtraction, zero in exact arithmetic.
+    "bounded_sq", "displacement_residual_sq",
 )
 DIAG = {name: i for i, name in enumerate(DIAG_FIELDS)}
 _DIAG_MIN = tuple(DIAG[p + f] for p in ("global_ref_", "concept_ref_")
@@ -1480,10 +1492,16 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
 
     ``components`` (diagnostics only, with ``diag``): ``(global, concept)``
     pre-projection parts that sum to ``correction``. For correction_l1/l2
-    and none the delivered correction is ``L_t(correction)``, where ``L_t``
+    and none the bounded correction is ``L_t(correction)``, where ``L_t``
     is the per-token linear map fixed by the realized projection sign and
-    bound factor; ``L_t`` of each part is accumulated (they sum to the
-    delivered correction). The output is unchanged.
+    bound factor (the factor is held fixed: the attribution decomposes the
+    realized map, not the bound's dependence on the correction). ``L_t`` of
+    each part is accumulated; in exact arithmetic they sum to the bounded
+    correction, and the FP32 residual of that sum is accumulated as
+    ``delivered_residual_sq``. Neither is the realized displacement
+    ``out - base``, which also contains the rounding of the addition
+    (``correction_sq``; its difference from the bounded correction is
+    ``displacement_residual_sq``). The output is unchanged.
     """
     attribute = components is not None and diag is not None and attribution_supported(spec)
     expansive_sign = None
@@ -1530,19 +1548,27 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
         guided_n = _norm(guided, 1).clamp_min_(torch.finfo(torch.float32).eps)
         factor = base_n.mul_(spec.tau).div_(guided_n).clamp_max_(1.0)
         del guided_n
-        result = guided.mul_(factor).sub_(base).mul_(spec.alpha).add_(base)
+        bounded = guided.mul_(factor).sub_(base).mul_(spec.alpha)
     elif norm == "none":
         factor = None
-        result = correction.add_(base)
+        bounded = correction
     else:
         order = 1 if norm == "correction_l1" else 2
         factor = _bound_factor(base, correction, order, spec.limit)
-        result = correction.mul_(factor).add_(base)
+        bounded = correction.mul_(factor)
+    # The addition is performed in place below (same operations as without
+    # diagnostics); the bounded tensor is copied only for diagnostics.
+    measured = bounded.clone() if diag is not None else None
+    result = bounded.add_(base)
     if diag is not None:
         tokens = base.numel() // max(1, base.shape[-1])
         diag[DIAG["correction_tokens"]] += tokens
         diag[DIAG["correction_elements"]] += base.numel()
-        diag[DIAG["correction_sq"]] += sq_sum(result - base)
+        displacement = result - base
+        diag[DIAG["correction_sq"]] += sq_sum(displacement)
+        diag[DIAG["bounded_sq"]] += sq_sum(measured)
+        diag[DIAG["displacement_residual_sq"]] += sq_sum(displacement.sub_(measured))
+        del displacement
         if factor is None:
             diag[DIAG["factor_sum"]] += tokens
         else:
@@ -1554,7 +1580,9 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
             diag[DIAG["delivered_global_sq"]] += sq_sum(parts[0])
             diag[DIAG["delivered_concept_sq"]] += sq_sum(parts[1])
             diag[DIAG["delivered_dot"]] += (parts[0] * parts[1]).sum(-1).double().sum()
+            diag[DIAG["delivered_residual_sq"]] += sq_sum(parts[0].add_(parts[1]).sub_(measured))
             del parts
+        del measured
     return result
 
 
@@ -1748,7 +1776,7 @@ RES_SPATIAL_FIELDS = ("count", "logit", "lse_text", "lse_image")
 # unmeasured evaluation would execute through its backend (execution=auto
 # without another partition consumer).
 RES_ROUTES = ("operator", "measurement_only", "rerouted_operator")
-RESOLUTION_RECORD_VERSION = 2
+RESOLUTION_RECORD_VERSION = 3
 
 
 def resolution_bins(img_ids: torch.Tensor, grid: int = RES_GRID):
@@ -1976,7 +2004,9 @@ def summarize_resolution(host: dict) -> dict:
     if corrected > 0:
         out["correction_pre_projection_rms"] = math.sqrt(c[d["pre_projection_sq"]].item() / corrected)
         out["correction_pre_bound_rms"] = math.sqrt(c[d["pre_bound_sq"]].item() / corrected)
+        out["correction_bounded_rms"] = math.sqrt(c[d["bounded_sq"]].item() / corrected)
         out["correction_rms"] = math.sqrt(c[d["correction_sq"]].item() / corrected)
+        out["displacement_residual_rms"] = math.sqrt(c[d["displacement_residual_sq"]].item() / corrected)
         tokens_c = c[d["correction_tokens"]].item()
         out["bound_active_fraction"] = c[d["clipped"]].item() / tokens_c if tokens_c else float("nan")
         out["bound_factor_mean"] = c[d["factor_sum"]].item() / tokens_c if tokens_c else float("nan")

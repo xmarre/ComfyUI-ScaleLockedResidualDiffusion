@@ -259,8 +259,99 @@ def test_attributed_parts_sum_to_the_delivered_correction(spec):
     d = dict(zip(ops.DIAG_FIELDS, diag.tolist()))
     assert d["delivered_elements"] == base.numel()
     total = d["delivered_global_sq"] + d["delivered_concept_sq"] + 2 * d["delivered_dot"]
+    # The attributed parts reconstruct the bounded correction (FP64 here: rounding-level residual).
+    assert math.isclose(total, d["bounded_sq"], rel_tol=1e-9)
+    assert d["delivered_residual_sq"] <= 1e-20 * d["bounded_sq"]
     assert math.isclose(total, float((delivered ** 2).sum()), rel_tol=1e-9)
     assert math.isclose(d["delivered_global_sq"], float((pg ** 2).sum()), rel_tol=1e-6)  # the bound factor is formed in FP32
+
+
+# -- bounded correction versus realized displacement (FP32, production dtype) ----------
+def _accounting(base, correction, spec, components=None):
+    diag = ops.new_diagnostics("cpu").double()
+    plain = ops.apply_correction(base.clone(), correction.clone(), spec)
+    result = ops.apply_correction(base.clone(), correction.clone(), spec, diag,
+                                  None if components is None else tuple(t.clone() for t in components))
+    assert torch.equal(result, plain)  # diagnostics never change the output arithmetic
+    return result, dict(zip(ops.DIAG_FIELDS, diag.tolist()))
+
+
+BOUNDED_SPECS = [
+    ops.CorrectionSpec(normalization="correction_l2", limit=0.5),
+    ops.CorrectionSpec(normalization="correction_l1", limit=0.5, project=True, orthogonal=0.7, parallel=1.3),
+    ops.CorrectionSpec(normalization="correction_l2", limit=0.5, project=True, expansive=0.4, contractive=1.6),
+    ops.CorrectionSpec(normalization="none"),
+]
+
+
+@pytest.mark.parametrize("spec", BOUNDED_SPECS)
+def test_near_zero_correction_realized_displacement_exceeds_the_bounded_correction(spec):
+    """B = 1, C = 1e-7: fl(B + C) - B = 2^-23 > C. The bound is inactive; bounded = pre-bound exactly."""
+    base = torch.ones(1, 3, 8)
+    correction = torch.full_like(base, 1e-7)
+    if spec.project:  # keep the projection an identity map on this correction: orthogonal to B
+        correction[..., 1::2] = -1e-7
+    result, d = _accounting(base, correction, spec)
+    assert d["clipped"] == 0
+    assert d["bounded_sq"] <= d["pre_bound_sq"]
+    assert d["correction_sq"] > d["pre_bound_sq"]  # the realized displacement is not a bound quantity
+    realized = (result - base).double()
+    assert d["correction_sq"] == pytest.approx(float(realized.square().sum()), rel=1e-6)
+    assert d["displacement_residual_sq"] > 0
+    assert math.sqrt(d["displacement_residual_sq"] / d["correction_elements"]) <= 2.0 ** -23
+
+
+@pytest.mark.parametrize("spec", BOUNDED_SPECS)
+def test_cancellation_correction_is_accounted_exactly_on_the_bounded_tensor(spec):
+    """C close to -B: the output nearly cancels; the bounded correction is measured before the addition."""
+    torch.manual_seed(3)
+    base = torch.randn(2, 9, 16)
+    correction = -base * (1 - 1e-6) + 1e-7 * torch.randn_like(base)
+    result, d = _accounting(base, correction, spec)
+    assert d["bounded_sq"] <= d["pre_bound_sq"]
+    bound = 2.0 ** -23 * (math.sqrt(float(base.double().square().sum())) + math.sqrt(d["bounded_sq"]))
+    assert math.sqrt(d["displacement_residual_sq"]) <= bound
+    assert abs(math.sqrt(d["correction_sq"]) - math.sqrt(d["bounded_sq"])) \
+        <= math.sqrt(d["displacement_residual_sq"]) * (1 + 1e-9) + 1e-30
+
+
+@pytest.mark.parametrize("spec", BOUNDED_SPECS[:3])
+def test_clipping_reduces_the_bounded_correction(spec):
+    torch.manual_seed(4)
+    base = torch.randn(2, 9, 16)
+    correction = 5.0 * torch.randn_like(base)
+    _, d = _accounting(base, correction, spec)
+    assert d["clipped"] == d["correction_tokens"]
+    assert d["bounded_sq"] < d["pre_bound_sq"]
+    assert d["factor_sum"] < d["correction_tokens"]
+
+
+@pytest.mark.parametrize("spec", BOUNDED_SPECS)
+def test_fp32_attribution_residual_is_reported(spec):
+    torch.manual_seed(5)
+    base = torch.randn(2, 13, 16)
+    g, c = 2.0 * torch.randn_like(base), torch.randn_like(base)
+    _, d = _accounting(base, g + c, spec, (g, c))
+    total = d["delivered_global_sq"] + d["delivered_concept_sq"] + 2 * d["delivered_dot"]
+    residual = math.sqrt(d["delivered_residual_sq"])
+    # FP32 rounding of the projection of the separate parts and of the pre-summed correction.
+    assert 0 <= residual <= 1e-5 * math.sqrt(d["bounded_sq"])
+    # The energy identity |g'|^2 + |c'|^2 + 2<g', c'> = |bounded|^2 additionally carries the FP32
+    # rounding of the per-token norms and dot products the accumulators are formed from.
+    assert abs(math.sqrt(total) - math.sqrt(d["bounded_sq"])) <= residual + 1e-6 * math.sqrt(d["bounded_sq"])
+    if spec.normalization == "none" and not spec.project:
+        assert residual == 0.0  # the parts are the pre-summed inputs: their FP32 sum is the correction
+
+
+def test_legacy_nag_bounded_correction_is_the_affine_delta():
+    torch.manual_seed(6)
+    base = torch.randn(1, 7, 8)
+    correction = 4.0 * torch.randn_like(base)
+    spec = ops.CorrectionSpec(normalization="legacy_nag")
+    result, d = _accounting(base, correction, spec)
+    assert d["bounded_sq"] > 0 and d["delivered_elements"] == 0
+    bound = 2.0 ** -23 * (math.sqrt(float(base.double().square().sum())) + math.sqrt(d["bounded_sq"]))
+    assert math.sqrt(d["displacement_residual_sq"]) <= bound
 
 
 def _projected(base, correction, spec):

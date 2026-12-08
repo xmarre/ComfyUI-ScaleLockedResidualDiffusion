@@ -78,7 +78,8 @@ def record_means(record: dict) -> dict:
 
     (blocks, heads) partition statistics; ``spatial_logit`` (blocks, cells);
     per text reference ``ref:<kind>:logit_ref`` / ``ref:<kind>:diff_eff``
-    (blocks, heads); ``correction_rms`` / ``base_rms`` (blocks,).
+    (blocks, heads); ``correction_rms`` (realized displacement), ``correction_bounded_rms``
+    (bounded correction) and ``base_rms`` (blocks,).
     """
     if record.get("version") != ops.RESOLUTION_RECORD_VERSION:
         raise ValueError(f"resolution record version {record.get('version')!r} is not "
@@ -102,6 +103,7 @@ def record_means(record: dict) -> dict:
     d = ops.DIAG
     out["base_rms"] = _nan_div(c[:, d["base_sq"]], c[:, d["elements"]]).sqrt()
     out["correction_rms"] = _nan_div(c[:, d["correction_sq"]], c[:, d["correction_elements"]]).sqrt()
+    out["correction_bounded_rms"] = _nan_div(c[:, d["bounded_sq"]], c[:, d["correction_elements"]]).sqrt()
     return out
 
 

@@ -132,7 +132,19 @@ def transformer_checks(torch, model, base, nag, asag):
                                st[..., ref["count"]] * 0.5 * math.log(tokens / n_ref), rtol=1e-9, atol=1e-6)
     summary = nag.ops.summarize_resolution(host)
     assert summary["correction_rms"] > 0 and summary["base_rms"] > 0
-    assert summary["correction_pre_bound_rms"] >= summary["correction_rms"] - 1e-12
+    # The bound (factor <= 1) never enlarges the correction it is applied to: compared on the
+    # bounded tensor itself, exactly. The realized displacement out - B also carries the FP32
+    # rounding of the addition (it can exceed the unbounded correction when no bound is active);
+    # it is compared with the bounded correction through its own residual.
+    values = {k: summary[k] for k in ("correction_pre_bound_rms", "correction_bounded_rms", "correction_rms",
+                                      "displacement_residual_rms", "base_rms", "bound_active_fraction")}
+    assert summary["correction_pre_bound_rms"] >= summary["correction_bounded_rms"], values
+    # Per element the residual of fl(fl(B + C) - B) - C is at most 2^-23 (|B| + |C|) to first order;
+    # by Minkowski its RMS is at most 2^-23 (base_rms + bounded_rms). Checked with a 4x margin.
+    assert summary["displacement_residual_rms"] \
+        <= 4 * 2.0 ** -23 * (summary["base_rms"] + summary["correction_bounded_rms"]), values
+    assert abs(summary["correction_rms"] - summary["correction_bounded_rms"]) \
+        <= summary["displacement_residual_rms"] * (1 + 1e-9) + 1e-12, values  # triangle inequality
     assert 0.0 <= summary["bound_active_fraction"] <= 1.0
     reference = summary["references"]["global"]
     # Every block contributes with equal populations: the block average of p' + c (p' - q') is the
@@ -140,8 +152,8 @@ def transformer_checks(torch, model, base, nag, asag):
     assert abs(reference["mixture_coefficient_mean"] - reference["competition_term_mean"]
                - summary["mass_eff"]) < 1e-9, reference
     results["diagnostics_parity_bitwise"] = {k: summary[k] for k in (
-        "base_rms", "correction_pre_projection_rms", "correction_pre_bound_rms", "correction_rms",
-        "bound_active_fraction")}
+        "base_rms", "correction_pre_projection_rms", "correction_pre_bound_rms", "correction_bounded_rms",
+        "correction_rms", "displacement_residual_rms", "bound_active_fraction")}
 
     # The production fast path (arithmetic_only) is measured without changing its output.
     fast = dict(production, anchored_fast_path="arithmetic_only")
@@ -158,7 +170,8 @@ def transformer_checks(torch, model, base, nag, asag):
     assert torch.equal(off, on)
     record = owner.resolution_report(stats)[0]["correction"].sum(0)
     D = nag.ops.DIAG
-    for name in ("correction_sq", "pre_bound_sq", "clipped", "correction_elements"):
+    for name in ("correction_sq", "pre_bound_sq", "bounded_sq", "displacement_residual_sq", "clipped",
+                 "correction_elements"):
         a, b = stats.diagnostics[D[name]].item(), plain_stats.diagnostics[D[name]].item()
         assert math.isclose(a, b, rel_tol=1e-12), (name, a, b)
         assert math.isclose(record[D[name]].item(), a, rel_tol=1e-12), (name, record[D[name]].item(), a)

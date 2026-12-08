@@ -708,12 +708,16 @@ and blocks with Stage Override values (`concept_strength`, ramps) and
 The global and concept corrections share one bound. With `diagnostics` on, the
 log reports each reference's weighted correction, their RMS ratio and cosine
 before projection and bound (`joint_references`), the pooled bound statistics,
-and `delivered_attribution`: the delivered correction split by the realized
+and `delivered_attribution`: the bounded correction split by the realized
 per-token linear map of the projection and bound (for `correction_l1`,
-`correction_l2` and `none`; the two parts sum exactly to the delivered
-correction; `concept_energy_share` is the concept part's projection on the
-delivered correction). This attribution is exact for the realized bound
-factors and projection signs; it is not the correction each reference would
+`correction_l2` and `none`; `concept_energy_share` is the concept part's
+projection on the bounded correction). The map holds each token's realized
+bound factor and projection sign fixed, so in exact arithmetic the two parts
+sum to the bounded correction; evaluated in FP32 they do so up to rounding,
+reported as `attribution_residual_rms`. The attribution decomposes the
+bounded correction tensor, not the realized output displacement `out - B`,
+which also contains the rounding of the addition (see
+`realization_residual_rms`). It is not the correction each reference would
 deliver alone. `legacy_nag` normalization is affine in the correction and is
 reported as unattributable. Diagnostics read every reference value output, so
 they need `anchored_fast_path = off` or `auto`.
@@ -1135,7 +1139,7 @@ Each value is averaged over its own population, which its name states:
 | `global_reference_rms`, `global_raw_contrast_rms` | blocks with the global contrast (before weights) |
 | `concept_raw_contrast_rms` | blocks with the concept contrast (before weights) |
 | `content_rms`, `competition_rms`, `content_competition_cosine` | decomposed contrasts only (unweighted components, global and concept pooled) |
-| `pooled_correction_rms`, `clip_fraction`, `mean_bound_factor`, `pre_bound_*` | blocks that inject a contrastive correction: the bounded FP32 sum of the global and concept corrections relative to the baseline, before the cast to the model dtype; it excludes the rebalancing displacement |
+| `pooled_correction_rms`, `bounded_correction_rms`, `realization_residual_rms`, `clip_fraction`, `mean_bound_factor`, `pre_bound_*` | blocks that inject a contrastive correction. `bounded_correction_rms` is the bounded (and projected) correction tensor that is added to the baseline; it never exceeds the pre-bound correction for `correction_l1`, `correction_l2` and `none`. `pooled_correction_rms` is the realized displacement `out - B` in FP32 before the cast to the model dtype; it also contains the rounding of the addition and can therefore exceed the pre-bound correction where no bound is active (for example a correction far below the baseline's FP32 resolution). `realization_residual_rms` is the RMS of their difference. All exclude the rebalancing displacement |
 | `native_attention_rms`, `rebalance_displacement_rms` | rebalanced rows whose native attention was measured (`partitioned`) |
 | `text_mass_native`, `text_mass_adjusted` | (token, head) samples of partitioned blocks |
 | `total_displacement_rms` | output minus native attention, over every guided row whose native attention is known: correction-only blocks (where it equals the correction) and measured rebalancing |
@@ -1177,7 +1181,14 @@ cancellation-free effective mass difference `p' - q'` (a reference partition
 exists only where that reference's correction coefficient is above 0). Where
 a block forms a correction, it records the baseline `B`, the pooled
 correction before projection, after projection (before the bound) and after
-the bound, the bound activations and mean bound factor. For a competition-only
+the bound (`correction_bounded_rms`, the tensor added to `B`), the realized
+displacement `out - B` (`correction_rms`, which includes the FP32 rounding
+of the addition) and the RMS of their difference
+(`displacement_residual_rms`), the bound activations and mean bound factor.
+Bound monotonicity (`correction_bounded_rms <= correction_pre_bound_rms` for
+`correction_l1`, `correction_l2` and `none`) holds for the bounded
+correction, not for the realized displacement. Records carry a format
+version; the analysis rejects records of another version (re-measure). For a competition-only
 positive-anchored reference it also reports, before projection and bound,
 the competition term `c (p' - q')` and the complete mixture coefficient
 `p' + c (p' - q')` of `T - I`.
@@ -1432,7 +1443,9 @@ initialized model:
 - Resolution diagnostics: record statistics against direct computation (two
   reference streams, chunking, position grid, histogram paths); correction
   statistics leave `apply_correction` bitwise unchanged and equal the pass
-  diagnostics; bitwise output parity where every block runs its operator
+  diagnostics; bounded correction never above the pre-bound correction and
+  the realized displacement within FP32 rounding of it (near-zero,
+  cancelling and clipped corrections; attribution residual reported); bitwise output parity where every block runs its operator
   (including `arithmetic_only`); measurement-only and mixed-route runs within
   6e-6 of native and listed as such; mixed-sigma batches rejected; one record
   per guided evaluation, saved under unique names.
