@@ -1272,6 +1272,11 @@ DIAG_FIELDS = (
         "reference_coefficient_min", "reference_coefficient_max",
     )
 )
+DIAG_FIELDS = DIAG_FIELDS + (
+    # Pooled correction before projection and after projection (before the
+    # bound), on the correction population (appended).
+    "pre_projection_sq", "pre_bound_sq",
+)
 DIAG = {name: i for i, name in enumerate(DIAG_FIELDS)}
 _DIAG_MIN = tuple(DIAG[p + f] for p in ("global_ref_", "concept_ref_")
                   for f in ("coefficient_min", "image_coefficient_min", "reference_coefficient_min"))
@@ -1462,6 +1467,8 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
     normalization; ``legacy_nag`` with ``alpha = 0`` returns ``base``; the
     neutral projection leaves ``correction`` unchanged.
     """
+    if diag is not None:
+        diag[DIAG["pre_projection_sq"]] += sq_sum(correction)
     if spec.project and (not spec.projection_identity or diag is not None):
         coef = _parallel_coefficient(correction, base)
         if diag is not None:
@@ -1491,6 +1498,8 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
                 correction.addcmul_(base, coef.mul_(scale.sub_(o)))
                 del scale
         del coef
+    if diag is not None:
+        diag[DIAG["pre_bound_sq"]] += sq_sum(correction)
 
     norm = spec.normalization
     if norm == "legacy_nag":
@@ -1670,10 +1679,14 @@ RES_FIELDS = (
     "lse_image", "lse_image_sq", "lse_text", "lse_text_sq",
     "logit", "logit_sq", "logit_eff",
     "mass", "mass_sq", "mass_eff",
-    # First text reference stream (zero when none is evaluated in the block).
-    "ref_count", "lse_ref", "logit_ref", "mass_ref", "mass_ref_eff", "diff_eff", "diff_eff_sq",
 )
 RES = {name: i for i, name in enumerate(RES_FIELDS)}
+# Per text-reference stream (zero where that reference is not evaluated: a
+# reference partition exists only where its correction coefficient is > 0).
+REF_FIELDS = (
+    "count", "lse_ref", "lse_ref_sq", "logit_ref", "mass_ref", "mass_ref_eff", "diff_eff", "diff_eff_sq",
+)
+REF = {name: i for i, name in enumerate(REF_FIELDS)}
 # Histogram of the native per-(token, head) log-odds, per block; values
 # outside [lo, hi) go to the edge bins.
 RES_HIST_RANGE = (-24.0, 8.0)
@@ -1682,6 +1695,12 @@ RES_HIST_BINS = 64
 # per block, averaged over heads: count, logit, lse_text, lse_image.
 RES_GRID = 4
 RES_SPATIAL_FIELDS = ("count", "logit", "lse_text", "lse_image")
+# Route of each measured block: the partitioned path because of an operator
+# (correction or logit offset), or only because of the measurement (the
+# block would otherwise run its native route, so its output is the exact
+# partition recombination of native attention, not the native kernel's).
+RES_ROUTES = ("operator", "measurement_only")
+RESOLUTION_RECORD_VERSION = 2
 
 
 def resolution_bins(img_ids: torch.Tensor, grid: int = RES_GRID):
@@ -1699,23 +1718,68 @@ def resolution_bins(img_ids: torch.Tensor, grid: int = RES_GRID):
     return (r * grid + c).long(), torch.stack((height, width)).double()
 
 
-class ResolutionRecord:
-    """On-device statistics of one evaluation; transferred once at collection."""
+def _histogram(values: torch.Tensor) -> torch.Tensor:
+    """Counts of ``values`` (FP32) in the RES_HIST bins, edge bins clamped; FP64, no host sync.
 
-    def __init__(self, meta: dict, blocks: int, heads: int, device, bins=None, grid_hw=None):
+    ``torch.histc`` with explicit bounds bins in shared memory without a host
+    read; under strict deterministic algorithms (no ``warn_only``) the
+    deterministic ``scatter_add_`` path is used instead.
+    """
+    lo, hi = RES_HIST_RANGE
+    flat = values.reshape(-1).clamp(lo, hi)
+    if torch.are_deterministic_algorithms_enabled() and not torch.is_deterministic_algorithms_warn_only_enabled():
+        width = (hi - lo) / RES_HIST_BINS
+        index = flat.sub(lo).div_(width).floor_().clamp_(0, RES_HIST_BINS - 1).long()
+        return torch.zeros(RES_HIST_BINS, dtype=torch.float64, device=values.device).scatter_add_(
+            0, index, torch.ones_like(index, dtype=torch.float64))
+    # FP32 counts are exact below 2**24 per call (one chunk of one block).
+    return torch.histc(flat, bins=RES_HIST_BINS, min=lo, max=hi).double()
+
+
+class ResolutionRecord:
+    """On-device statistics of one evaluation; transferred to the host in one copy.
+
+    ``stats`` (blocks, heads, RES_FIELDS): image-query partition statistics.
+    ``refs`` (blocks, heads, references, REF_FIELDS): per text-reference stream.
+    ``correction`` (blocks, DIAG_FIELDS): the injected correction of each
+    block, measured where it is formed (baseline, pre-projection,
+    pre-bound and bounded correction squares, bound activations).
+    ``hist`` (blocks, bins): native log-odds histogram. ``spatial``
+    (blocks, grid cells, RES_SPATIAL_FIELDS): head-summed statistics by
+    normalized query position.
+    """
+
+    def __init__(self, meta: dict, blocks: int, heads: int, device, bins=None, grid_hw=None, references=()):
         self.meta = dict(meta)
+        self.references = tuple(references)
+        self.meta["references"] = list(self.references)
         self.stats = torch.zeros((blocks, heads, len(RES_FIELDS)), dtype=torch.float64, device=device)
+        self.refs = torch.zeros((blocks, heads, len(self.references), len(REF_FIELDS)), dtype=torch.float64,
+                                device=device)
+        self.correction = torch.zeros((blocks, len(DIAG_FIELDS)), dtype=torch.float64, device=device)
         self.hist = torch.zeros((blocks, RES_HIST_BINS), dtype=torch.float64, device=device)
         self.spatial = torch.zeros((blocks, RES_GRID * RES_GRID, len(RES_SPATIAL_FIELDS)), dtype=torch.float64,
                                    device=device)
         self.bins = bins
         self.grid_hw = grid_hw
-        self.blocks_seen = set()
+        self.routes = {}        # block -> RES_ROUTES entry
+        self.coefficients = {}  # (block, reference) -> correction strength x schedule x operator weight
 
-    def accumulate(self, block: int, lse_text, lse_image, log_offset: float, token_slice,
-                   lse_ref=None) -> None:
-        """Add one chunk: (B, H, c) LSEs of image queries ``token_slice`` of ``block``."""
-        self.blocks_seen.add(block)
+    def note_route(self, block: int, route: str) -> None:
+        if route not in RES_ROUTES:
+            raise ValueError(f"unknown resolution-record route {route!r}")
+        previous = self.routes.setdefault(block, route)
+        if previous != route:
+            raise RuntimeError(f"block {block} was measured on two routes in one evaluation")
+
+    def note_coefficient(self, block: int, reference: str, value: float) -> None:
+        self.coefficients[(block, reference)] = float(value)
+
+    def accumulate(self, block: int, lse_text, lse_image, log_offset: float, token_slice, lse_refs=None) -> None:
+        """Add one chunk: (B, H, c) LSEs of image queries ``token_slice`` of ``block``.
+
+        ``lse_refs``: {reference kind: (B, H, c) LSE} of the evaluated text references.
+        """
         st = self.stats[block]
         lt, li = lse_text.float(), lse_image.float()
         logit = lt - li
@@ -1723,84 +1787,141 @@ class ResolutionRecord:
         eff = logit + log_offset if log_offset else logit
         mass_eff = torch.sigmoid(eff) if log_offset else mass
 
-        def put(name, value):
-            st[:, RES[name]] += value.double().sum(dim=(0, 2))
+        def put(target, index, value):
+            # FP64 accumulation inside the reduction, without an FP64 copy.
+            target[:, index] += value.sum(dim=(0, 2), dtype=torch.float64)
 
         st[:, RES["count"]] += lt.shape[0] * lt.shape[2]
-        put("lse_image", li)
-        put("lse_image_sq", li.square())
-        put("lse_text", lt)
-        put("lse_text_sq", lt.square())
-        put("logit", logit)
-        put("logit_sq", logit.square())
-        put("logit_eff", eff)
-        put("mass", mass)
-        put("mass_sq", mass.square())
-        put("mass_eff", mass_eff)
-        if lse_ref is not None:
+        for name, value in (("lse_image", li), ("lse_image_sq", li.square()), ("lse_text", lt),
+                            ("lse_text_sq", lt.square()), ("logit", logit), ("logit_sq", logit.square()),
+                            ("logit_eff", eff), ("mass", mass), ("mass_sq", mass.square()),
+                            ("mass_eff", mass_eff)):
+            put(st, RES[name], value)
+        for kind, lse_ref in (lse_refs or {}).items():
+            if kind not in self.references:
+                raise RuntimeError(f"resolution record has no reference stream {kind!r}")
+            rf = self.refs[block, :, self.references.index(kind)]
             lr = lse_ref.float()
             logit_ref = lr - li
-            st[:, RES["ref_count"]] += lr.shape[0] * lr.shape[2]
-            put("lse_ref", lr)
-            put("logit_ref", logit_ref)
-            put("mass_ref", torch.sigmoid(logit_ref))
-            put("mass_ref_eff", torch.sigmoid(logit_ref + log_offset) if log_offset else torch.sigmoid(logit_ref))
+            rf[:, REF["count"]] += lr.shape[0] * lr.shape[2]
             diff = text_mass_difference(lt, lr, li, log_offset)
-            put("diff_eff", diff)
-            put("diff_eff_sq", diff.square())
+            for name, value in (("lse_ref", lr), ("lse_ref_sq", lr.square()), ("logit_ref", logit_ref),
+                                ("mass_ref", torch.sigmoid(logit_ref)),
+                                ("mass_ref_eff", torch.sigmoid(logit_ref + log_offset) if log_offset
+                                 else torch.sigmoid(logit_ref)),
+                                ("diff_eff", diff), ("diff_eff_sq", diff.square())):
+                put(rf, REF[name], value)
             del lr, logit_ref, diff
-        lo, hi = RES_HIST_RANGE
-        width = (hi - lo) / RES_HIST_BINS
-        index = logit.sub(lo).div_(width).floor_().clamp_(0, RES_HIST_BINS - 1).long().flatten()
-        self.hist[block].scatter_add_(0, index, torch.ones_like(index, dtype=torch.float64))
-        del index
+        self.hist[block] += _histogram(logit)
         if self.bins is not None:
+            # Head- and batch-summed per-token values, reduced into the grid
+            # cells by a one-hot product (no atomics).
             bins = self.bins[token_slice]
-            per_token = (logit.double().sum(dim=(0, 1)), lt.double().sum(dim=(0, 1)), li.double().sum(dim=(0, 1)))
-            samples = float(lt.shape[0] * lt.shape[1])
-            sp = self.spatial[block]
-            sp[:, 0].index_add_(0, bins, torch.full(bins.shape, samples, dtype=torch.float64, device=bins.device))
-            for column, value in enumerate(per_token, start=1):
-                sp[:, column].index_add_(0, bins, value)
+            cells = (bins.unsqueeze(-1) == torch.arange(RES_GRID * RES_GRID, device=bins.device)).to(torch.float64)
+            per_token = torch.stack((
+                torch.full((lt.shape[2],), float(lt.shape[0] * lt.shape[1]), dtype=torch.float64, device=lt.device),
+                logit.sum(dim=(0, 1), dtype=torch.float64), lt.sum(dim=(0, 1), dtype=torch.float64),
+                li.sum(dim=(0, 1), dtype=torch.float64)), dim=-1)
+            self.spatial[block] += cells.transpose(0, 1) @ per_token
+            del cells, per_token
+
+    def correction_slot(self, block: int) -> torch.Tensor:
+        """The DIAG_FIELDS accumulator of ``block`` (a view; pass to ``apply_correction``)."""
+        return self.correction[block]
 
     def to_host(self) -> dict:
-        out = {"meta": dict(self.meta), "fields": RES_FIELDS, "stats": self.stats.cpu(),
-               "hist": self.hist.cpu(), "hist_range": RES_HIST_RANGE,
-               "spatial_fields": RES_SPATIAL_FIELDS, "spatial": self.spatial.cpu(), "grid": RES_GRID,
-               "blocks_measured": sorted(self.blocks_seen)}
+        """Host copy of the record: every tensor in one device-to-host transfer."""
+        parts = [self.stats, self.refs, self.correction, self.hist, self.spatial]
         if self.grid_hw is not None:
-            out["meta"]["grid_hw"] = tuple(int(v) for v in self.grid_hw.cpu().tolist())
-        return out
+            parts.append(self.grid_hw.to(torch.float64))
+        flat = torch.cat([t.reshape(-1) for t in parts]).cpu()
+        host, offset = [], 0
+        for t in parts:
+            host.append(flat[offset:offset + t.numel()].reshape(t.shape))
+            offset += t.numel()
+        meta = dict(self.meta)
+        if self.grid_hw is not None:
+            meta["grid_hw"] = tuple(int(v) for v in host[5].tolist())
+        blocks = sorted(self.routes)
+        meta["block_routes"] = {int(b): self.routes[b] for b in blocks}
+        meta["measurement_only_blocks"] = [int(b) for b in blocks if self.routes[b] == "measurement_only"]
+        meta["coefficients"] = {f"{kind}:{block}": value for (block, kind), value in sorted(self.coefficients.items())}
+        return {"version": RESOLUTION_RECORD_VERSION, "meta": meta, "fields": RES_FIELDS, "stats": host[0],
+                "ref_fields": REF_FIELDS, "refs": host[1], "correction_fields": DIAG_FIELDS,
+                "correction": host[2], "hist": host[3], "hist_range": RES_HIST_RANGE,
+                "spatial_fields": RES_SPATIAL_FIELDS, "spatial": host[4], "grid": RES_GRID,
+                "blocks_measured": blocks}
 
 
 def summarize_resolution(host: dict) -> dict:
-    """Scalar summary of one transferred record (means over its own populations)."""
+    """Scalar summary of one transferred record (means over their own populations)."""
     st = host["stats"]
     count = st[..., RES["count"]].clamp_min(1.0)
-    n_img = host["meta"]["image_tokens"]
-    n_txt = host["meta"]["text_tokens"]
+    meta = host["meta"]
+    n_img, n_txt = meta["image_tokens"], meta["text_tokens"]
 
-    def mean(name, population="count"):
-        pop = st[..., RES[population]]
-        return (st[..., RES[name]].sum() / pop.sum().clamp_min(1.0)).item()
+    def mean(name):
+        return (st[..., RES[name]].sum() / st[..., RES["count"]].sum().clamp_min(1.0)).item()
 
-    per_block = (st[..., RES["logit"]].sum(-1) / count.sum(-1))
+    measured = st[..., RES["count"]].sum(-1) > 0
+    per_block = (st[..., RES["logit"]].sum(-1) / count.sum(-1))[measured]
     lse_image, lse_text = mean("lse_image"), mean("lse_text")
     out = {
         "lse_image": lse_image, "lme_image": lse_image - math.log(n_img),
         "lse_text": lse_text, "lme_text": lse_text - math.log(n_txt),
         "logit": mean("logit"), "logit_eff": mean("logit_eff"),
         "mass": mean("mass"), "mass_eff": mean("mass_eff"),
-        "logit_block_min": per_block.min().item(), "logit_block_max": per_block.max().item(),
+        "logit_block_min": per_block.min().item() if per_block.numel() else float("nan"),
+        "logit_block_max": per_block.max().item() if per_block.numel() else float("nan"),
+        "measurement_only_blocks": len(meta.get("measurement_only_blocks", ())),
     }
-    head_means = st[..., RES["logit"]] / count
+    head_means = (st[..., RES["logit"]] / count)[measured]
     out["logit_head_std"] = head_means.std().item() if head_means.numel() > 1 else 0.0
-    if st[..., RES["ref_count"]].sum() > 0:
-        n_ref = host["meta"].get("reference_tokens") or 0
-        lse_ref = mean("lse_ref", "ref_count")
-        out.update(lse_ref=lse_ref, lme_ref=lse_ref - math.log(n_ref) if n_ref else float("nan"),
-                   logit_ref=mean("logit_ref", "ref_count"), mass_ref_eff=mean("mass_ref_eff", "ref_count"),
-                   diff_eff=mean("diff_eff", "ref_count"))
+    references = {}
+    refs = host["refs"]
+    tokens = dict(meta.get("reference_streams") or ())
+    for index, kind in enumerate(meta.get("references") or ()):
+        rf = refs[..., index, :]
+        population = rf[..., REF["count"]].sum()
+        if population <= 0:
+            continue
+
+        def rmean(name):
+            return (rf[..., REF[name]].sum() / population).item()
+
+        n_ref = tokens.get(kind) or 0
+        lse_ref = rmean("lse_ref")
+        diff = rmean("diff_eff")
+        entry = {"lse_ref": lse_ref, "lme_ref": lse_ref - math.log(n_ref) if n_ref else float("nan"),
+                 "logit_ref": rmean("logit_ref"), "mass_ref": rmean("mass_ref"),
+                 "mass_ref_eff": rmean("mass_ref_eff"), "diff_eff": diff,
+                 "diff_eff_rms": math.sqrt(max(0.0, rmean("diff_eff_sq")))}
+        # Effective positive-anchored coefficient c (p' - q') per block, averaged over blocks.
+        coefficients = [(int(key.split(":")[1]), value) for key, value in (meta.get("coefficients") or {}).items()
+                        if key.split(":")[0] == kind]
+        block_coefficients = []
+        for block, value in coefficients:
+            cnt = rf[block, :, REF["count"]].sum()
+            if cnt > 0:
+                block_coefficients.append(value * (rf[block, :, REF["diff_eff"]].sum() / cnt).item())
+        if block_coefficients:
+            entry["coefficient_mean"] = sum(block_coefficients) / len(block_coefficients)
+        references[kind] = entry
+    if references:
+        out["references"] = references
+    c = host["correction"].sum(0)
+    d = DIAG
+    elements = c[d["elements"]].item()
+    corrected = c[d["correction_elements"]].item()
+    if elements > 0:
+        out["base_rms"] = math.sqrt(c[d["base_sq"]].item() / elements)
+    if corrected > 0:
+        out["correction_pre_projection_rms"] = math.sqrt(c[d["pre_projection_sq"]].item() / corrected)
+        out["correction_pre_bound_rms"] = math.sqrt(c[d["pre_bound_sq"]].item() / corrected)
+        out["correction_rms"] = math.sqrt(c[d["correction_sq"]].item() / corrected)
+        tokens_c = c[d["correction_tokens"]].item()
+        out["bound_active_fraction"] = c[d["clipped"]].item() / tokens_c if tokens_c else float("nan")
+        out["bound_factor_mean"] = c[d["factor_sum"]].item() / tokens_c if tokens_c else float("nan")
     hist = host["hist"].sum(0)
     total = hist.sum().item()
     if total > 0:

@@ -316,12 +316,27 @@ class Krea2ASAGStageOverride:
         roles = krea2_nag.STAGE_OVERRIDE_ROLES if role == "refinement" else (role,)
         try:
             items = tuple(krea2_nag.StageOverride(
-                r, sigma_start, sigma_end, None if strength_scale < 0 else strength_scale,
-                None if resolution_compensation < 0 else resolution_compensation) for r in roles)
+                r, sigma_start, sigma_end, _inherit(strength_scale, "strength_scale"),
+                _inherit(resolution_compensation, "resolution_compensation")) for r in roles)
             kept = tuple(o for o in asag.stage_overrides if o.role not in roles)
             return (replace(asag, stage_overrides=kept + items),)
         except ValueError as exc:
             raise ValueError(f"Krea 2 ASAG Stage Override: {exc}") from None
+
+
+# Stage Override value that keeps the shared setting.
+INHERIT = -1.0
+
+
+def _inherit(value, name: str):
+    """None for the inherit sentinel -1; the value itself when it is >= 0; otherwise an error."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        raise ValueError(f"{name} must be a number")
+    if abs(value - INHERIT) <= 1e-9:
+        return None
+    if value < 0.0:
+        raise ValueError(f"{name} must be -1 (inherit) or a value >= 0, got {value:g}")
+    return float(value)
 
 
 class _NativeRun:

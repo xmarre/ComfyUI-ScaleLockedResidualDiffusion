@@ -1017,25 +1017,36 @@ class Krea2NAG:
             out.append((kind, text))
         return out
 
-    def measurement(self, data: dict, options: dict, sigma, text_tokens: int, call) -> "ops.ResolutionRecord":
+    def measurement(self, data: dict, options: dict, text_tokens: int, call) -> "ops.ResolutionRecord":
         """Start the resolution-diagnostics record of one evaluation (on device).
 
-        Reads the evaluation's sigma once (one small host transfer per
-        evaluation, only with resolution diagnostics on); everything else
-        stays on the device until ``resolution_report``.
+        Reads the evaluation's per-row sigmas once (one small host transfer
+        per evaluation, only with resolution diagnostics on) and rejects
+        mixed-sigma batches; everything else stays on the device until
+        ``resolution_report``.
         """
-        if sigma is None:
-            sigma = ops.sigma_values(options["sigmas"])[0]
+        values = ops.sigma_values(options["sigmas"])
+        if len(set(values)) != 1:
+            raise RuntimeError(
+                "Krea 2 ASAG resolution diagnostics: batch rows have different sigmas in one evaluation; a record "
+                "describes one sigma (disable resolution_diagnostics for mixed-sigma batches)")
+        sigma = values[0]
         img = data["img"]
         bins, grid_hw = ops.resolution_bins(data["img_ids"])
-        reference = next(((kind, n) for kind, _, n in call.streams), (None, 0))
+        cfg = self.asag
         meta = dict(stage_role=self.stage_role, sigma=float(sigma), image_tokens=int(img.shape[1]),
-                    text_tokens=int(text_tokens), reference_kind=reference[0], reference_tokens=int(reference[1]),
+                    text_tokens=int(text_tokens), reference_streams=[(kind, int(n)) for kind, _, n in call.streams],
                     batch=int(img.shape[0]), compensation=float(call.compensation),
+                    resolution_compensation=float(cfg.resolution_compensation),
+                    resolution_reference=cfg.resolution_reference,
                     compensation_reference_tokens=self.reference_tokens,
-                    schedule_weight=float(call.weight), execution=call.execution)
+                    schedule_weight=float(call.weight), stage_scale=float(self._stage_scale),
+                    execution=call.execution, image_kernel=("int8" if call.image_kernel is not None
+                                                            and call.image_kernel is not call.kernel else "exact"),
+                    routes=describe_routes(call.routes), operator=cfg.describe())
         heads = self.inner.blocks[0].attn.heads
-        record = ops.ResolutionRecord(meta, self.blocks, heads, img.device, bins=bins, grid_hw=grid_hw)
+        record = ops.ResolutionRecord(meta, self.blocks, heads, img.device, bins=bins, grid_hw=grid_hw,
+                                      references=tuple(kind for kind, _, _ in call.streams))
         self.stats.resolution_records.append(record)
         return record
 
@@ -1222,7 +1233,15 @@ class _PostInput:
         inside, sigma, schedule = owner._schedule(options)
         weight = schedule * owner._stage_scale
         plan = owner.plan
-        if not inside or (weight <= 0.0 and not plan.compensation and not plan.measures):
+        if not inside:
+            return data
+        compensation = 0.0
+        if plan.compensation:
+            # Known before any kernel is resolved: an evaluation at the
+            # reference token count gets offset 0.
+            compensation = owner.asag.compensation_offset(int(data["img"].shape[1]), owner.reference_tokens)
+            _check_offsets(owner, schedule, compensation, int(data["img"].shape[1]))
+        if weight <= 0.0 and compensation == 0.0 and not plan.measures:
             return data
         stats = owner.stats
         if sigma is not None:
@@ -1253,16 +1272,6 @@ class _PostInput:
         stats.note_execution(execution)
         if describe_routes(routes) not in stats.routes:
             stats.routes = stats.routes + (describe_routes(routes),)
-        compensation = 0.0
-        if plan.compensation:
-            compensation = owner.asag.compensation_offset(int(img.shape[1]), owner.reference_tokens)
-            gain = abs(owner.asag.log_gain) * max(plan.correction, default=0.0) * schedule
-            if abs(compensation) + gain > asag_config.MAX_LOG_ODDS_OFFSET:
-                raise Krea2NAGUnsupported(
-                    "Krea 2 ASAG resolution compensation %.4g (beta %g, %d image tokens, reference %d) plus the "
-                    "text_attention_gain offset exceeds the supported log-odds offset %g"
-                    % (compensation, owner.asag.resolution_compensation, int(img.shape[1]), owner.reference_tokens,
-                       asag_config.MAX_LOG_ODDS_OFFSET))
         streams = owner.reference_texts(txt, options)
         rows, start = [], txt.shape[1] + img.shape[1]
         for kind, text in streams:
@@ -1277,7 +1286,7 @@ class _PostInput:
         if plan.compensation:
             stats.note_compensation(int(img.shape[1]), compensation)
         if plan.measures:
-            call.measurement = owner.measurement(data, options, sigma, txt.shape[1], call)
+            call.measurement = owner.measurement(data, options, txt.shape[1], call)
         options["optimized_attention_override"] = _AttentionOverride(call, previous)
         out = dict(data)
         if streams:
@@ -1287,6 +1296,24 @@ class _PostInput:
                 (img_ids.shape[0], call.negative_tokens, img_ids.shape[2]))), dim=1)
         stats.active_forwards += 1
         return out
+
+
+def _check_offsets(owner: "Krea2NAG", schedule: float, compensation: float, image_tokens: int) -> None:
+    """Reject a composed text-key logit offset beyond the supported range, per block.
+
+    The offset a block applies is its rebalancing offset (log gain x sigma
+    schedule x block multiplier, where rebalancing acts) plus the resolution
+    compensation; offsets of opposite sign cancel.
+    """
+    cfg, plan = owner.asag, owner.plan
+    for block, multiplier in enumerate(plan.correction):
+        offset = (cfg.log_gain * schedule * multiplier if plan.rebalance[block] else 0.0) + compensation
+        if abs(offset) > asag_config.MAX_LOG_ODDS_OFFSET:
+            raise Krea2NAGUnsupported(
+                "Krea 2 ASAG block %d: text-key logit offset %.4g (resolution compensation %.4g: beta %g, %d image "
+                "tokens, reference %d; plus the text_attention_gain offset) exceeds the supported log-odds offset %g"
+                % (block, offset, compensation, cfg.resolution_compensation, image_tokens, owner.reference_tokens,
+                   asag_config.MAX_LOG_ODDS_OFFSET))
 
 
 def _check_sol_plan(cfg, plan, routes, references) -> None:
@@ -1732,6 +1759,10 @@ class _AttentionOverride:
         log_gain += call.compensation
         corrects = global_coef > 0.0 or concept_coef > 0.0
         residual = call.schedule * plan.residual[block]
+        if call.measurement is not None:
+            # Without an operator this block would run its native route: the
+            # measurement re-routes it through partitions (exact recombination).
+            call.measurement.note_route(block, "operator" if corrects or log_gain else "measurement_only")
         if call.execution in ("partitioned", "partitioned_int8") and (corrects or log_gain
                                                                       or call.measurement is not None):
             out = self._asag_partitioned(func, q, k, v, heads, options, common, block, route,
@@ -2038,18 +2069,26 @@ class _AttentionOverride:
             _diag_contributions(diag, references, call.streams)
         spec = owner._spec
         plan = owner.plan
+        record = call.measurement
+        slot = None
+        if record is not None:
+            slot = record.correction_slot(block)
+            for kind, coef, _, lse_ref in references:
+                operator = plan.operator(kind)
+                if (lse_ref is not None and operator is not None and operator.basis == "positive_anchored"
+                        and operator.competition != 0.0):
+                    # Effective coefficient of (T - I): c (p' - q'), c = this value.
+                    record.note_coefficient(block, kind, coef * operator.competition)
         step = ops.token_step(b * h * d * 4)
         for s in range(0, i, step):
             e = min(i, s + step)
             img_c = image[:, :, s:e].float()
             lse_i = lse_image[:, :, s:e]
             mass = ops.text_mass(lse_text[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
-            if call.measurement is not None:
-                wanted = call.measurement.meta["reference_kind"]
-                lse_first = next((lse_ref for kind, _, _, lse_ref in references
-                                  if lse_ref is not None and kind == wanted), None)
-                call.measurement.accumulate(block, lse_text[:, :, s:e], lse_i, log_gain, slice(s, e),
-                                            None if lse_first is None else lse_first[:, :, s:e])
+            if record is not None:
+                record.accumulate(block, lse_text[:, :, s:e], lse_i, log_gain, slice(s, e),
+                                  {kind: lse_ref[:, :, s:e] for kind, _, _, lse_ref in references
+                                   if lse_ref is not None})
             direction = None
             if lean:
                 txt_c = None
@@ -2141,7 +2180,21 @@ class _AttentionOverride:
                 correction = term if correction is None else correction.add_(term)
             del img_c, txt_c, mass, direction
             base = _heads_last(base)
-            result = base if correction is None else ops.apply_correction(base, correction, spec, diag)
+            if slot is not None:
+                slot[ops.DIAG["elements"]] += base.numel()
+                slot[ops.DIAG["base_sq"]] += ops.sq_sum(base)
+            if correction is None:
+                result = base
+            elif slot is None:
+                result = ops.apply_correction(base, correction, spec, diag)
+            else:
+                # The record's per-block accumulator collects the correction
+                # statistics (sums only); the pass diagnostics get the same increments.
+                before = slot.clone() if diag is not None else None
+                result = ops.apply_correction(base, correction, spec, slot)
+                if diag is not None:
+                    diag += slot - before
+                    del before
             if diag is not None:
                 diag[ops.DIAG["total_elements"]] += result.numel()
                 diag[ops.DIAG["total_sq"]] += ops.sq_sum(
@@ -2212,28 +2265,65 @@ def report_resolution(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] =
         meta, summary = record["meta"], ops.summarize_resolution(record)
         _LOGGER.info(
             "Krea 2 ASAG resolution diagnostics %s eval %d: role=%s sigma=%.4f grid=%s image_tokens=%d "
-            "text_tokens=%d reference=%s:%d offset=%+.4g | lse_image=%.4g lme_image=%.4g lse_text=%.4g "
-            "lme_text=%.4g logit_mean=%.4g logit_q10/50/90=%s/%s/%s mass_mean=%.4g effective_mass_mean=%.4g "
-            "block_logit_range=[%.4g, %.4g] head_logit_std=%.4g%s",
+            "text_tokens=%d offset=%+.4g execution=%s/%s measurement_only_blocks=%d | lse_image=%.4g "
+            "lme_image=%.4g lse_text=%.4g lme_text=%.4g logit_mean=%.4g logit_q10/50/90=%s/%s/%s mass_mean=%.4g "
+            "effective_mass_mean=%.4g block_logit_range=[%.4g, %.4g] head_logit_std=%.4g%s%s",
             label, index, meta["stage_role"], meta["sigma"], meta.get("grid_hw"), meta["image_tokens"],
-            meta["text_tokens"], meta["reference_kind"], meta["reference_tokens"], meta["compensation"],
+            meta["text_tokens"], meta["compensation"], meta["execution"], meta["image_kernel"],
+            summary["measurement_only_blocks"],
             summary["lse_image"], summary["lme_image"], summary["lse_text"], summary["lme_text"], summary["logit"],
             *(f"{summary.get(k, float('nan')):.3g}" for k in ("logit_q10", "logit_q50", "logit_q90")),
             summary["mass"], summary["mass_eff"], summary["logit_block_min"], summary["logit_block_max"],
             summary["logit_head_std"],
-            (" | lse_ref=%.4g lme_ref=%.4g logit_ref=%.4g effective_ref_mass=%.4g effective_mass_difference=%.4g"
-             % (summary["lse_ref"], summary["lme_ref"], summary["logit_ref"], summary["mass_ref_eff"],
-                summary["diff_eff"])) if "lse_ref" in summary else "")
+            "".join(" | %s: lse_ref=%.4g lme_ref=%.4g logit_ref=%.4g effective_ref_mass=%.4g "
+                    "effective_mass_difference=%.4g (rms %.4g)%s"
+                    % (kind, r["lse_ref"], r["lme_ref"], r["logit_ref"], r["mass_ref_eff"], r["diff_eff"],
+                       r["diff_eff_rms"], (" coefficient=%.4g" % r["coefficient_mean"])
+                       if "coefficient_mean" in r else "")
+                    for kind, r in summary.get("references", {}).items()),
+            (" | base_rms=%.4g correction_rms pre_projection/pre_bound/bounded=%.4g/%.4g/%.4g "
+             "bound_active=%.4g" % (summary["base_rms"], summary["correction_pre_projection_rms"],
+                                    summary["correction_pre_bound_rms"], summary["correction_rms"],
+                                    summary["bound_active_fraction"]))
+            if "correction_rms" in summary else "")
     path = owner.asag.resolution_diagnostics_path
     if path and records:
-        import os
-        import time
-        os.makedirs(path, exist_ok=True)
-        name = os.path.join(path, "asag_resolution_%s_%s_%d.pt" % (
-            time.strftime("%Y%m%d-%H%M%S"), label.replace(" ", "_"), os.getpid()))
-        torch.save({"version": 1, "configuration": owner.settings.describe(), "records": records}, name)
+        name = save_records(path, "asag_resolution_" + label,
+                            {"version": ops.RESOLUTION_RECORD_VERSION,
+                             "configuration": owner.settings.describe(), "records": records})
         _LOGGER.info("Krea 2 ASAG resolution diagnostics %s: saved %d records to %s", label, len(records), name)
     return records
+
+
+def save_records(directory: str, stem: str, payload, suffix: str = ".pt", text: Optional[str] = None) -> str:
+    """Save ``payload`` (``torch.save``) or ``text`` under a unique name, published atomically.
+
+    The name carries a timestamp and a random invocation id, so repeated or
+    concurrent calls never overwrite each other; the file is written to a
+    temporary name in the same directory and renamed into place.
+    """
+    import os
+    import time
+    import uuid
+    os.makedirs(directory, exist_ok=True)
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in stem)
+    name = os.path.join(directory, "%s_%s_%s%s" % (safe, time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:12],
+                                                    suffix))
+    temporary = name + ".partial"
+    try:
+        if text is not None:
+            with open(temporary, "w", encoding="utf-8") as handle:
+                handle.write(text)
+        else:
+            torch.save(payload, temporary)
+        os.replace(temporary, name)
+    except BaseException:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        raise
+    return name
 
 
 def _compensation_reference(cfg, plan, planner_tokens) -> Optional[int]:

@@ -2084,7 +2084,10 @@ def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg,
                          comfy.samplers.sampler_object("euler"))
         nag_on = None
         if settings is not None:
-            widened = dataclasses.replace(settings, stage_scope="all", sigma_start=1.0, sigma_end=0.0)
+            # Widen the settings this role actually runs with: a role's stage
+            # override would otherwise restore its own window at install.
+            widened = dataclasses.replace(settings.for_role(nag_stage), stage_scope="all", sigma_start=1.0,
+                                          sigma_end=0.0)
             _, nag_on = run("first_prediction_nag_on", state_a, probe_sigmas, widened,
                             comfy.samplers.sampler_object("euler"))
         reference = reference.detach().cpu()

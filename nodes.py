@@ -298,7 +298,11 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
                 "widen nag_sigma_start/nag_sigma_end"
                 % (settings.sigma_end, settings.sigma_start, len(schedule) - 1, scope)
             )
-        if not any(settings.schedule_weight(s) > 0.0 for s in inside):
+        # Resolution compensation and resolution diagnostics act at every
+        # in-window evaluation whatever its schedule weight.
+        independent = settings.asag is not None and (
+            settings.asag.resolution_diagnostics or settings.asag.compensation_active("planner"))
+        if not independent and not any(settings.schedule_weight(s) > 0.0 for s in inside):
             # A ramp schedule weighs its zero edge with 0 (a native evaluation).
             raise ValueError(
                 "every planner sigma inside the ASAG sigma window [%g, %g] has sigma_schedule=%s weight 0, so "

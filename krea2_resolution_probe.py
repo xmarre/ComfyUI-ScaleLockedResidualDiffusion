@@ -57,71 +57,204 @@ def resized_grid(hw, scale: float) -> tuple:
 # ---------------------------------------------------------------------------
 # Analysis (pure torch; works on records from the probe or the sampler)
 # ---------------------------------------------------------------------------
+MEASUREMENT_MODES = ("native_attention", "production_asag")
+# Record fields that must agree for records to be compared across sizes.
+PROVENANCE_FIELDS = ("measurement_mode", "operator", "stage_role", "stage_scale", "execution", "image_kernel",
+                     "text_tokens", "reference_streams", "batch", "compensation_reference_tokens", "source_hw",
+                     "upscale_method")
+
+
+def _nan_div(num: torch.Tensor, den: torch.Tensor) -> torch.Tensor:
+    """num / den, NaN where den == 0 (an empty population is not a zero observation)."""
+    return torch.where(den > 0, num / den.clamp_min(1e-300), torch.full_like(num, float("nan")))
+
+
 def record_means(record: dict) -> dict:
-    """(blocks, heads) means of one record over its own populations."""
+    """Means of one record over their own populations (NaN where a population is empty).
+
+    (blocks, heads) partition statistics; ``spatial_logit`` (blocks, cells);
+    per text reference ``ref:<kind>:logit_ref`` / ``ref:<kind>:diff_eff``
+    (blocks, heads); ``correction_rms`` / ``base_rms`` (blocks,).
+    """
+    if record.get("version") != ops.RESOLUTION_RECORD_VERSION:
+        raise ValueError(f"resolution record version {record.get('version')!r} is not "
+                         f"{ops.RESOLUTION_RECORD_VERSION}; re-measure with this version")
     st = record["stats"].double()
     f = ops.RES
-    count = st[..., f["count"]].clamp_min(1.0)
+    count = st[..., f["count"]]
     n_img, n_txt = record["meta"]["image_tokens"], record["meta"]["text_tokens"]
-    out = {name: st[..., f[name]] / count for name in ("lse_image", "lse_text", "logit", "mass", "logit_eff")}
+    out = {name: _nan_div(st[..., f[name]], count) for name in ("lse_image", "lse_text", "logit", "mass",
+                                                                 "logit_eff")}
     out["lme_image"] = out["lse_image"] - math.log(n_img)
     out["lme_text"] = out["lse_text"] - math.log(n_txt)
     sp = record["spatial"].double()
-    samples = sp[..., 0].clamp_min(1.0)
-    out["spatial_logit"] = sp[..., 1] / samples  # (blocks, bins), head-averaged
+    out["spatial_logit"] = _nan_div(sp[..., 1], sp[..., 0])  # (blocks, cells), head-averaged
+    refs = record["refs"].double()
+    for index, kind in enumerate(record["meta"].get("references") or ()):
+        rc = refs[..., index, ops.REF["count"]]
+        out[f"ref:{kind}:logit_ref"] = _nan_div(refs[..., index, ops.REF["logit_ref"]], rc)
+        out[f"ref:{kind}:diff_eff"] = _nan_div(refs[..., index, ops.REF["diff_eff"]], rc)
+    c = record["correction"].double()
+    d = ops.DIAG
+    out["base_rms"] = _nan_div(c[:, d["base_sq"]], c[:, d["elements"]]).sqrt()
+    out["correction_rms"] = _nan_div(c[:, d["correction_sq"]], c[:, d["correction_elements"]]).sqrt()
     return out
 
 
 def _slope(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """Least-squares slope of y (..., n) on x (n,)."""
-    xc = x - x.mean()
-    return (y - y.mean(-1, keepdim=True)).mul(xc).sum(-1) / xc.square().sum()
+    """Least-squares slope of y (..., n) on x (n,), over the finite entries of each series.
+
+    A series with fewer than two finite points (e.g. an empty spatial cell) is NaN.
+    """
+    finite = torch.isfinite(y)
+    weight = finite.to(y.dtype)
+    n = weight.sum(-1)
+    yv = torch.where(finite, y, torch.zeros_like(y))
+    xm = (weight * x).sum(-1) / n.clamp_min(1.0)
+    ym = yv.sum(-1) / n.clamp_min(1.0)
+    xc = (x - xm.unsqueeze(-1)) * weight
+    den = xc.square().sum(-1)
+    slope = (xc * (yv - ym.unsqueeze(-1))).sum(-1) / den.clamp_min(1e-300)
+    return torch.where((n >= 2) & (den > 0), slope, torch.full_like(slope, float("nan")))
+
+
+def _quantiles(values: torch.Tensor) -> dict:
+    """mean, q10, q50, q90 over the finite entries (NaN when none)."""
+    flat = values.flatten()
+    flat = flat[torch.isfinite(flat)]
+    if flat.numel() == 0:
+        return {"mean": None, "q10": None, "q50": None, "q90": None}
+    q = torch.quantile(flat, torch.tensor([0.1, 0.5, 0.9], dtype=flat.dtype))
+    return {"mean": flat.mean().item(), "q10": q[0].item(), "q50": q[1].item(), "q90": q[2].item()}
+
+
+def _json_number(value):
+    return None if value is None or not math.isfinite(value) else value
+
+
+def _provenance(meta: dict) -> tuple:
+    def frozen(value):
+        if isinstance(value, (list, tuple)):
+            return tuple(frozen(v) for v in value)
+        return value
+    return tuple((name, frozen(meta.get(name))) for name in PROVENANCE_FIELDS)
 
 
 def analyze(records: list) -> dict:
-    """Slopes of partition statistics against log(N), per sigma (seeds averaged).
+    """Slopes of partition statistics against log(N), per population and sigma (seeds averaged).
+
+    Records are first separated into populations whose provenance
+    (``PROVENANCE_FIELDS``: measurement mode, operator, stage role, route,
+    text and reference streams, batch, reference tokens, source latent) is
+    identical; sizes are compared only within one population.
 
     Under pure image-key cardinality with unchanged score distributions the
     slopes are lse_image 1, lme_image 0, lse_text 0 and logit -1, so
-    beta = -slope(logit) estimates the cardinality exponent. Departures name
-    the mechanism: a non-zero lme_image or lse_text slope is a change of the
-    score distributions; spatially varying logit slopes point to
-    position-dependent text logits (Krea 2 places text keys at RoPE position
-    0, so an image query's text offset grows with its grid coordinate).
+    beta = -slope(logit) estimates the cardinality exponent; its quantiles
+    are taken over the per-(block, head) beta values themselves. Departures
+    name candidate mechanisms: a non-zero lme_image or lse_text slope is a
+    change of the score distributions; spatially varying logit slopes are
+    consistent with position-dependent text logits (Krea 2 places text keys
+    at RoPE position 0) but also with spatially varying content, so they do
+    not isolate the positional encoding.
     """
-    groups = {}
+    populations = {}
     for record in records:
-        meta = record["meta"]
-        key = round(float(meta["sigma"]), 4)
-        groups.setdefault(key, {}).setdefault(int(meta["image_tokens"]), []).append(record_means(record))
-    result = {"predictions_pure_cardinality": dict(PREDICTIONS), "sigmas": {}}
-    for sigma, by_size in sorted(groups.items(), reverse=True):
-        if len(by_size) < 2:
-            continue
-        sizes = sorted(by_size)
-        x = torch.tensor([math.log(n) for n in sizes], dtype=torch.float64)
-        entry = {"image_tokens": sizes, "realizations": [len(by_size[n]) for n in sizes]}
-        for name in ("lse_image", "lme_image", "lse_text", "lme_text", "logit", "spatial_logit"):
-            stacked = torch.stack([torch.stack([m[name] for m in by_size[n]]).mean(0) for n in sizes], -1)
-            slope = _slope(x, stacked)
-            if name == "spatial_logit":
-                # (blocks, bins): beta per spatial bin, averaged over blocks.
-                entry["beta_spatial_grid"] = (-slope.mean(0)).reshape(ops.RES_GRID, ops.RES_GRID).tolist()
+        populations.setdefault(_provenance(record["meta"]), []).append(record)
+    result = {"predictions_pure_cardinality": dict(PREDICTIONS), "populations": []}
+    for provenance, members in populations.items():
+        groups = {}
+        for record in members:
+            meta = record["meta"]
+            key = round(float(meta["sigma"]), 4)
+            groups.setdefault(key, {}).setdefault(int(meta["image_tokens"]), []).append(record_means(record))
+        aspects = [meta_hw[0] / meta_hw[1] for meta_hw in
+                   (record["meta"].get("grid_hw") for record in members) if meta_hw]
+        population = {"provenance": {k: (list(v) if isinstance(v, tuple) else v) for k, v in provenance},
+                      "aspect_range": [min(aspects), max(aspects)] if aspects else None, "sigmas": {}}
+        for sigma, by_size in sorted(groups.items(), reverse=True):
+            if len(by_size) < 2:
                 continue
-            flat = slope.flatten()
-            q = torch.quantile(flat, torch.tensor([0.1, 0.5, 0.9], dtype=torch.float64))
-            entry[f"{name}_slope"] = {"mean": flat.mean().item(), "q10": q[0].item(), "q50": q[1].item(),
-                                      "q90": q[2].item(),
-                                      "per_block_mean": slope.mean(-1).tolist()}
-        logit = entry["logit_slope"]
-        entry["beta"] = {k: -v for k, v in logit.items() if k != "per_block_mean"}
-        entry["beta"]["per_block"] = [-v for v in logit["per_block_mean"]]
-        # Seed spread of the mean log-odds at each size (noise contribution).
-        entry["logit_seed_std"] = [
-            torch.stack([m["logit"].mean() for m in by_size[n]]).std().item() if len(by_size[n]) > 1 else None
-            for n in sizes]
-        result["sigmas"][str(sigma)] = entry
-    return result
+            sizes = sorted(by_size)
+            x = torch.tensor([math.log(n) for n in sizes], dtype=torch.float64)
+            entry = {"image_tokens": sizes, "realizations": [len(by_size[n]) for n in sizes]}
+
+            def series(name):
+                if not all(name in m for n in sizes for m in by_size[n]):
+                    return None
+                return torch.stack([torch.stack([m[name] for m in by_size[n]]).mean(0) for n in sizes], -1)
+
+            for name in ("lse_image", "lme_image", "lse_text", "lme_text", "logit"):
+                slope = _slope(x, series(name))
+                entry[f"{name}_slope"] = {**_quantiles(slope),
+                                          "per_block_mean": [_json_number(v) for v in
+                                                             torch.nanmean(slope, -1).tolist()]}
+            beta = -_slope(x, series("logit"))
+            entry["beta"] = {**_quantiles(beta),
+                             "per_block": [_json_number(v) for v in torch.nanmean(beta, -1).tolist()]}
+            spatial = -_slope(x, series("spatial_logit"))  # (blocks, cells)
+            grid = torch.nanmean(spatial, 0)
+            entry["beta_spatial_grid"] = [[_json_number(v) for v in row]
+                                          for row in grid.reshape(ops.RES_GRID, ops.RES_GRID).tolist()]
+            references = sorted({name.split(":")[1] for n in sizes for m in by_size[n] for name in m
+                                 if name.startswith("ref:")})
+            for kind in references:
+                for field in ("logit_ref", "diff_eff"):
+                    values = series(f"ref:{kind}:{field}")
+                    if values is not None:
+                        entry[f"{kind}_{field}_slope"] = _quantiles(_slope(x, values))
+            for name in ("base_rms", "correction_rms"):
+                values = series(name)
+                if values is not None:
+                    # d log(RMS) / d log(N) per block: 0 = magnitude unchanged with resolution.
+                    entry[f"{name}_log_slope"] = _quantiles(_slope(x, values.log()))
+            # Seed spread of the mean log-odds at each size (noise contribution).
+            entry["logit_seed_std"] = [
+                torch.stack([torch.nanmean(m["logit"]) for m in by_size[n]]).std().item()
+                if len(by_size[n]) > 1 else None for n in sizes]
+            population["sigmas"][str(sigma)] = entry
+        result["populations"].append(population)
+    return _finite(result)
+
+
+def _finite(value):
+    """JSON-safe copy: non-finite floats become None."""
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def probe_settings(asag, mode: str):
+    """The settings one probe evaluation runs with.
+
+    ``native_attention``: ASAG with every operator neutral (strength 0,
+    concept strength 0, gain 1, no text residual, no compensation, fast path
+    off): native attention statistics; no reference stream exists.
+    ``production_asag``: the connected operator unchanged (stage multiplier
+    1, full window), so its reference streams are evaluated and measured.
+    Both: resolution diagnostics on, full sigma window, every role.
+    """
+    try:
+        from . import krea2_nag
+    except ImportError:  # standalone (tests)
+        import krea2_nag  # type: ignore
+    if mode not in MEASUREMENT_MODES:
+        raise ValueError(f"measurement must be one of {', '.join(MEASUREMENT_MODES)}")
+    cfg = asag.asag
+    changes = dict(resolution_diagnostics=True, refinement_strength_scale=1.0,
+                   execution=("auto" if cfg.execution in ("backend", "backend_key_bias") else cfg.execution))
+    if mode == "native_attention":
+        changes.update(strength=0.0, concept_strength=0.0, text_attention_gain=1.0, text_residual_strength=0.0,
+                       resolution_compensation=0.0, anchored_fast_path="off")
+    try:
+        return replace(asag, stage_scope="all", sigma_start=1.0, sigma_end=0.0, stage_overrides=(),
+                       asag=replace(cfg, **changes))
+    except krea2_nag.Krea2NAGUnsupported as exc:
+        raise ValueError(f"Krea 2 ASAG Resolution Probe ({mode}): {exc}") from None
 
 
 # ---------------------------------------------------------------------------
@@ -143,22 +276,26 @@ class Krea2ASAGResolutionProbe:
             "positive": ("CONDITIONING", {"tooltip": "Production positive conditioning."}),
             "source_latent": ("LATENT", {"tooltip": "Completed (clean) latent, e.g. a saved planner or stage "
                                                     "latent from handoff diagnostics."}),
-            "asag": ("KREA2_ASAG", {"tooltip": "Krea 2 ASAG Settings. The probe enables resolution diagnostics; "
-                                               "strength 0 measures native attention. Compensation needs "
+            "asag": ("KREA2_ASAG", {"tooltip": "Krea 2 ASAG Settings (see measurement). Compensation needs "
                                                "resolution_reference=fixed_tokens here."}),
-            "scales": ("STRING", {"default": "1.0,1.5,2.0,3.162",
+            "scales": ("STRING", {"default": "1.0,1.778,3.162",
                 "tooltip": "Per-axis grid scales of the source latent (token count scales with the square)."}),
-            "sigmas": ("STRING", {"default": "0.9,0.75,0.6,0.5",
-                "tooltip": "Flow sigmas of the single measured evaluation."}),
-            "seeds": ("INT", {"default": 3, "min": 1, "max": 64, "tooltip": "Noise realizations per (scale, sigma)."}),
+            "sigmas": ("STRING", {"default": "0.6123,0.3872",
+                "tooltip": "Flow sigmas of the single measured evaluation; use sigmas the refinement passes "
+                           "actually evaluate (their log)."}),
+            "seeds": ("INT", {"default": 1, "min": 1, "max": 64, "tooltip": "Noise realizations per (scale, sigma)."}),
             "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
             "upscale_method": (["bicubic", "bilinear", "area", "nearest-exact", "bislerp"], {"default": "bicubic"}),
             "output_path": ("STRING", {"default": "", "tooltip": "Directory for records and analysis (.pt/.json); "
                                                                  "empty returns the analysis only."}),
+            "measurement": (list(MEASUREMENT_MODES), {"default": "native_attention",
+                "tooltip": "native_attention: every ASAG operator neutral (native text/image competition; no "
+                           "reference stream). production_asag: the connected operator as configured (its "
+                           "reference streams and corrections are measured; stage multiplier 1)."}),
         }}
 
     def probe(self, model, positive, source_latent, asag, scales, sigmas, seeds, seed, upscale_method,
-              output_path):
+              output_path, measurement="native_attention"):
         import comfy.samplers
         import comfy.utils
         from . import krea2_nag
@@ -166,10 +303,7 @@ class Krea2ASAGResolutionProbe:
             raise ValueError("Krea 2 ASAG Resolution Probe needs the output of Krea 2 ASAG Settings")
         scale_values = _parse_floats(scales, "scales", 0.125, 8.0)
         sigma_values = _parse_floats(sigmas, "sigmas", 1e-4, 1.0)
-        settings = replace(asag, stage_scope="all", sigma_start=1.0, sigma_end=0.0, stage_overrides=(),
-                           asag=replace(asag.asag, resolution_diagnostics=True, refinement_strength_scale=1.0,
-                                        execution=("auto" if asag.asag.execution in ("backend", "backend_key_bias")
-                                                   else asag.asag.execution)))
+        settings = probe_settings(asag, measurement)
         source = source_latent["samples"].float()
         if source.ndim == 5 and source.shape[2] == 1:
             source = source[:, :, 0]
@@ -177,6 +311,7 @@ class Krea2ASAGResolutionProbe:
             raise ValueError("the source latent must be a (batch, channels, height, width) or "
                              "(batch, channels, 1, height, width) image latent")
         source = source[:1]
+        source_hw = tuple(int(v) for v in source.shape[-2:])
         sampler = comfy.samplers.sampler_object("euler")
         records = []
         started = time.perf_counter()
@@ -187,7 +322,8 @@ class Krea2ASAGResolutionProbe:
             for sigma in sigma_values:
                 for k in range(seeds):
                     patched = model.clone()
-                    owner = krea2_nag.install(patched.model_options, patched, settings, None, "native")
+                    owner = krea2_nag.install(patched.model_options, patched, settings, None, "native",
+                                              positive=positive)
                     if owner is None:
                         raise RuntimeError("Krea 2 ASAG Resolution Probe: nothing was installed")
                     guider = comfy.samplers.CFGGuider(patched)
@@ -204,26 +340,29 @@ class Krea2ASAGResolutionProbe:
                     host = owner.resolution_report(stats)
                     if len(host) != 1:
                         raise RuntimeError(f"expected one measured evaluation, got {len(host)}")
-                    host[0]["meta"].update(scale=scale, noise_index=k, latent_hw=(h, w),
-                                           upscale_method=upscale_method)
+                    host[0]["meta"].update(scale=scale, noise_index=k, latent_hw=(h, w), source_hw=source_hw,
+                                           upscale_method=upscale_method, measurement_mode=measurement)
                     records.extend(host)
                     del patched, owner, guider
         analysis = analyze(records)
+        analysis["measurement"] = measurement
         analysis["configuration"] = settings.describe()
         analysis["elapsed_seconds"] = time.perf_counter() - started
-        text = json.dumps(analysis, indent=1)
+        text = json.dumps(analysis, indent=1, allow_nan=False)
         if output_path:
-            os.makedirs(output_path, exist_ok=True)
-            stem = os.path.join(output_path, "asag_resolution_probe_" + time.strftime("%Y%m%d-%H%M%S"))
-            torch.save({"version": 1, "records": records, "analysis": analysis}, stem + ".pt")
-            with open(stem + ".json", "w") as handle:
-                handle.write(text)
-            _LOGGER.info("Krea 2 ASAG resolution probe: %d evaluations saved to %s.{pt,json}", len(records), stem)
-        for sigma, entry in analysis["sigmas"].items():
-            _LOGGER.info("Krea 2 ASAG resolution probe sigma=%s tokens=%s beta(q10/q50/q90)=%.3g/%.3g/%.3g "
-                         "lme_image_slope=%.3g lse_text_slope=%.3g", sigma, entry["image_tokens"],
-                         entry["beta"]["q10"], entry["beta"]["q50"], entry["beta"]["q90"],
-                         entry["lme_image_slope"]["mean"], entry["lse_text_slope"]["mean"])
+            stem = "asag_resolution_probe_" + measurement
+            saved = krea2_nag.save_records(output_path, stem, {"version": ops.RESOLUTION_RECORD_VERSION,
+                                                               "records": records, "analysis": analysis})
+            krea2_nag.save_records(output_path, stem, None, suffix=".json", text=text)
+            _LOGGER.info("Krea 2 ASAG resolution probe: %d evaluations saved (%s and its .json analysis)",
+                         len(records), saved)
+        for population in analysis["populations"]:
+            for sigma, entry in population["sigmas"].items():
+                beta = entry["beta"]
+                _LOGGER.info("Krea 2 ASAG resolution probe %s sigma=%s tokens=%s beta(q10/q50/q90)=%s/%s/%s "
+                             "lme_image_slope=%s lse_text_slope=%s", measurement, sigma, entry["image_tokens"],
+                             beta["q10"], beta["q50"], beta["q90"], entry["lme_image_slope"]["mean"],
+                             entry["lse_text_slope"]["mean"])
         return {"ui": {"text": [text]}, "result": (text,)}
 
 

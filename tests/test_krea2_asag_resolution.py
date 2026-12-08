@@ -300,15 +300,19 @@ def test_resolution_bins_follow_normalized_positions_on_non_square_grids():
 def test_record_matches_direct_statistics():
     g = torch.Generator().manual_seed(3)
     b, h, n = 2, 3, 24
-    lse_t, lse_r = torch.randn(b, h, n, generator=g) * 2, torch.randn(b, h, n, generator=g) * 2
+    lse_t = torch.randn(b, h, n, generator=g) * 2
+    lse_r = {"global": torch.randn(b, h, n, generator=g) * 2, "concept": torch.randn(b, h, n, generator=g) * 2}
     lse_i = torch.randn(b, h, n, generator=g) * 2 + 3
     bins, grid = ops.resolution_bins(_ids(4, 6))
-    record = ops.ResolutionRecord(dict(image_tokens=n, text_tokens=5, reference_tokens=3), 2, h, "cpu",
-                                  bins=bins, grid_hw=grid)
+    record = ops.ResolutionRecord(dict(image_tokens=n, text_tokens=5, reference_streams=[("global", 3),
+                                                                                        ("concept", 4)]),
+                                  2, h, "cpu", bins=bins, grid_hw=grid, references=("global", "concept"))
     offset = 0.7
-    # Two chunks of block 1 must add up to the whole.
-    record.accumulate(1, lse_t[..., :10], lse_i[..., :10], offset, slice(0, 10), lse_r[..., :10])
-    record.accumulate(1, lse_t[..., 10:], lse_i[..., 10:], offset, slice(10, n), lse_r[..., 10:])
+    # Two chunks of block 1 must add up to the whole; both references are kept apart.
+    for sl in (slice(0, 10), slice(10, n)):
+        record.accumulate(1, lse_t[..., sl], lse_i[..., sl], offset, sl, {k: v[..., sl] for k, v in lse_r.items()})
+    record.note_route(1, "operator")
+    record.note_coefficient(1, "global", 2.0)
     st = record.stats[1].double()
     logit = (lse_t - lse_i).double()
     assert st[:, ops.RES["count"]].tolist() == [b * n] * h
@@ -317,29 +321,101 @@ def test_record_matches_direct_statistics():
                                rtol=1e-6, atol=1e-5)
     torch.testing.assert_close(st[:, ops.RES["lse_image_sq"]], lse_i.double().square().sum(dim=(0, 2)),
                                rtol=1e-6, atol=1e-4)
-    diff = torch.sigmoid(lse_t.double() - lse_i + offset) - torch.sigmoid(lse_r.double() - lse_i + offset)
-    torch.testing.assert_close(st[:, ops.RES["diff_eff"]], diff.sum(dim=(0, 2)), rtol=1e-5, atol=1e-5)
-    assert record.stats[0].abs().sum() == 0 and record.blocks_seen == {1}
+    for index, kind in enumerate(("global", "concept")):
+        rf = record.refs[1, :, index].double()
+        diff = (torch.sigmoid(lse_t.double() - lse_i + offset)
+                - torch.sigmoid(lse_r[kind].double() - lse_i + offset))
+        torch.testing.assert_close(rf[:, ops.REF["diff_eff"]], diff.sum(dim=(0, 2)), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(rf[:, ops.REF["logit_ref"]], (lse_r[kind] - lse_i).double().sum(dim=(0, 2)),
+                                   rtol=1e-6, atol=1e-5)
+    assert record.stats[0].abs().sum() == 0 and record.refs[0].abs().sum() == 0
     assert record.hist[1].sum() == b * h * n and record.hist[0].sum() == 0
     sp = record.spatial[1]
     assert sp[:, 0].sum() == b * h * n
     torch.testing.assert_close(sp[:, 1].sum(), logit.sum(), rtol=1e-6, atol=1e-4)
+    # Per cell: the head- and batch-summed log-odds of that cell's tokens.
+    for cell in range(ops.RES_GRID ** 2):
+        mask = bins == cell
+        torch.testing.assert_close(sp[cell, 1], logit[..., mask].sum(), rtol=1e-6, atol=1e-4)
     host = record.to_host()
+    assert host["version"] == ops.RESOLUTION_RECORD_VERSION
     assert host["meta"]["grid_hw"] == (4, 6) and host["blocks_measured"] == [1]
+    assert host["meta"]["block_routes"] == {1: "operator"} and host["meta"]["measurement_only_blocks"] == []
+    torch.testing.assert_close(host["refs"], record.refs)
     summary = ops.summarize_resolution(host)
     assert summary["lme_image"] == pytest.approx(summary["lse_image"] - math.log(n))
     assert summary["lme_text"] == pytest.approx(summary["lse_text"] - math.log(5))
     assert summary["logit"] == pytest.approx(logit.mean().item(), abs=1e-5)
     assert summary["logit_eff"] == pytest.approx(logit.mean().item() + offset, abs=1e-5)
     assert summary["logit_q10"] <= summary["logit_q50"] <= summary["logit_q90"]
+    refs = summary["references"]
+    assert set(refs) == {"global", "concept"}
+    assert refs["concept"]["lme_ref"] == pytest.approx(refs["concept"]["lse_ref"] - math.log(4))
+    diff_global = (torch.sigmoid(lse_t.double() - lse_i + offset)
+                   - torch.sigmoid(lse_r["global"].double() - lse_i + offset)).mean().item()
+    assert refs["global"]["coefficient_mean"] == pytest.approx(2.0 * diff_global, abs=1e-5)
+    assert "coefficient_mean" not in refs["concept"]
+
+
+def test_record_routes_reject_conflicts_and_unknown_references():
+    record = ops.ResolutionRecord(dict(image_tokens=2, text_tokens=1), 2, 1, "cpu", references=("global",))
+    record.note_route(0, "measurement_only")
+    record.note_route(0, "measurement_only")
+    with pytest.raises(RuntimeError):
+        record.note_route(0, "operator")
+    with pytest.raises(ValueError):
+        record.note_route(1, "fused")
+    x = torch.zeros(1, 1, 2)
+    with pytest.raises(RuntimeError):
+        record.accumulate(1, x, x, 0.0, slice(0, 2), {"concept": x})
+    assert record.to_host()["meta"]["measurement_only_blocks"] == [0]
+
+
+def test_record_correction_slot_measures_baseline_and_bound():
+    """The per-block accumulator collects apply_correction's statistics without changing its result."""
+    g = torch.Generator().manual_seed(5)
+    base = torch.randn(2, 7, 12, generator=g)
+    correction = torch.randn(2, 7, 12, generator=g) * 3
+    spec = ops.CorrectionSpec(normalization="correction_l2", limit=0.5)
+    plain = ops.apply_correction(base, correction.clone(), spec)
+    record = ops.ResolutionRecord(dict(image_tokens=7, text_tokens=1), 3, 1, "cpu")
+    slot = record.correction_slot(2)
+    slot[ops.DIAG["elements"]] += base.numel()
+    slot[ops.DIAG["base_sq"]] += ops.sq_sum(base)
+    measured = ops.apply_correction(base, correction.clone(), spec, slot)
+    assert torch.equal(plain, measured)
+    host = record.to_host()
+    summary = ops.summarize_resolution(host)
+    assert summary["base_rms"] == pytest.approx(base.double().square().mean().sqrt().item(), rel=1e-6)
+    assert summary["correction_pre_projection_rms"] == pytest.approx(
+        correction.double().square().mean().sqrt().item(), rel=1e-6)
+    assert summary["correction_rms"] == pytest.approx((plain - base).double().square().mean().sqrt().item(),
+                                                      rel=1e-5)
+    factor = torch.clamp(0.5 * base.norm(dim=-1) / correction.norm(dim=-1), max=1.0)
+    assert summary["bound_active_fraction"] == pytest.approx((factor < 1).double().mean().item())
+    assert record.correction[:2].abs().sum() == 0
 
 
 def test_histogram_clamps_extreme_log_odds_to_the_edge_bins():
-    record = ops.ResolutionRecord(dict(image_tokens=2, text_tokens=1, reference_tokens=0), 1, 1, "cpu")
+    record = ops.ResolutionRecord(dict(image_tokens=2, text_tokens=1), 1, 1, "cpu")
     lse_t = torch.tensor([[[-100.0, 100.0]]])
     record.accumulate(0, lse_t, torch.zeros_like(lse_t), 0.0, slice(0, 2))
     assert record.hist[0, 0] == 1 and record.hist[0, -1] == 1
     assert torch.isfinite(record.stats).all()
+
+
+def test_histogram_paths_agree():
+    """histc and the strict-determinism scatter path give the same counts."""
+    values = torch.randn(4, 5, 300, generator=torch.Generator().manual_seed(2)) * 9 - 6
+    fast = ops._histogram(values)
+    previous = torch.are_deterministic_algorithms_enabled()
+    warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        strict = ops._histogram(values)
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=warn)
+    assert torch.equal(fast, strict) and fast.sum() == values.numel()
 
 
 # ---------------------------------------------------------------------------
@@ -348,26 +424,35 @@ def test_histogram_clamps_extreme_log_odds_to_the_edge_bins():
 def _probe_module():
     spec = importlib.util.spec_from_file_location("slrd_krea2_resolution_probe", ROOT / "krea2_resolution_probe.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules["krea2_guidance_ops"] = ops  # standalone import of the sibling
+    sys.modules["krea2_guidance_ops"] = ops  # standalone import of the siblings
+    sys.modules["krea2_nag"] = nag
     spec.loader.exec_module(module)
     return module
 
 
-def _synthetic_record(n, sigma, beta, blocks=2, heads=3, text=7, spatial_beta=None, noise=0.0, seed=0):
-    record = ops.ResolutionRecord(dict(image_tokens=n, text_tokens=text, reference_tokens=0, sigma=sigma), blocks,
+def _synthetic_record(n, sigma, beta, blocks=2, heads=3, text=7, spatial_beta=None, noise=0.0, seed=0,
+                      operator="x", empty_cells=()):
+    """Record whose text log-odds fall by beta(head) log N; ``beta`` is a float or a per-head list."""
+    record = ops.ResolutionRecord(dict(image_tokens=n, text_tokens=text, sigma=sigma, operator=operator), blocks,
                                   heads, "cpu")
     g = torch.Generator().manual_seed(seed)
     lme_image = torch.randn(1, heads, 1, generator=torch.Generator().manual_seed(9))
+    betas = torch.tensor(beta if isinstance(beta, (list, tuple)) else [beta] * heads).view(1, heads, 1)
     for block in range(blocks):
         lse_i = (lme_image + math.log(n)).expand(1, heads, 4).clone()
-        # Text log-odds shift by -beta log N (beta = 1: pure cardinality).
-        lse_t = lse_i + 0.5 - beta * math.log(n) + (math.log(n) * 1.0) + noise * torch.randn(1, heads, 4, generator=g)
-        lse_t = lse_t - math.log(n)
+        lse_t = lse_i + 0.5 - betas * math.log(n) + noise * torch.randn(1, heads, 4, generator=g)
         record.accumulate(block, lse_t, lse_i, 0.0, slice(0, 4))
         if spatial_beta is not None:
             record.spatial[block, :, 0] = 1.0
             record.spatial[block, :, 1] = torch.tensor(spatial_beta, dtype=torch.float64) * -math.log(n)
+            for cell in empty_cells:
+                record.spatial[block, cell] = 0.0
     return record.to_host()
+
+
+def _only(result):
+    assert len(result["populations"]) == 1
+    return result["populations"][0]["sigmas"]
 
 
 def test_analysis_recovers_the_cardinality_exponent_and_decomposition():
@@ -376,16 +461,107 @@ def test_analysis_recovers_the_cardinality_exponent_and_decomposition():
     records = [_synthetic_record(n, 0.6, beta=1.0, spatial_beta=spatial, noise=0.01, seed=k)
                for n in (100, 400, 1000) for k in range(3)]
     records += [_synthetic_record(n, 0.9, beta=0.4) for n in (100, 1000)]
-    result = probe.analyze(records)
-    full = result["sigmas"]["0.6"]
+    sigmas = _only(probe.analyze(records))
+    full = sigmas["0.6"]
     assert full["image_tokens"] == [100, 400, 1000] and full["realizations"] == [3, 3, 3]
     assert full["beta"]["q50"] == pytest.approx(1.0, abs=0.02)
     assert full["lse_image_slope"]["mean"] == pytest.approx(1.0, abs=1e-6)
     assert full["lme_image_slope"]["mean"] == pytest.approx(0.0, abs=1e-6)
     assert full["beta_spatial_grid"][0] == pytest.approx([0.0] * 4) and full["beta_spatial_grid"][3] == pytest.approx([1.0] * 4)
-    assert result["sigmas"]["0.9"]["beta"]["mean"] == pytest.approx(0.4, abs=1e-6)
+    assert sigmas["0.9"]["beta"]["mean"] == pytest.approx(0.4, abs=1e-6)
     # A single size gives no fit.
-    assert "0.3" not in probe.analyze([_synthetic_record(100, 0.3, 1.0)])["sigmas"]
+    assert "0.3" not in _only(probe.analyze([_synthetic_record(100, 0.3, 1.0)]))
+
+
+def test_beta_quantiles_are_quantiles_of_beta():
+    """Heterogeneous, asymmetric per-head exponents: q10 < q50 < q90 of beta itself (not of the slope)."""
+    probe = _probe_module()
+    betas = [0.32, 1.0, 1.8, 0.5, 2.6]
+    records = [_synthetic_record(n, 0.6, beta=betas, heads=5) for n in (100, 400, 1000)]
+    beta = _only(probe.analyze(records))["0.6"]["beta"]
+    expected = torch.quantile(torch.tensor(betas * 2, dtype=torch.float64),
+                              torch.tensor([0.1, 0.5, 0.9], dtype=torch.float64))
+    assert beta["q10"] == pytest.approx(expected[0].item(), abs=1e-6)
+    assert beta["q50"] == pytest.approx(expected[1].item(), abs=1e-6)
+    assert beta["q90"] == pytest.approx(expected[2].item(), abs=1e-6)
+    assert beta["q10"] < beta["q50"] < beta["q90"]
+    assert beta["mean"] == pytest.approx(sum(betas) / len(betas), abs=1e-6)
+
+
+def test_empty_spatial_cells_are_excluded_not_zero():
+    probe = _probe_module()
+    spatial = [0.5] * 16
+    records = [_synthetic_record(n, 0.6, beta=1.0, spatial_beta=spatial, empty_cells=(5, 6) if n == 1000 else (5,))
+               for n in (100, 400, 1000)]
+    grid = _only(probe.analyze(records))["0.6"]["beta_spatial_grid"]
+    flat = [v for row in grid for v in row]
+    assert flat[5] is None and flat[6] == pytest.approx(0.5)  # cell 6 has two supported sizes
+    assert all(v == pytest.approx(0.5) for i, v in enumerate(flat) if i != 5)
+    json_text = __import__("json").dumps(probe.analyze(records), allow_nan=False)
+    assert "NaN" not in json_text
+
+
+def test_analysis_separates_incompatible_populations():
+    probe = _probe_module()
+    records = [_synthetic_record(n, 0.6, beta=1.0, operator="a") for n in (100, 1000)]
+    records += [_synthetic_record(n, 0.6, beta=0.2, operator="b") for n in (100, 1000)]
+    result = probe.analyze(records)
+    populations = {p["provenance"]["operator"]: p["sigmas"]["0.6"]["beta"]["mean"] for p in result["populations"]}
+    assert populations == {"a": pytest.approx(1.0, abs=1e-6), "b": pytest.approx(0.2, abs=1e-6)}
+    stale = dict(records[0], version=1)
+    with pytest.raises(ValueError):
+        probe.analyze([stale, records[1]])
+
+
+_ANCHORED = dict(preset="advanced", reference_mode="provided_conditioning", reference=torch.zeros(1, 2, 8),
+                 content_strength=0.0, competition_strength=1.0, competition_basis="positive_anchored")
+
+
+def test_probe_measurement_modes():
+    probe = _probe_module()
+    production = nag.NAGSettings(asag=asag.ASAGConfig(
+        strength=2.0, concept_strength=0.0, anchored_fast_path="arithmetic_only", text_attention_gain=1.5,
+        execution="partitioned_int8", **_ANCHORED), sigma_start=1.0, sigma_end=0.5)
+    # The production operator itself cannot run at strength 0 (arithmetic_only needs an active reference).
+    with pytest.raises(ValueError):
+        dataclasses.replace(production.asag, strength=0.0)
+    native = probe.probe_settings(production, "native_attention")
+    cfg = native.asag
+    assert (cfg.strength, cfg.concept_strength, cfg.text_attention_gain, cfg.anchored_fast_path,
+            cfg.resolution_compensation, cfg.resolution_diagnostics) == (0.0, 0.0, 1.0, "off", 0.0, True)
+    assert native.full_window and native.stage_scope == "all"
+    kept = probe.probe_settings(production, "production_asag")
+    assert kept.asag.strength == 2.0 and kept.asag.anchored_fast_path == "arithmetic_only"
+    assert kept.asag.resolution_diagnostics and kept.full_window
+    with pytest.raises(ValueError):
+        probe.probe_settings(production, "other")
+
+
+def test_composed_offsets_are_checked_per_block():
+    """Cancelling rebalancing and compensation offsets are accepted; the composed offset is what is bounded."""
+    from types import SimpleNamespace
+    limit = asag.MAX_LOG_ODDS_OFFSET
+    cfg = SimpleNamespace(log_gain=20.0, resolution_compensation=1.0)
+    owner = SimpleNamespace(asag=cfg, reference_tokens=100,
+                            plan=SimpleNamespace(correction=(1.0, 0.5), rebalance=(True, True)))
+    nag._check_offsets(owner, 1.0, -15.0, 10)        # |20 - 15| and |10 - 15| are in range
+    with pytest.raises(nag.Krea2NAGUnsupported):
+        nag._check_offsets(owner, 1.0, 15.0, 10)     # 20 + 15 is not
+    owner.plan.rebalance = (False, False)
+    nag._check_offsets(owner, 1.0, limit, 10)
+    with pytest.raises(nag.Krea2NAGUnsupported):
+        nag._check_offsets(owner, 1.0, -(limit + 1e-3), 10)
+
+
+def test_stage_override_window_is_resolved_before_widening():
+    """A diagnostic that widens a role's window must widen the role's own settings."""
+    settings = nag.NAGSettings(asag=asag.ASAGConfig(strength=1.0), sigma_start=1.0, sigma_end=0.5,
+                               stage_overrides=(nag.StageOverride("final", 0.9, 0.8, resolution_compensation=1.0),))
+    naive = dataclasses.replace(settings, stage_scope="all", sigma_start=1.0, sigma_end=0.0)
+    assert not naive.for_role("final").contains(0.3)  # the override restores its window
+    widened = dataclasses.replace(settings.for_role("final"), stage_scope="all", sigma_start=1.0, sigma_end=0.0)
+    role = widened.for_role("final")
+    assert role.contains(0.3) and role.asag.resolution_compensation == 1.0
 
 
 def test_resized_grid_keeps_even_sizes():
