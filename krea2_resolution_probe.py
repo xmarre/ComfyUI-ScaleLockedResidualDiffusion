@@ -59,9 +59,13 @@ def resized_grid(hw, scale: float) -> tuple:
 # ---------------------------------------------------------------------------
 MEASUREMENT_MODES = ("native_attention", "production_asag")
 # Record fields that must agree for records to be compared across sizes.
-PROVENANCE_FIELDS = ("measurement_mode", "operator", "stage_role", "stage_scale", "execution", "image_kernel",
-                     "text_tokens", "reference_streams", "batch", "compensation_reference_tokens", "source_hw",
-                     "upscale_method")
+# ``experiment_id`` identifies one probe invocation (or one sampler installation): records of
+# separate runs are never pooled, even with identical settings and token counts, because prompts,
+# references, checkpoints, LoRAs and source latents can differ without changing any other field.
+# The conditioning and source fingerprints are recorded for audit.
+PROVENANCE_FIELDS = ("experiment_id", "measurement_mode", "operator", "stage_role", "stage_scale", "execution",
+                     "unmeasured_execution", "image_kernel", "text_tokens", "reference_streams", "batch",
+                     "compensation_reference_tokens", "source_hw", "upscale_method")
 
 
 def _nan_div(num: torch.Tensor, den: torch.Tensor) -> torch.Tensor:
@@ -130,6 +134,35 @@ def _quantiles(values: torch.Tensor) -> dict:
 
 def _json_number(value):
     return None if value is None or not math.isfinite(value) else value
+
+
+def fingerprint(value) -> Optional[str]:
+    """SHA-256 of the tensors in ``value`` (nested lists, tuples and dicts), or None without tensors.
+
+    Covers dtype, shape and bytes, so equal token counts with different
+    content give different fingerprints.
+    """
+    import hashlib
+    digest = hashlib.sha256()
+    found = False
+
+    def visit(item):
+        nonlocal found
+        if torch.is_tensor(item):
+            found = True
+            t = item.detach().to("cpu").contiguous()
+            digest.update(f"{t.dtype}{tuple(t.shape)}".encode())
+            digest.update(t.view(torch.uint8).numpy().tobytes() if t.numel() else b"")
+        elif isinstance(item, dict):
+            for key in sorted(item, key=str):
+                digest.update(str(key).encode())
+                visit(item[key])
+        elif isinstance(item, (list, tuple)):
+            for entry in item:
+                visit(entry)
+
+    visit(value)
+    return digest.hexdigest()[:16] if found else None
 
 
 def _provenance(meta: dict) -> tuple:
@@ -314,6 +347,10 @@ class Krea2ASAGResolutionProbe:
                              "(batch, channels, 1, height, width) image latent")
         source = source[:1]
         source_hw = tuple(int(v) for v in source.shape[-2:])
+        import uuid
+        identity = dict(experiment_id=uuid.uuid4().hex, positive_fingerprint=fingerprint(positive),
+                        reference_fingerprint=fingerprint([settings.asag.reference, settings.asag.concept]),
+                        source_fingerprint=fingerprint(source))
         sampler = comfy.samplers.sampler_object("euler")
         records = []
         started = time.perf_counter()
@@ -343,7 +380,8 @@ class Krea2ASAGResolutionProbe:
                     if len(host) != 1:
                         raise RuntimeError(f"expected one measured evaluation, got {len(host)}")
                     host[0]["meta"].update(scale=scale, noise_index=k, latent_hw=(h, w), source_hw=source_hw,
-                                           upscale_method=upscale_method, measurement_mode=measurement)
+                                           upscale_method=upscale_method, measurement_mode=measurement,
+                                           **identity)
                     records.extend(host)
                     del patched, owner, guider
         analysis = analyze(records)

@@ -1695,11 +1695,14 @@ RES_HIST_BINS = 64
 # per block, averaged over heads: count, logit, lse_text, lse_image.
 RES_GRID = 4
 RES_SPATIAL_FIELDS = ("count", "logit", "lse_text", "lse_image")
-# Route of each measured block: the partitioned path because of an operator
-# (correction or logit offset), or only because of the measurement (the
-# block would otherwise run its native route, so its output is the exact
-# partition recombination of native attention, not the native kernel's).
-RES_ROUTES = ("operator", "measurement_only")
+# Route of each measured block, against the same evaluation with resolution
+# diagnostics off: "operator" runs the same partitioned path it would run
+# anyway; "measurement_only" has no operator and would run its native route
+# (its output is the exact partition recombination of native attention, not
+# the native kernel's); "rerouted_operator" has an operator that the
+# unmeasured evaluation would execute through its backend (execution=auto
+# without another partition consumer).
+RES_ROUTES = ("operator", "measurement_only", "rerouted_operator")
 RESOLUTION_RECORD_VERSION = 2
 
 
@@ -1845,6 +1848,8 @@ class ResolutionRecord:
         blocks = sorted(self.routes)
         meta["block_routes"] = {int(b): self.routes[b] for b in blocks}
         meta["measurement_only_blocks"] = [int(b) for b in blocks if self.routes[b] == "measurement_only"]
+        # Blocks whose execution differs from the unmeasured evaluation: output parity needs none.
+        meta["rerouted_blocks"] = [int(b) for b in blocks if self.routes[b] != "operator"]
         meta["coefficients"] = {f"{kind}:{block}": value for (block, kind), value in sorted(self.coefficients.items())}
         return {"version": RESOLUTION_RECORD_VERSION, "meta": meta, "fields": RES_FIELDS, "stats": host[0],
                 "ref_fields": REF_FIELDS, "refs": host[1], "correction_fields": DIAG_FIELDS,
@@ -1874,6 +1879,7 @@ def summarize_resolution(host: dict) -> dict:
         "logit_block_min": per_block.min().item() if per_block.numel() else float("nan"),
         "logit_block_max": per_block.max().item() if per_block.numel() else float("nan"),
         "measurement_only_blocks": len(meta.get("measurement_only_blocks", ())),
+        "rerouted_blocks": len(meta.get("rerouted_blocks", ())),
     }
     head_means = (st[..., RES["logit"]] / count)[measured]
     out["logit_head_std"] = head_means.std().item() if head_means.numel() > 1 else 0.0
@@ -1896,16 +1902,23 @@ def summarize_resolution(host: dict) -> dict:
                  "logit_ref": rmean("logit_ref"), "mass_ref": rmean("mass_ref"),
                  "mass_ref_eff": rmean("mass_ref_eff"), "diff_eff": diff,
                  "diff_eff_rms": math.sqrt(max(0.0, rmean("diff_eff_sq")))}
-        # Effective positive-anchored coefficient c (p' - q') per block, averaged over blocks.
+        # Competition-only positive-anchored references, before projection and bound:
+        # B + correction = I + [p' + c (p' - q')] (T - I). Per block over its (token, head)
+        # samples, then averaged over the blocks where the reference contributes.
         coefficients = [(int(key.split(":")[1]), value) for key, value in (meta.get("coefficients") or {}).items()
                         if key.split(":")[0] == kind]
-        block_coefficients = []
+        terms, mixtures = [], []
         for block, value in coefficients:
             cnt = rf[block, :, REF["count"]].sum()
             if cnt > 0:
-                block_coefficients.append(value * (rf[block, :, REF["diff_eff"]].sum() / cnt).item())
-        if block_coefficients:
-            entry["coefficient_mean"] = sum(block_coefficients) / len(block_coefficients)
+                term = value * (rf[block, :, REF["diff_eff"]].sum() / cnt).item()
+                # The reference partition covers the same (token, head) samples as the block's own.
+                mass_eff = (st[block, :, RES["mass_eff"]].sum() / st[block, :, RES["count"]].sum()).item()
+                terms.append(term)
+                mixtures.append(mass_eff + term)
+        if terms:
+            entry["competition_term_mean"] = sum(terms) / len(terms)
+            entry["mixture_coefficient_mean"] = sum(mixtures) / len(mixtures)
         references[kind] = entry
     if references:
         out["references"] = references

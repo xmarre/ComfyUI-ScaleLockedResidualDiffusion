@@ -1049,8 +1049,10 @@ cancellation-free effective mass difference `p' - q'` (a reference partition
 exists only where that reference's correction coefficient is above 0). Where
 a block forms a correction, it records the baseline `B`, the pooled
 correction before projection, after projection (before the bound) and after
-the bound, the bound activations and mean bound factor, and, for
-positive-anchored competition, the coefficient `c` of `c (p' - q') (T - I)`.
+the bound, the bound activations and mean bound factor. For a competition-only
+positive-anchored reference it also reports, before projection and bound,
+the competition term `c (p' - q')` and the complete mixture coefficient
+`p' + c (p' - q')` of `T - I`.
 It also keeps a per-block histogram of the native log-odds (64 bins on
 [-24, 8], edge bins clamp) and a 4 x 4 grid of normalized query positions per
 block (log-odds, `L_T`, `L_I`, summed over heads). Log-sum-exps, log-odds and
@@ -1059,12 +1061,18 @@ probabilities are separate fields; their means are not interchangeable.
 distribution. A record describes one sigma: a batch whose rows have
 different sigmas is rejected.
 
-Each record also lists the route of every measured block: `operator` (the
-block runs partitioned for its correction or offset anyway) or
-`measurement_only` (the block would otherwise run its native kernel).
+Each record also lists the route of every measured block, compared with the
+same evaluation with resolution diagnostics off (`unmeasured_execution`):
+`operator` (the block runs the same partitioned path anyway),
+`measurement_only` (no operator; the block would run its native kernel), or
+`rerouted_operator` (the block has an operator, but the unmeasured
+evaluation would execute it through its backend: `execution = auto` with no
+other consumer of partition statistics). `rerouted_blocks` lists every block
+that is not `operator`.
 
 After each pass one line per evaluation reports role, sigma, grid, token
-counts, applied offset, route and the number of `measurement_only` blocks,
+counts, applied offset, execution with and without the measurement and the
+number of rerouted blocks,
 mean `L_I`, `lme_image`, `L_T`, `lme_text`, mean and histogram quantiles
 (0.5-nat bins) of the log-odds, mean native and effective masses, the
 per-block range of mean log-odds and the spread over heads, each reference's
@@ -1073,14 +1081,13 @@ and bound activation. With `resolution_diagnostics_path` the full records are
 saved with `torch.save`, one file per pass under a unique name (timestamp
 and random id), written to a temporary name and renamed into place.
 
-**Output parity.** Measurement needs partition statistics. A block already on
-an operator route is measured without changing its output (bitwise). A
-`measurement_only` block computes the exact partition recombination of
-native attention instead of the native kernel (with `partitioned_int8`, an
-INT8 image partition), so its output, and the input of every later block,
-can differ slightly. Diagnostics are therefore output-neutral only when the
-record lists no `measurement_only` block; keep them off for image-quality
-comparisons unless that holds for the exact configuration.
+**Output parity.** Measurement needs partition statistics. An `operator`
+block is measured without changing its output (bitwise). A rerouted block
+computes partition recombinations instead of its backend's kernel (with
+`partitioned_int8`, an INT8 image partition), so its output, and the input
+of every later block, can differ slightly. Diagnostics are therefore
+output-neutral only when `rerouted_blocks` is empty; keep them off for
+image-quality comparisons unless that holds for the exact configuration.
 
 Cost: reductions accumulate in FP64, chunk by chunk; the histogram and
 position grid use no global floating-point atomics; no host read is issued
@@ -1104,8 +1111,9 @@ connected model and conditioning, in one of two modes:
   multiplier 1 over the full sigma range; measures its reference streams and
   the correction it delivers.
 
-The analysis groups records by provenance (mode, operator, role, route, text
-and reference streams, batch, reference tokens, source latent) and fits,
+The analysis groups records by provenance (experiment, mode, operator, role,
+route, text and reference streams, batch, reference tokens, source size) and
+fits,
 within each group, the slopes against `log(N)` per block, head and sigma:
 `beta = -slope` of the log-odds (quantiles over `beta`), the `L_I`, `lme`,
 `L_T` slopes, a per-position `beta` grid (empty cells excluded), and, where
@@ -1113,6 +1121,15 @@ present, the reference log-odds and mass-difference slopes and the slope of
 `log` correction RMS. Its analysis is returned as JSON and, with
 `output_path`, saved with the records under unique names. Use
 `resolution_reference = fixed_tokens` for compensation inside the probe.
+
+Every probe invocation (and every sampler pass) has its own `experiment_id`,
+and records of different experiments are never pooled into one fit: prompts,
+references, checkpoints, LoRAs and source latents can differ without changing
+any other recorded field. Probe records also carry SHA-256 fingerprints of
+the positive conditioning, the reference conditioning and the source latent
+for auditing; checkpoint and LoRA weights are not fingerprinted. Pooling
+records across experiments (for example to calibrate `beta` from several
+prompts) is not supported by the analysis.
 
 ## Compatibility
 

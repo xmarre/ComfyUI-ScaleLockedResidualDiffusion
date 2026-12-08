@@ -341,6 +341,7 @@ def test_record_matches_direct_statistics():
     assert host["version"] == ops.RESOLUTION_RECORD_VERSION
     assert host["meta"]["grid_hw"] == (4, 6) and host["blocks_measured"] == [1]
     assert host["meta"]["block_routes"] == {1: "operator"} and host["meta"]["measurement_only_blocks"] == []
+    assert host["meta"]["rerouted_blocks"] == []
     torch.testing.assert_close(host["refs"], record.refs)
     summary = ops.summarize_resolution(host)
     assert summary["lme_image"] == pytest.approx(summary["lse_image"] - math.log(n))
@@ -353,8 +354,11 @@ def test_record_matches_direct_statistics():
     assert refs["concept"]["lme_ref"] == pytest.approx(refs["concept"]["lse_ref"] - math.log(4))
     diff_global = (torch.sigmoid(lse_t.double() - lse_i + offset)
                    - torch.sigmoid(lse_r["global"].double() - lse_i + offset)).mean().item()
-    assert refs["global"]["coefficient_mean"] == pytest.approx(2.0 * diff_global, abs=1e-5)
-    assert "coefficient_mean" not in refs["concept"]
+    assert refs["global"]["competition_term_mean"] == pytest.approx(2.0 * diff_global, abs=1e-5)
+    # Mixture coefficient of (T - I) before projection and bound: p' + c (p' - q').
+    mass_eff = torch.sigmoid(lse_t.double() - lse_i + offset).mean().item()
+    assert refs["global"]["mixture_coefficient_mean"] == pytest.approx(mass_eff + 2.0 * diff_global, abs=1e-5)
+    assert "mixture_coefficient_mean" not in refs["concept"]
 
 
 def test_record_routes_reject_conflicts_and_unknown_references():
@@ -368,7 +372,9 @@ def test_record_routes_reject_conflicts_and_unknown_references():
     x = torch.zeros(1, 1, 2)
     with pytest.raises(RuntimeError):
         record.accumulate(1, x, x, 0.0, slice(0, 2), {"concept": x})
-    assert record.to_host()["meta"]["measurement_only_blocks"] == [0]
+    record.note_route(1, "rerouted_operator")
+    meta = record.to_host()["meta"]
+    assert meta["measurement_only_blocks"] == [0] and meta["rerouted_blocks"] == [0, 1]
 
 
 def test_record_correction_slot_measures_baseline_and_bound():
@@ -515,6 +521,44 @@ def test_analysis_separates_incompatible_populations():
 
 _ANCHORED = dict(preset="advanced", reference_mode="provided_conditioning", reference=torch.zeros(1, 2, 8),
                  content_strength=0.0, competition_strength=1.0, competition_basis="positive_anchored")
+
+
+def test_separate_runs_are_never_pooled():
+    probe = _probe_module()
+    records = []
+    for run in ("run-a", "run-b"):
+        for n in (100, 1000):
+            record = _synthetic_record(n, 0.6, beta=1.0)
+            record["meta"]["experiment_id"] = run
+            records.append(record)
+    assert len(probe.analyze(records)["populations"]) == 2
+    a, b = torch.zeros(1, 4, 8), torch.zeros(1, 4, 8)
+    b[0, 0, 0] = 1.0
+    assert probe.fingerprint([[a, {}]]) == probe.fingerprint([[a.clone(), {}]])
+    assert probe.fingerprint([[a, {}]]) != probe.fingerprint([[b, {}]])  # same shape, different content
+    assert probe.fingerprint([None, None]) is None
+
+
+def test_unmeasured_execution_is_the_choice_without_measurement():
+    """Measurement makes auto partitioned; the record must compare against the unmeasured choice."""
+    from types import SimpleNamespace
+    dense = (SimpleNamespace(exact_dense=True),)
+    fused = (SimpleNamespace(exact_dense=False),)
+
+    def owner(**kw):
+        cfg = asag.ASAGConfig(resolution_diagnostics=True, **kw)
+        return SimpleNamespace(asag=cfg, plan=cfg.plan(1, "native"))
+
+    undecomposed = owner(execution="auto", strength=1.5, **dict(_ANCHORED, content_strength=1.0))
+    assert undecomposed.plan.needs_partitions  # only because of the measurement
+    assert nag._unmeasured_execution(undecomposed, fused, "partitioned") == "backend"
+    assert nag._unmeasured_execution(undecomposed, dense, "partitioned") == "partitioned"
+    decomposed = owner(execution="auto", strength=1.5, **_ANCHORED)
+    assert nag._unmeasured_execution(decomposed, fused, "partitioned") == "partitioned"
+    explicit = owner(execution="partitioned_int8", strength=1.5, **dict(_ANCHORED, content_strength=1.0))
+    assert nag._unmeasured_execution(explicit, fused, "partitioned_int8") == "partitioned_int8"
+    measure_only = owner(execution="partitioned", strength=0.0)
+    assert nag._unmeasured_execution(measure_only, fused, "partitioned") == "backend"
 
 
 def test_probe_measurement_modes():

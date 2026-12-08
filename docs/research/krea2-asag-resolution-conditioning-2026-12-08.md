@@ -267,23 +267,31 @@ evaluation (F3 a/b).
   reference stream `L_R`, its log-odds, masses and the cancellation-free
   effective mass difference; per block, where a correction is formed, the
   baseline, pre-projection, pre-bound and bounded correction squares and the
-  bound activations, and the effective positive-anchored coefficient
-  `c (p' - q')`; a per-block histogram of native log-odds (64 bins on
+  bound activations, and for competition-only positive-anchored references
+  the competition term `c (p' - q')` and the mixture coefficient
+  `p' + c (p' - q')`; a per-block histogram of native log-odds (64 bins on
   [-24, 8]); a 4 x 4 grid of normalized query positions per block. Metadata:
   role, sigma (mixed-sigma batches are rejected), token counts, grid, applied
-  offset, operator, route and the route of every measured block (`operator`,
-  or `measurement_only` where the block would otherwise run its native
-  kernel). Reductions accumulate in FP64 chunk by chunk; the histogram and
+  offset, operator, route, the execution the evaluation would use without
+  the measurement, and the route of every measured block against it
+  (`operator`, `measurement_only`, or `rerouted_operator` where
+  `execution = auto` would run the operator through its backend). Reductions accumulate in FP64 chunk by chunk; the histogram and
   spatial grid use no global floating-point atomics; one device-to-host
   transfer per evaluation after the pass.
-* **Diagnostics parity.** With every measured block already on an operator
-  route, diagnostics do not change the output (bitwise on the fixture, also
-  for the anchored fast path and together with the pass diagnostics). A
-  block re-routed only for the measurement computes the exact partition
-  recombination of native attention instead of the native kernel (and with
+* **Diagnostics parity.** With no rerouted block, diagnostics do not change
+  the output (bitwise on the fixture, also for the anchored fast path and
+  together with the pass diagnostics). A rerouted block computes partition
+  recombinations instead of its backend's kernel (and with
   `partitioned_int8` an INT8 image partition), so its output, and every later
   block's input, can differ: on the fixture by about 3e-6 for a selection
-  that corrects one of three blocks. Records list these blocks.
+  that corrects one of three blocks, and by about 6e-6 for an undecomposed
+  contrast under `execution = auto` on a route that is not exact dense.
+  Records list these blocks.
+* **Experiment identity.** Records of different probe invocations or sampler
+  passes are never fitted together; probe records carry fingerprints of the
+  conditioning, reference and source latent. Checkpoint and LoRA weights are
+  not fingerprinted, so pooling archives across experiments (for a
+  calibration over several prompts) needs model and patch provenance first.
 * **Resolution compensation** (`resolution_compensation = beta`,
   `resolution_reference = planner | fixed_tokens`): text-key offset
   `beta log(N / N_ref)` for image queries in every block of every in-window
@@ -373,9 +381,14 @@ the two handoffs.
 
 ## 8. Reassessment once evidence exists
 
-* If `beta` is near 1 and compensation restores attributes, the production
-  ASAG strength 2.0 may be partly compensating dilution; test lower strength
-  with compensation.
+* If `beta = 1` helps but over-guides (duplication, anatomy), the next arm
+  is `beta = 0.5`, not abandoning compensation.
+* If compensation restores attributes, test it without the refinement
+  contrast (Stage Override `strength_scale 0`, `resolution_compensation`
+  kept): compensation acts independently of the contrastive strength, and
+  if native rebalancing carries the effect, the reference stream (and its
+  cost) may be unnecessary in the refinement passes. The production ASAG
+  strength 2.0 may likewise be partly compensating dilution.
 * If the fixed-Q/K experiment shows positional drift (H3), raw token-count
   compensation is the wrong correction: image-to-text position scaling
   becomes the leading candidate.

@@ -122,7 +122,8 @@ def transformer_checks(torch, model, base, nag, asag):
     assert torch.equal(off, on)
     host = owner.resolution_report(stats)[0]
     assert host["meta"]["reference_streams"] == [("global", 5)]
-    assert host["meta"]["measurement_only_blocks"] == []  # every block runs its operator anyway
+    assert host["meta"]["measurement_only_blocks"] == [] and host["meta"]["rerouted_blocks"] == []
+    assert host["meta"]["unmeasured_execution"] == "partitioned"  # every block runs its operator anyway
     st = host["stats"]
     ref = nag.ops.RES
     assert torch.all(host["refs"][..., 0, nag.ops.REF["count"]] == 2 * tokens)
@@ -133,7 +134,11 @@ def transformer_checks(torch, model, base, nag, asag):
     assert summary["correction_rms"] > 0 and summary["base_rms"] > 0
     assert summary["correction_pre_bound_rms"] >= summary["correction_rms"] - 1e-12
     assert 0.0 <= summary["bound_active_fraction"] <= 1.0
-    assert "coefficient_mean" in summary["references"]["global"]
+    reference = summary["references"]["global"]
+    # Every block contributes with equal populations: the block average of p' + c (p' - q') is the
+    # mean effective mass plus the mean competition term.
+    assert abs(reference["mixture_coefficient_mean"] - reference["competition_term_mean"]
+               - summary["mass_eff"]) < 1e-9, reference
     results["diagnostics_parity_bitwise"] = {k: summary[k] for k in (
         "base_rms", "correction_pre_projection_rms", "correction_pre_bound_rms", "correction_rms",
         "bound_active_fraction")}
@@ -170,6 +175,35 @@ def transformer_checks(torch, model, base, nag, asag):
     error = (off - on).abs().max().item()
     assert error < 1e-4, error
     results["mixed_routes"] = {"measurement_only_blocks": meta["measurement_only_blocks"], "max_abs": error}
+
+    # execution=auto with an undecomposed contrast on a route that is not exact dense: without
+    # diagnostics the evaluation runs through the backend; the measurement turns it partitioned,
+    # so every guided block is listed as rerouted although it has an operator.
+    import types
+    import comfy.ldm.modules.attention as attention_module
+    undecomposed = dict(execution="auto", reference_mode="provided_conditioning", strength=1.5, reference=provided,
+                        content_strength=1.0, competition_strength=1.0)
+    saved = [b.attn.__dict__.get("comfy_attention") for b in inner.blocks]
+    for b in inner.blocks:
+        object.__setattr__(b.attn, "comfy_attention", types.SimpleNamespace(
+            function=attention_module.attention_pytorch, method="comfy_kitchen_int8"))
+    try:
+        off, _, off_stats = run(asag.ASAGConfig(**undecomposed))
+        on, owner, stats = run(asag.ASAGConfig(resolution_diagnostics=True, **undecomposed))
+    finally:
+        for b, old in zip(inner.blocks, saved):
+            if old is None:
+                object.__delattr__(b.attn, "comfy_attention")
+            else:
+                object.__setattr__(b.attn, "comfy_attention", old)
+    assert off_stats.executions == ("backend",) and stats.executions == ("partitioned",), (
+        off_stats.executions, stats.executions)
+    meta = owner.resolution_report(stats)[0]["meta"]
+    assert meta["unmeasured_execution"] == "backend"
+    assert set(meta["block_routes"].values()) == {"rerouted_operator"} and meta["rerouted_blocks"] == list(range(blocks))
+    error = (off - on).abs().max().item()
+    assert error < 1e-4, error
+    results["rerouted_operator"] = {"rerouted_blocks": meta["rerouted_blocks"], "max_abs": error}
 
     # A record describes one sigma: mixed-sigma batches are rejected.
     try:

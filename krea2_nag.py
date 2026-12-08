@@ -833,6 +833,10 @@ class Krea2NAG:
         set_(self, "references", streams)
         # N_ref of resolution compensation (None: compensation cannot act in this stage).
         set_(self, "reference_tokens", reference_tokens if plan is not None and plan.compensation else None)
+        # Identity of this installation in resolution records (records of different installations
+        # are never pooled as one population by the probe analysis).
+        import uuid
+        set_(self, "_run_id", uuid.uuid4().hex)
 
     def __setattr__(self, name, value):
         if name in self._FROZEN:
@@ -1041,7 +1045,8 @@ class Krea2NAG:
                     resolution_reference=cfg.resolution_reference,
                     compensation_reference_tokens=self.reference_tokens,
                     schedule_weight=float(call.weight), stage_scale=float(self._stage_scale),
-                    execution=call.execution, image_kernel=("int8" if call.image_kernel is not None
+                    execution=call.execution, unmeasured_execution=call.unmeasured_execution,
+                    experiment_id=self._run_id, image_kernel=("int8" if call.image_kernel is not None
                                                             and call.image_kernel is not call.kernel else "exact"),
                     routes=describe_routes(call.routes), operator=cfg.describe())
         heads = self.inner.blocks[0].attn.heads
@@ -1283,7 +1288,8 @@ class _PostInput:
         call = _Call(owner, txt.shape[1], img.shape[1], sum(r[2] for r in rows),
                      streams=tuple(rows), weight=weight, schedule=schedule, execution=execution,
                      kernel=kernel, image_kernel=image_kernel, routes=routes, lse_only_kernel=lse_only,
-                     compensation=compensation)
+                     compensation=compensation,
+                     unmeasured_execution=_unmeasured_execution(owner, routes, execution))
         if plan.compensation:
             stats.note_compensation(int(img.shape[1]), compensation)
         if plan.measures:
@@ -1540,6 +1546,27 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
     return "backend", None, None
 
 
+def _unmeasured_execution(owner: Krea2NAG, routes, execution: str) -> str:
+    """The execution this evaluation would use with resolution diagnostics off.
+
+    Measurement needs partition statistics, so it can turn ``auto`` (and an
+    evaluation with no other partition consumer) into partitioned execution;
+    this is the choice ``_resolve_execution`` makes for the same plan without
+    the measurement. Kernel availability is unchanged by the measurement.
+    """
+    plan = owner.plan
+    if not plan.measures:
+        return execution
+    cfg = owner.asag
+    unmeasured = replace(plan, measures=False)
+    if cfg.execution == "backend" or not unmeasured.changes_image_rows:
+        return "backend"
+    if (cfg.execution == "auto" and not unmeasured.needs_partitions
+            and not all(r.exact_dense for r in routes)):
+        return "backend"
+    return execution
+
+
 def _resolve_lse_only(owner: Krea2NAG, execution, text_kernel, device, dtype):
     """Value-free reference LSE kernel for anchored_fast_path, or None (full-output partitions).
 
@@ -1604,6 +1631,7 @@ class _Call:
     lse_only_kernel: Any = None  # value-free reference LSE kernel (anchored_fast_path)
     compensation: float = 0.0  # resolution compensation: text-key logit offset of every guided block
     measurement: Any = None    # resolution diagnostics record of this evaluation
+    unmeasured_execution: Optional[str] = None  # execution with resolution diagnostics off
 
     @property
     def total(self) -> int:
@@ -1761,9 +1789,16 @@ class _AttentionOverride:
         corrects = global_coef > 0.0 or concept_coef > 0.0
         residual = call.schedule * plan.residual[block]
         if call.measurement is not None:
-            # Without an operator this block would run its native route: the
-            # measurement re-routes it through partitions (exact recombination).
-            call.measurement.note_route(block, "operator" if corrects or log_gain else "measurement_only")
+            # Whether this block runs the path it would run with diagnostics off:
+            # without an operator it would run its native route; with one, the
+            # partitioned path only if the unmeasured evaluation is partitioned.
+            if not (corrects or log_gain):
+                measured_route = "measurement_only"
+            elif call.unmeasured_execution in ("partitioned", "partitioned_int8"):
+                measured_route = "operator"
+            else:
+                measured_route = "rerouted_operator"
+            call.measurement.note_route(block, measured_route)
         if call.execution in ("partitioned", "partitioned_int8") and (corrects or log_gain
                                                                       or call.measurement is not None):
             out = self._asag_partitioned(func, q, k, v, heads, options, common, block, route,
@@ -2077,8 +2112,9 @@ class _AttentionOverride:
             for kind, coef, _, lse_ref in references:
                 operator = plan.operator(kind)
                 if (lse_ref is not None and operator is not None and operator.basis == "positive_anchored"
-                        and operator.competition != 0.0):
-                    # Effective coefficient of (T - I): c (p' - q'), c = this value.
+                        and operator.content == 0.0 and operator.competition != 0.0):
+                    # Competition-only positive-anchored: B + correction = I + [p' + c (p' - q')] (T - I)
+                    # before projection and bound, c = this value.
                     record.note_coefficient(block, kind, coef * operator.competition)
         step = ops.token_step(b * h * d * 4)
         for s in range(0, i, step):
@@ -2266,12 +2302,12 @@ def report_resolution(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] =
         meta, summary = record["meta"], ops.summarize_resolution(record)
         _LOGGER.info(
             "Krea 2 ASAG resolution diagnostics %s eval %d: role=%s sigma=%.4f grid=%s image_tokens=%d "
-            "text_tokens=%d offset=%+.4g execution=%s/%s measurement_only_blocks=%d | lse_image=%.4g "
+            "text_tokens=%d offset=%+.4g execution=%s/%s (unmeasured %s) rerouted_blocks=%d | lse_image=%.4g "
             "lme_image=%.4g lse_text=%.4g lme_text=%.4g logit_mean=%.4g logit_q10/50/90=%s/%s/%s mass_mean=%.4g "
             "effective_mass_mean=%.4g block_logit_range=[%.4g, %.4g] head_logit_std=%.4g%s%s",
             label, index, meta["stage_role"], meta["sigma"], meta.get("grid_hw"), meta["image_tokens"],
             meta["text_tokens"], meta["compensation"], meta["execution"], meta["image_kernel"],
-            summary["measurement_only_blocks"],
+            meta["unmeasured_execution"], summary["rerouted_blocks"],
             summary["lse_image"], summary["lme_image"], summary["lse_text"], summary["lme_text"], summary["logit"],
             *(f"{summary.get(k, float('nan')):.3g}" for k in ("logit_q10", "logit_q50", "logit_q90")),
             summary["mass"], summary["mass_eff"], summary["logit_block_min"], summary["logit_block_max"],
@@ -2279,8 +2315,9 @@ def report_resolution(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] =
             "".join(" | %s: lse_ref=%.4g lme_ref=%.4g logit_ref=%.4g effective_ref_mass=%.4g "
                     "effective_mass_difference=%.4g (rms %.4g)%s"
                     % (kind, r["lse_ref"], r["lme_ref"], r["logit_ref"], r["mass_ref_eff"], r["diff_eff"],
-                       r["diff_eff_rms"], (" coefficient=%.4g" % r["coefficient_mean"])
-                       if "coefficient_mean" in r else "")
+                       r["diff_eff_rms"], (" competition_term=%.4g mixture_coefficient=%.4g"
+                                           % (r["competition_term_mean"], r["mixture_coefficient_mean"]))
+                       if "mixture_coefficient_mean" in r else "")
                     for kind, r in summary.get("references", {}).items()),
             (" | base_rms=%.4g correction_rms pre_projection/pre_bound/bounded=%.4g/%.4g/%.4g "
              "bound_active=%.4g" % (summary["base_rms"], summary["correction_pre_projection_rms"],
