@@ -126,7 +126,10 @@ runtime and does not load weights independently.
   `restart_noise` (default `coupled`) selects independent forward noise for
   completed-latent restarts. `first_stage_source` (default `trajectory`,
   experimental) can start the first trajectory stage from the completed
-  planner instead of the composition-locked prefix.
+  planner instead of the composition-locked prefix; `first_stage_steps`,
+  `first_stage_upscale` and `first_stage_start_sigma` (experimental, default
+  off) set the first stage's interval count, the enlargement of a
+  completed-planner source and its start sigma.
   The defaults keep the previous single-solver behavior exactly. See
   [Per-stage sampler selection](docs/krea2-highres-sampler.md).
   - **Locked steps cost no target-resolution model evaluations with any

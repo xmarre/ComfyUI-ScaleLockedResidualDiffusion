@@ -215,8 +215,9 @@ either. (Band locks, when enabled, read planner predictions after the
 release.)
 
 `first_stage_source` replaces `C_r` for experiments. The first stage keeps
-its release sigma, schedule and evaluation count; the restart policy is
-unchanged. Later stages are not held fixed: each restarts from the completed
+its release sigma, schedule and evaluation count unless `first_stage_steps`
+or `first_stage_start_sigma` (below) change them explicitly; the restart
+policy is unchanged. Later stages are not held fixed: each restarts from the completed
 output of the stage below, which the source changes. Under
 `trajectory_auto` the restart sigma and evaluation count of every later stage
 are selected from that completed output, so a different source can also
@@ -233,8 +234,9 @@ both arms to see whether an adaptive A/B also changed the later schedule.
 | `completed_planner_coupled_noise` | `C_r + b (C_p - C_r)` | planner-coupled, as `trajectory` |
 | `completed_planner_independent_noise` | `C_r + b (C_p - C_r)` | fresh deterministic noise |
 
-`C_p` is the completed planner latent resized with the interpolation of the
-planner predictions, and `b` is `first_stage_blend` (default 1: the completed
+`C_p` is the completed planner latent enlarged to the stage grid (bilinear
+interpolation, as for the planner predictions, unless `first_stage_upscale`
+selects otherwise), and `b` is `first_stage_blend` (default 1: the completed
 planner; 0: `C_r`). Both are clean components on the same grid; the blend is
 taken in the internal latent space and noise is added once, by the sampler.
 The coupled variant changes only the clean source, so a comparison with
@@ -251,6 +253,101 @@ Requires a trajectory mode with an intermediate stage, the Euler first-stage
 sampler and zero coarse and mid lock strengths; `compare_first_handoff` is
 rejected with it. The log reports the source, blend, release sigma, the RMS
 of `C_p - C_r` and the noise provenance.
+
+### First-stage integration budget (`first_stage_steps`, experimental)
+
+By default the first trajectory stage integrates the planner schedule's
+suffix after the composition-lock release: its interval count is whatever
+the planner schedule leaves below `composition_lock_sigma` (one interval,
+for example, with 10 `simple` steps and a lock of 0.40, release sigma
+0.259758). `first_stage_steps = N` (default 0, off) gives the first stage N
+intervals from the same start sigma to 0, uniform in flow time, built like
+`restart_stage_steps`' grids.
+
+- **Unchanged:** the planner (bitwise), the clean source (`C_r` or the
+  completed-planner source), the forward noise, the initial state and the
+  start sigma (the first knot is the release sigma exactly). No noise is
+  added beyond the single forward corruption at the start sigma.
+- **Changed:** the first stage makes N model evaluations on the new knots.
+  The knots are off the planner grid, so no planner prediction is looked up
+  for them; this is valid because with the Euler first-stage sampler and
+  zero coarse and mid lock strengths the planner-anchor wrapper is the
+  identity below the release. ASAG/NAG sigma windows and per-pass operator
+  ramps apply to the knots actually evaluated.
+- **Later stages** restart from the changed first-stage output. Under
+  `trajectory_auto` their restart sigma and grid are selected from that
+  output and can differ from a run without `first_stage_steps`; they remain
+  bounded by the release sigma. Compare runs end to end and read each
+  stage's `trajectory_auto restart` lines.
+- Works with every `first_stage_source`. Requires a trajectory mode with an
+  intermediate stage, the Euler first-stage sampler and zero coarse and mid
+  lock strengths; `compare_first_handoff` is rejected with it. An infeasible
+  grid (a knot below the model's minimum sigma) is rejected before any model
+  evaluation.
+
+Example, release sigma 0.259758: 2 intervals `0.259758, 0.142529, 0`;
+4 intervals `0.259758, 0.203866, 0.142529, 0.074913, 0`.
+
+### First-stage enlargement (`first_stage_upscale`, experimental)
+
+The completed-planner source needs the completed planner on the stage grid.
+`first_stage_upscale = interpolate` (default) uses bilinear interpolation,
+the interpolation the trajectory source applies to planner predictions.
+`configured` uses `latent_upscale_method`, the enlargement every later
+stage uses (for example `sesqui_wan21`), on the output-space planner latent:
+
+- blend 1: the enlarged latent is the clean source directly;
+- blend 0: nothing is enlarged (the source is `C_r`);
+- in between: the learned and trajectory sources are blended in the
+  internal latent space. This is experimental; the two can differ in
+  geometry and fine detail.
+
+The enlargement runs once per generation for the first stage and is never
+loaded or run when inactive. It is inactive (logged, then treated as
+`interpolate`) with the `trajectory` source, at blend 0 and with
+`latent_upscale_method = interpolate`. The log reports the method, planner
+and stage sizes, the host-side enlargement time (not device-synchronized)
+and the RMS of the source change.
+
+### First-stage start sigma (`first_stage_start_sigma`, experimental)
+
+The trajectory source `C_r` is defined only at the release sigma. A
+completed-planner source is a clean latent and can be corrupted to any
+sigma. `first_stage_start_sigma = s` (default 0: the release sigma) starts a
+completed-planner first stage at `x = s * noise + (1 - s) * C`, with the same
+noise tensor, followed by `first_stage_steps` intervals to 0.
+
+Four quantities stay separate:
+
+| Quantity | Set by | Affected by `first_stage_start_sigma` |
+|---|---|---|
+| Composition-lock release (planner prefix length, `C_r`) | `composition_lock_sigma` | no |
+| First-stage start sigma (forward-noise level of the first stage) | release sigma, or `first_stage_start_sigma` | yes |
+| Bound on later adaptive restart sigmas | release sigma | no |
+| Per-stage interval counts | schedule suffix, `first_stage_steps`, `restart_stage_steps`, `highres_min_step_fraction` | first stage only |
+
+A start sigma above the release re-noises the completed planner more (more
+freedom to reconstruct, less preservation); below the release it preserves
+more. Requires a completed-planner `first_stage_source`,
+`first_stage_blend = 1` (a blend contains `C_r`) and `first_stage_steps > 0`
+(the planner schedule has no knots at an arbitrary sigma).
+
+A real-checkpoint protocol for these three controls is in the
+[first-stage reconstruction record](research/krea2-first-stage-reconstruction-2026-12-09.md).
+
+### Step budget versus restart-noise selection
+
+`highres_min_step_fraction` is a noise-selection constraint: when the
+schedule suffix below the chosen restart has fewer intervals than requested,
+it moves the restart to an earlier, higher schedule sigma, adding restart
+noise in exchange for intervals. `restart_stage_steps` and
+`first_stage_steps` separate the two: they set the interval count without
+moving the start sigma. To raise a stage's integration budget without
+re-noising more, use those and leave the restart sigma to the policy (set
+`highres_min_step_fraction = 0` if the policy's sigma should not be raised
+for the budget). When the release leaves one schedule interval,
+`highres_min_step_fraction` cannot raise the count above it in any case
+(`no_shorter_two_step_suffix`).
 
 ## Composition-lock release and available high-resolution intervals
 
@@ -337,7 +434,8 @@ the resolution of the discretized sigma table (about 1e-4).
   grid that becomes infeasible only for the selected restart is rejected as
   soon as the restart decision is made, before that stage samples. The
   restart sigma and the requested count are never changed silently.
-- The first trajectory stage keeps the planner-aligned schedule.
+- The first trajectory stage keeps the planner-aligned schedule; see
+  `first_stage_steps`.
 - Inactive without intermediate stages and in non-trajectory modes. Spectrum
   forecasting and NAG sigma windows apply to the knots actually evaluated.
 
@@ -381,13 +479,22 @@ decision (selected sigma, retimed grid, spectral crossings) is logged as
 | `planner_final.latent` | completed planner |
 | `stage0_stepNNN_state.latent` | first-stage noisy state at the lock release (NNN is the first released step); decodes as a noisy image |
 | `stageN_completed.latent` | completed native sampler result of stage N |
-| `stageN_source_resized.latent` | enlarged source of stage N before re-noising |
+| `stageN_source_resized.latent` | enlarged source of stage N before re-noising. Stage 0: with a completed-planner `first_stage_source`, the clean source the first stage consumes (enlarged and blended); with the `trajectory` source, the bilinearly resized completed planner as a comparison reference (the trajectory first stage does not consume it) |
+| `stage0_clean_start.latent` | Euler first stage: the clean latent the first stage actually noises at its start sigma (`C_r` for the `trajectory` source, the enlarged and blended completed planner otherwise) |
 | `final_output.latent` | completed native sampler result of the last stage (the same tensor as its `stageN_completed`) |
 | `stageN_stepNNN_x0.latent` | the prediction returned for the solver’s predictor request at step NNN |
 | `stageN_evalKK_[locked_]{predictor,correction}_sigmaS_{input,prediction}.latent` | trajectory stages: the state entering prediction request KK and its prediction, including SA-Solver PECE corrected-state re-evaluations (first stage: the last locked step and every released request; restart stages: every request) |
 | `..._effective_flow_internal.latent` | `(input - prediction) / sigma` of the same request, in internal model space (not decodable) |
 | `stageN_stepNNN_signal_normalized.latent` | at step 0 and at the lock release: the state's exact signal part divided by `1 - sigma` (see below) |
 | `stage0_handoff_*.latent` | `compare_first_handoff` only: the matched first-handoff experiment ([investigation](krea2-highres-handoff-investigation.md#matched-first-stage-handoff-experiment)) |
+
+With any diagnostics mode, an Euler first stage logs one `Krea 2 first-stage
+diagnostics` record: source, blend, enlargement method and host-side time,
+release sigma, start sigma and its origin, the executed grid, requested and
+executed interval counts, the planner suffix length, the noise provenance,
+the RMS of the clean start and the share of its spectral power above the
+planner grid's Nyquist frequency (`source_beyond_planner_band_power_fraction`,
+what the enlargement adds beyond the planner's resolution).
 
 `stageN_completed` and `final_output` hold the native sampler results
 before node-level post-processing. To inspect `patch_lattice_correction=final_latent`,
