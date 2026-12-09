@@ -190,4 +190,4 @@ jobs:
       - name: First-stage controls smoke (trajectory_auto, real SesquiLSR)
         run: python tests/smoke_krea2_first_stage.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Semantic token targets, selective token guidance and LoRA-response probes (real ComfyUI, CPU)
-        run: python tests/smoke_krea2_semantic.py --comfy-root _comfy
+        run: python tests/smoke_krea2_semantic.py --comfy-root _comfy --spectrum-root _spectrum_nag

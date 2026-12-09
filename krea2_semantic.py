@@ -196,7 +196,7 @@ def _slug(phrase: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", ascii_text).strip("_").lower()[:40].strip("_")
 
 
-def parse_inline(text: str) -> InlinePrompt:
+def parse_inline(text: str, reserved=()) -> InlinePrompt:
     """Parse inline attention weights.
 
     Grammar (the text is first normalized to Unicode NFC)::
@@ -215,7 +215,9 @@ def parse_inline(text: str) -> InlinePrompt:
     rejected. Every annotation weights only its own occurrence; annotations
     without ``@name`` get a group of their own, named from the phrase
     (``_2``, ``_3`` ... for repeats); annotations with the same ``@name`` form
-    one group and must share its gain.
+    one group and must share its gain. A generated name is unique among
+    explicit ``@name``s, the ``reserved`` names (explicit target groups) and
+    every other generated name.
     """
     if not isinstance(text, str):
         raise SemanticUnsupported("the prompt must be a string")
@@ -271,18 +273,23 @@ def parse_inline(text: str) -> InlinePrompt:
         raise SemanticUnsupported(f"unbalanced '(' at character {opened}; write a literal parenthesis as \\(")
     out = "".join(clean)
     annotations, used = [], {}
-    explicit = {s[4] for s in spans if s[4] is not None}
+    # Every name in use: explicit @names, reserved names (explicit target groups) and every name
+    # generated so far. A generated name never equals any of them; the per-base counters only find
+    # the next free suffix.
+    taken = {s[4] for s in spans if s[4] is not None} | set(reserved)
     for phrase, start, end, gain, name in spans:
         if name is not None:
             annotations.append(Annotation(phrase, start, end, gain, name, True))
             continue
         base = _slug(phrase) or "weight"
+        count = used.get(base, 0)
         while True:
-            count = used.get(base, 0) + 1
-            used[base] = count
+            count += 1
             name = base if count == 1 else f"{base}_{count}"
-            if name not in explicit:
+            if name not in taken:
                 break
+        used[base] = count
+        taken.add(name)
         annotations.append(Annotation(phrase, start, end, gain, name, False))
     if _nfc(out) != out:
         raise SemanticUnsupported(
@@ -633,6 +640,25 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
         prompt=text, annotated_prompt="" if inline is None else inline.annotated)
 
 
+def empty_metadata(tokenizer, tokens: dict, text: str, annotated: str = "") -> SemanticMetadata:
+    """Metadata of a weighted prompt with no weighted groups (the intentional neutral case).
+
+    It carries the prompt and token provenance of the encoding but no group, so a weighting node
+    can tell an unweighted output of the weighted encoder (neutral: nothing to apply) from
+    conditioning that never came from it (rejected).
+    """
+    ids = _token_ids(tokens)
+    end = template_end(ids)
+    if end < 0:
+        raise SemanticUnsupported("the prompt has no chat template prefix; conditioning rows are undefined")
+    return SemanticMetadata(
+        version=METADATA_VERSION, prompt_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        ids_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest(), template_end=end,
+        token_count=len(ids), rows=len(ids) - end, groups=(), options=(("inline", True),),
+        tokenizer=type(_hf_tokenizer(tokenizer)).__name__, ids=tuple(ids[end:]), prompt=text,
+        annotated_prompt=annotated)
+
+
 # ---------------------------------------------------------------------------
 # Conditioning provenance
 # ---------------------------------------------------------------------------
@@ -937,7 +963,7 @@ class TokenGuidanceConfig:
     # selective_log_odds: which of T' and L'_T replace the native text partition (MASS_POLICIES).
     mass_policy: str = "coupled"
     # Group-partition execution (CONSOLIDATIONS): exact unions of groups with equal effective log gain.
-    consolidation: str = "exact_equal_gain"
+    consolidation: str = "off"
     # Experimental provenance record of each guided pass (PROVENANCE_MODES).
     provenance: str = "off"
 
@@ -1105,6 +1131,11 @@ class TokenGuidanceConfig:
         if not self.active_groups:
             return self.sigma_start >= 1.0 and self.sigma_end <= 0.0 and self.schedule == "constant"
         return all(sc.constant for sc in self._slot_schedules)
+
+    @property
+    def slot_schedules(self) -> tuple:
+        """The distinct (window, schedule) of the active groups, one per schedule slot."""
+        return self._slot_schedules
 
     @property
     def slots(self) -> int:

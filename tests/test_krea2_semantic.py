@@ -667,7 +667,7 @@ class _PartitionOwner:
 
 
 def test_token_partitions_group_exact_equal_effective_gains():
-    t = _multi(sigma_start=1.0, sigma_end=0.0,
+    t = _multi(sigma_start=1.0, sigma_end=0.0, consolidation="exact_equal_gain",
                group_overrides=(sem.GroupOverride("b", sigma_start=0.8, sigma_end=0.0, schedule="linear_decay"),))
     owner = _PartitionOwner(t)
     parts = lambda w, m=(1.0, 1.0, 1.0): nag.Krea2NAG.token_partitions(owner, w, m, "cpu")  # noqa: E731
@@ -707,3 +707,47 @@ def test_token_summary_labels_partitions():
     groups = summary["overall"]["groups"]
     assert list(groups) == ["a+b", "c"] and groups["a+b"]["mass_native"] == pytest.approx(0.3)
     assert summary["overall"]["log_mass_shift_requested"] == 0.0
+
+
+@pytest.mark.parametrize("text, reserved, expected", [
+    # A generated suffix never equals a later phrase's own slug (or the other way round).
+    ("(red dress:2), (red dress:3), (red dress 2:4)", (), ["red_dress", "red_dress_2", "red_dress_2_2"]),
+    ("(red dress 2:4), (red dress:2), (red dress:3)", (), ["red_dress_2", "red_dress", "red_dress_3"]),
+    # Explicit @names are taken wherever they appear.
+    ("(red dress:3), (red dress:4), (x:2@red_dress_2)", (), ["red_dress", "red_dress_3", "red_dress_2"]),
+    # Transliterated Unicode and truncated slugs.
+    ("(café:2), (cafe:3)", (), ["cafe", "cafe_2"]),
+    ("(%s a:2), (%s b:3)" % ("x" * 40, "x" * 40), (), ["x" * 40, "x" * 40 + "_2"]),
+    # Reserved names (explicit target groups of the same encoder).
+    ("(hair:2), (hair:3)", ("hair", "hair_2"), ["hair_3", "hair_4"]),
+])
+def test_inline_generated_names_are_globally_unique(text, reserved, expected):
+    names = [a.name for a in sem.parse_inline(text, reserved=reserved).annotations]
+    assert names == expected
+    assert len(set(names)) == len(names)
+
+
+def test_inline_distinct_phrases_with_colliding_slugs_keep_distinct_gains():
+    groups = sem.parse_inline("(red dress:2), (red dress:3), (red dress 2:4)").groups()
+    assert [(name, gain) for name, _, _, gain in groups] == [
+        ("red_dress", 2.0), ("red_dress_2", 3.0), ("red_dress_2_2", 4.0)]
+
+
+def test_token_guidance_config_defaults_to_per_group_execution():
+    cfg = sem.TokenGuidanceConfig(mode="selective_log_odds", groups=(("id", (2, 3, 4), 2.0),), metadata=_meta())
+    assert cfg.consolidation == "off"
+
+
+def test_evaluation_sigma_snapshot_is_one_transfer_per_evaluation(monkeypatch):
+    calls = []
+    original = ops.sigma_values
+    monkeypatch.setattr(ops, "sigma_values", lambda t: calls.append(1) or original(t))
+    options = {"sigmas": torch.tensor([0.5, 0.5])}
+    assert nag.evaluation_sigmas(options) == (0.5, 0.5)
+    assert nag.evaluation_sigmas(options) == (0.5, 0.5)
+    assert len(calls) == 1
+    # A new sigmas tensor in the same dict (or a new evaluation's dict) is never served stale values.
+    options["sigmas"] = torch.tensor([0.25])
+    assert nag.evaluation_sigmas(options) == (0.25,)
+    assert nag.evaluation_sigmas({"sigmas": torch.tensor([0.75])}) == (0.75,)
+    assert len(calls) == 3

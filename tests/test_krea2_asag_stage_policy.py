@@ -461,7 +461,7 @@ def _report_function(logs):
                              warning=lambda *a: logs.append(("warning", a[0] % a[1:])))
     namespace = {"logger": logger, "krea2_nag": SimpleNamespace(report_resolution=lambda *a: [],
                                                             report_token_guidance=lambda *a: None,
-                                                            report_provenance=lambda *a, **k: None)}
+                                                            report_generation_provenance=lambda *a, **k: None)}
     exec(compile(ast.Module(body=[fn], type_ignores=[]), "nodes.py", "exec"), namespace)
     return namespace["_report_krea2_nag"]
 

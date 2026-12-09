@@ -295,12 +295,16 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
         knots = set(raw[:-1].tolist()) | set(effective[:-1].tolist())
         inside = [float(s) for s in knots if settings.contains(float(s))]
         token = settings.asag.token_guidance if settings.asag is not None else None
-        token_acts = token is not None and not token.identity and any(token.weight(float(s)) > 0.0 for s in knots)
+        # One weight per distinct (window, schedule) of the active token groups.
+        token_acts = token is not None and not token.identity and any(
+            w > 0.0 for s in knots for w in token.weights(float(s)))
         if token is not None and not token.identity and not token_acts and settings.asag.identity:
+            windows = "; ".join("[%g, %g] (schedule %s)" % (sc.sigma_end, sc.sigma_start, sc.schedule)
+                                for sc in token.slot_schedules)
             raise ValueError(
-                "the token guidance sigma window [%g, %g] (schedule %s) gives weight 0 at every sigma the planner "
-                "evaluates on the %d-step schedule, so it has no effect (the planner is its only active stage); "
-                "widen its window" % (token.sigma_end, token.sigma_start, token.schedule, len(schedule) - 1))
+                "every token guidance sigma window (%s) gives weight 0 at every sigma the planner evaluates on the "
+                "%d-step schedule, so token guidance has no effect (the planner is its only active stage); "
+                "widen a window" % (windows, len(schedule) - 1))
         if not inside and not token_acts:
             raise ValueError(
                 "the NAG sigma window [%g, %g] contains no sigma the planner evaluates on the %d-step "
@@ -385,7 +389,6 @@ def _report_krea2_nag(request, context=None) -> None:
             logger.info("Krea 2 ASAG diagnostics pass %d (%s): %s", index, owner.stage_role, diagnostics)
         krea2_nag.report_resolution(owner, "pass%d-%s" % (index, owner.stage_role))
         krea2_nag.report_token_guidance(owner, "pass%d-%s" % (index, owner.stage_role))
-        krea2_nag.report_provenance(owner, "pass%d-%s" % (index, owner.stage_role), context=context)
         if stats.active_forwards == 0:
             if stats.inert_forwards:
                 logger.warning(
@@ -398,6 +401,9 @@ def _report_krea2_nag(request, context=None) -> None:
                                index, owner.stage_role)
         guided += stats.active_forwards
         inert += stats.inert_forwards
+    # Opt-in generation provenance: one manifest of every pass (guided or not), also when the run is
+    # then rejected below.
+    krea2_nag.report_generation_provenance(request, context)
     if guided == 0:
         if inert:
             raise RuntimeError(
@@ -1205,7 +1211,11 @@ class Krea2TurboFlowAlignedRegenerate:
                 **({"first_stage_start_sigma": first_stage_start_sigma} if first_stage_start_sigma else {}),
             )
         _report_krea2_nag(nag_request, {"node": "Krea2TurboFlowAlignedRegenerate", "seed": int(seed),
-                                        "steps": steps, "sampler_name": sampler_name, "scheduler": scheduler,
+                                        "steps": steps, "scheduler": scheduler,
+                                        # The solver of each resolution role (planner, intermediate, final).
+                                        "samplers": {"planner": sampler_name,
+                                                     "intermediate": effective_highres if stage_hw else None,
+                                                     "final": effective_final},
                                         "regeneration_mode": regeneration_mode, "stage_hw": list(stage_hw),
                                         "planner_megapixels": float(planner_megapixels)})
         output, denoised_output = result.output, result.denoised_output

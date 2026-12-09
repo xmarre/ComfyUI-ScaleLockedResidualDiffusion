@@ -95,6 +95,27 @@ _CHUNK_ELEMENTS = 1 << 24
 _LOGGER = logging.getLogger(__name__)
 
 
+# Evaluation-local snapshot of the denoiser sigmas: (sigmas tensor, per-row FP32 values), stored in
+# the evaluation's own transformer_options. Every reader of one evaluation (window, schedule, token
+# weights, Spectrum's regime query, diagnostics, provenance) shares one host transfer when it sees
+# the same options dict and the same sigmas tensor; a new evaluation (new options copy or new sigmas
+# tensor) never sees a previous evaluation's values.
+_SIGMA_SNAPSHOT = "krea2_nag_sigma_snapshot"
+
+
+def evaluation_sigmas(options: dict) -> tuple:
+    """Per-row FP32 sigmas of one evaluation (at most one host transfer per options dict and tensor)."""
+    sigmas = options.get("sigmas")
+    if not torch.is_tensor(sigmas) or sigmas.numel() < 1:
+        raise RuntimeError("Krea 2 NAG needs the denoiser sigma of each evaluation")
+    cached = options.get(_SIGMA_SNAPSHOT)
+    if cached is not None and cached[0] is sigmas:
+        return cached[1]
+    values = tuple(ops.sigma_values(sigmas))
+    options[_SIGMA_SNAPSHOT] = (sigmas, values)
+    return values
+
+
 class Krea2NAGUnsupported(ValueError):
     """A configuration that this NAG implementation cannot execute correctly."""
 
@@ -460,9 +481,10 @@ class NAGStats:
     token_execution_partitions: int = 0
     token_query_spans: int = 0
     token_span_bytes_max: int = 0
-    # Token guidance provenance (provenance != off): the pass's sampler sigmas and image-token count,
-    # read once at its first guided evaluation.
+    # Generation provenance (provenance != off): the pass's sampler sigmas and token counts, read once
+    # at its first native forward; and (sigma, token schedule-slot weights) of every native forward.
     provenance: dict = field(default_factory=dict)
+    provenance_evaluations: list = field(default_factory=list)
     # Token guidance diagnostics: {(evaluation index, block): FP64 device tensor (TOKEN_DIAG_FIELDS)}.
     token_diagnostics: dict = field(default_factory=dict)
     weight_min: Optional[float] = None
@@ -903,6 +925,9 @@ class Krea2NAG:
         set_(self, "_scope_stats", ContextVar("krea2_nag_scope_stats", default=None))
         set_(self, "post_input", _PostInput(self))
         set_(self, "_device_context", {})
+        # Generation provenance mode of the invocation (set by install) and the model patch identity.
+        set_(self, "_provenance", "off")
+        set_(self, "_patch_identity", None)
         set_(self, "_ramp_knots", None)
         streams = ()
         if settings.asag is not None:
@@ -1022,7 +1047,7 @@ class Krea2NAG:
         sigmas = options.get("sigmas")
         if not torch.is_tensor(sigmas) or sigmas.numel() < 1:
             raise RuntimeError("Krea 2 NAG needs the denoiser sigma of each evaluation for its sigma window")
-        values = ops.sigma_values(sigmas)
+        values = evaluation_sigmas(options)
         inside = {self.settings.contains(v) for v in values}
         if len(inside) != 1:
             raise RuntimeError("Krea 2 NAG: batch rows straddle the sigma window in one evaluation")
@@ -1039,7 +1064,7 @@ class Krea2NAG:
         if self.asag is None:
             return True, sigma, 1.0
         sigmas = options["sigmas"]
-        rows = ops.sigma_values(sigmas) if sigmas.numel() > 1 else [sigma]
+        rows = evaluation_sigmas(options) if sigmas.numel() > 1 else [sigma]
         weights = {settings.schedule_weight(v) for v in rows}
         if len(weights) != 1:
             raise RuntimeError(
@@ -1071,7 +1096,7 @@ class Krea2NAG:
             return token.weights(sigma)
         if not torch.is_tensor(sigmas) or sigmas.numel() < 1:
             raise RuntimeError("Krea 2 token guidance needs the denoiser sigma of each evaluation for its window")
-        weights = {token.weights(v) for v in ops.sigma_values(sigmas)}
+        weights = {token.weights(v) for v in evaluation_sigmas(options)}
         if len(weights) != 1:
             raise RuntimeError(
                 "Krea 2 token guidance: batch rows have different token-schedule weights in one evaluation; "
@@ -1271,7 +1296,7 @@ class Krea2NAG:
         mixed-sigma batches; everything else stays on the device until
         ``resolution_report``.
         """
-        values = ops.sigma_values(options["sigmas"])
+        values = evaluation_sigmas(options)
         if len(set(values)) != 1:
             raise RuntimeError(
                 "Krea 2 ASAG resolution diagnostics: batch rows have different sigmas in one evaluation; a record "
@@ -1482,6 +1507,31 @@ class Krea2NAG:
             )
 
 
+def _note_provenance(owner: "Krea2NAG", data: dict, options: dict) -> None:
+    """Opt-in generation provenance of one native forward: the evaluation's sigma snapshot (shared
+    with every other reader of the evaluation) and its token schedule-slot weights; at the pass's
+    first forward also its sampler sigma grid (one host transfer per pass) and token counts."""
+    stats = owner.stats
+    if not stats.provenance:
+        knots = options.get("sample_sigmas")
+        img, txt = data.get("img"), data.get("txt")
+        stats.provenance = {
+            "image_tokens": int(img.shape[1]) if torch.is_tensor(img) and img.ndim == 3 else None,
+            "text_tokens": int(txt.shape[1]) if torch.is_tensor(txt) and txt.ndim == 3 else None,
+            "batch": int(img.shape[0]) if torch.is_tensor(img) and img.ndim == 3 else None,
+            "sample_sigmas": (ops.sigma_values(knots) if torch.is_tensor(knots)
+                              else "unavailable(the sampler passed no sample_sigmas)")}
+    sigmas = options.get("sigmas")
+    if not torch.is_tensor(sigmas) or sigmas.numel() < 1:
+        stats.provenance_evaluations.append((None, ()))
+        return
+    values = evaluation_sigmas(options)
+    weights = ()
+    if getattr(owner, "_token", None) is not None and len(set(values)) == 1:
+        weights = owner._token.weights(values[0])
+    stats.provenance_evaluations.append((values[0] if len(set(values)) == 1 else list(values), weights))
+
+
 class _PostInput:
     """Native ``post_input`` patch; appends negative text and arms the override."""
 
@@ -1492,6 +1542,8 @@ class _PostInput:
         owner = self.owner
         options = data["transformer_options"]
         owner.stats.forwards += 1
+        if owner._provenance != "off":
+            _note_provenance(owner, data, options)
         if owner.asag is not None:
             return self._asag(data, options)
         if not owner.active(options):
@@ -1613,18 +1665,12 @@ class _PostInput:
                      compensation=compensation, ramps=ramps,
                      unmeasured_execution=_unmeasured_execution(owner, routes, execution, plan_now),
                      token_weight=token_weight, token_weights=token_weights)
-        if sigma is None and plan.token_active and (owner._token.diagnostics or owner._token.provenance != "off"):
-            # Token diagnostics and provenance report each evaluation with its sigma (one read per
-            # evaluation; opt-in only).
+        if sigma is None and plan.token_active and owner._token.diagnostics:
+            # Token diagnostics report each evaluation with its sigma (the evaluation's snapshot;
+            # diagnostics only).
             sigmas = options.get("sigmas")
             if torch.is_tensor(sigmas) and sigmas.numel() >= 1:
-                sigma = float(ops.sigma_values(sigmas)[0])
-        if plan.token_active and owner._token.provenance != "off" and not stats.provenance:
-            # Opt-in experimental provenance: one host read of the pass's sigma grid.
-            knots = options.get("sample_sigmas")
-            stats.provenance = {"image_tokens": int(img.shape[1]), "text_tokens": int(txt.shape[1]),
-                                "batch": int(img.shape[0]),
-                                "sample_sigmas": ops.sigma_values(knots) if torch.is_tensor(knots) else None}
+                sigma = float(evaluation_sigmas(options)[0])
         stats.evaluations.append((sigma, float(weight)) + tuple(float(m) for m in ramps) + (float(compensation),))
         if plan.compensation:
             stats.note_compensation(int(img.shape[1]), compensation)
@@ -2760,6 +2806,7 @@ def install(model_options: dict, model_patcher, settings: NAGSettings, negative,
     """
     if not isinstance(settings, NAGSettings):
         raise TypeError("settings must be NAGSettings")
+    shared = settings
     settings = role_settings(settings, stage)
     if settings is None or settings.identity:
         return None
@@ -2789,6 +2836,10 @@ def install(model_options: dict, model_patcher, settings: NAGSettings, negative,
         context = extract_negative_context(negative, inner)
         _check_transformer_options(model_options, registered, model_patcher)
         owner = Krea2NAG(settings, context, inner, stage, stage_role=stage_role)
+    mode = provenance_mode(shared)
+    object.__setattr__(owner, "_provenance", mode)
+    object.__setattr__(owner, "_patch_identity",
+                       model_patch_identity(model_patcher, model_options) if mode != "off" else None)
     trans = model_options.setdefault("transformer_options", {})
     patches = dict(trans.get("patches", {}) or {})
     patches["post_input"] = [owner.post_input]
@@ -2934,35 +2985,128 @@ def implementation_identity() -> dict:
     return _IDENTITY
 
 
-def provenance_record(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] = None,
-                      context: Optional[dict] = None) -> Optional[dict]:
-    """The experimental provenance of one guided pass (None unless token guidance provenance is on)."""
-    token = getattr(owner, "_token", None)
-    if token is None or token.provenance == "off":
-        return None
+def provenance_mode(settings) -> str:
+    """Provenance mode requested by the (shared, pre-stage) settings of an invocation: off, log or log_and_file."""
+    asag = getattr(settings, "asag", None)
+    token = getattr(asag, "token_guidance", None) if asag is not None else None
+    return "off" if token is None else token.provenance
+
+
+def _callable_name(value) -> str:
+    target = getattr(value, "__func__", value)
+    cls = target if isinstance(target, type) else type(target)
+    if callable(target) and hasattr(target, "__qualname__"):
+        return f"{getattr(target, '__module__', '?')}.{target.__qualname__}"
+    return f"{getattr(cls, '__module__', '?')}.{cls.__qualname__}"
+
+
+def _patch_descriptor(value, depth: int = 0):
+    """Shape-level description of one weight patch (no tensor contents are read)."""
+    if torch.is_tensor(value):
+        return ["tensor", list(value.shape), str(value.dtype)]
+    if depth >= 3:
+        return type(value).__name__
+    weights = getattr(value, "weights", None)
+    if weights is not None and not torch.is_tensor(value):
+        return [type(value).__name__, _patch_descriptor(weights, depth + 1)]
+    if isinstance(value, (list, tuple)):
+        return [_patch_descriptor(v, depth + 1) for v in value]
+    if isinstance(value, (int, float, str, bool)) or value is None:
+        return value
+    return type(value).__name__
+
+
+def model_patch_identity(model_patcher, model_options: dict) -> dict:
+    """Identity of the model patches and wrappers active at installation (opt-in provenance).
+
+    Weight patches (LoRA, DoRA and other adapters) are described by patched key, strengths and
+    tensor shapes, digested with SHA-256; tensor contents are not hashed. Model wrappers and
+    transformer patches (ModeExplorer, ReDiverse, Spectrum and others) are identified by the
+    qualified names of their callables; their own configuration is not inferred.
+    """
+    import hashlib
+    import json as _json
+    out = {}
+    patches = getattr(model_patcher, "patches", None)
+    if isinstance(patches, dict):
+        entries = []
+        strengths = set()
+        for key in sorted(patches, key=str):
+            for item in patches[key]:
+                fields = list(item) if isinstance(item, (list, tuple)) else [item]
+                strength_patch = fields[0] if fields and isinstance(fields[0], (int, float)) else None
+                strength_model = fields[2] if len(fields) > 2 and isinstance(fields[2], (int, float)) else None
+                strengths.add((strength_patch, strength_model))
+                entries.append([str(key), strength_patch, strength_model,
+                                _patch_descriptor(fields[1] if len(fields) > 1 else None)])
+        out["weight_patches"] = {
+            "patched_keys": len(patches), "patch_entries": len(entries),
+            "strengths": sorted([list(v) for v in strengths], key=str),
+            "shape_sha256": hashlib.sha256(_json.dumps(entries, default=str).encode()).hexdigest(),
+            "contents": "not_hashed"}
+    else:
+        out["weight_patches"] = "unavailable(model has no patch table)"
+    uuid = getattr(model_patcher, "patches_uuid", None)
+    out["patches_uuid"] = None if uuid is None else str(uuid)
+    wrappers = getattr(model_patcher, "wrappers", None)
+    if isinstance(wrappers, dict):
+        out["model_wrappers"] = {str(kind): {str(key): [_callable_name(f) for f in funcs]
+                                             for key, funcs in (by_key or {}).items()}
+                                 for kind, by_key in wrappers.items() if by_key}
+    callbacks = getattr(model_patcher, "callbacks", None)
+    if isinstance(callbacks, dict):
+        out["model_callbacks"] = {str(kind): {str(key): [_callable_name(f) for f in funcs]
+                                              for key, funcs in (by_key or {}).items()}
+                                  for kind, by_key in callbacks.items() if by_key}
+    trans = (model_options or {}).get("transformer_options", {}) or {}
+    out["transformer_patches"] = {str(name): [_callable_name(f) for f in funcs]
+                                  for name, funcs in (trans.get("patches", {}) or {}).items()}
+    out["transformer_patches_replace"] = {str(name): sorted(str(k) for k in (table or {}))
+                                          for name, table in (trans.get("patches_replace", {}) or {}).items()}
+    out["transformer_option_keys"] = sorted(str(k) for k in trans)
+    for name in ("model_function_wrapper", "sampler_cfg_function", "sampler_post_cfg_function"):
+        value = (model_options or {}).get(name)
+        if value:
+            out[name] = ([_callable_name(f) for f in value] if isinstance(value, (list, tuple))
+                         else _callable_name(value))
+    return out
+
+
+def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dict:
+    """The executed configuration of one installed pass (generation provenance)."""
     s = owner.stats if stats is None else stats
-    meta = token.metadata
+    token = getattr(owner, "_token", None)
     groups = []
-    for (name, rows, gain), schedule in zip(token.active_groups, token.active_schedules):
-        groups.append({"name": name, "gain": gain, "rows": list(rows), "stage_scope": schedule.stage_scope,
-                       "sigma_start": schedule.sigma_start, "sigma_end": schedule.sigma_end,
-                       "schedule": schedule.schedule, "blocks": schedule.blocks})
+    if token is not None:
+        for (name, rows, gain), schedule in zip(token.active_groups, token.active_schedules):
+            groups.append({"name": name, "gain": gain, "rows": list(rows), "stage_scope": schedule.stage_scope,
+                           "sigma_start": schedule.sigma_start, "sigma_end": schedule.sigma_end,
+                           "schedule": schedule.schedule, "blocks": schedule.blocks})
+    slots = [] if token is None else [{"sigma_start": sc.sigma_start, "sigma_end": sc.sigma_end,
+                                        "schedule": sc.schedule} for sc in token.slot_schedules]
+    pass_info = dict(s.provenance)
     return {
-        "record": "krea2_semantic_provenance", "version": 1, "label": label,
-        "implementation": implementation_identity(),
-        "context": dict(context or {}),
-        "stage_role": owner.stage_role, "plan_stage": owner.stage, "blocks": owner.blocks,
-        "prompt": meta.prompt or None, "annotated_prompt": meta.annotated_prompt or None,
-        "targets": meta.describe(),
-        "token_guidance": {"configuration": token.describe(), "mode": token.mode,
-                           "mass_policy": token.mass_policy, "consolidation": token.consolidation,
-                           "active_groups": groups},
+        "stage_role": owner.stage_role, "plan_stage": owner.stage, "blocks": owner.blocks, "installed": True,
         "asag": owner.asag.describe() if owner.asag is not None else None,
-        "sigma_window": [owner.settings.sigma_end, owner.settings.sigma_start],
-        "pass": dict(s.provenance),
-        "evaluations": [{"sigma": e[0], "asag_weight": e[1]} for e in s.evaluations],
+        "asag_sigma_window": [owner.settings.sigma_end, owner.settings.sigma_start],
+        "token_guidance": None if token is None else {
+            "mode": token.mode, "mass_policy": token.mass_policy, "consolidation": token.consolidation,
+            "active_groups": groups, "schedule_slots": slots,
+            "group_of_slot": [list(n for (n, _, _), k in zip(token.active_groups, token.slot_of) if k == i)
+                              for i in range(token.slots)]},
+        "image_tokens": pass_info.get("image_tokens"), "text_tokens": pass_info.get("text_tokens"),
+        "batch": pass_info.get("batch"),
+        "sample_sigmas": pass_info.get("sample_sigmas", "unavailable(no model evaluation)"),
+        # Every native forward of the pass: its sigma and the token schedule-slot weights in effect.
+        "evaluations": [{"sigma": sigma, "token_slot_weights": list(weights)}
+                        for sigma, weights in s.provenance_evaluations],
+        "guided_evaluations": [{"sigma": e[0], "asag_weight": e[1]} for e in s.evaluations],
         "executions": list(s.executions), "attention_routes": list(s.routes),
-        "counts": {"forwards": s.forwards, "active_forwards": s.active_forwards,
+        "model_patches": getattr(owner, "_patch_identity", None),
+        "counts": {"requests": s.requests, "forwards": s.forwards,
+                   # Requests answered without a native forward (a forecaster such as Spectrum).
+                   "forecast_requests": max(0, s.requests - s.forwards),
+                   "active_forwards": s.active_forwards, "inert_forwards": s.inert_forwards,
                    "token_guided_calls": s.token_guided_calls, "token_partition_calls": s.token_partition_calls,
                    "token_execution_partitions": s.token_execution_partitions,
                    "token_query_spans": s.token_query_spans, "token_kernel_calls": s.token_kernel_calls,
@@ -2970,16 +3114,54 @@ def provenance_record(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] =
     }
 
 
-def report_provenance(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] = None,
-                      context: Optional[dict] = None) -> Optional[dict]:
-    """Log (and with provenance=log_and_file write) one pass's provenance record; None when it is off."""
+def generation_provenance(request, context: Optional[dict] = None) -> Optional[dict]:
+    """One generation's provenance manifest (None unless requested): shared configuration plus one
+    record per pass, guided or not, under one run id."""
+    settings = getattr(request, "settings", None)
+    if settings is None or provenance_mode(settings) == "off":
+        return None
+    import uuid
+    asag = settings.asag
+    token = asag.token_guidance
+    meta = token.metadata
+    references = {}
+    for name in ("reference", "concept"):
+        tensor = getattr(asag, name, None)
+        references[name] = None if tensor is None else semantic.fingerprint(tensor)
+    # Passes in execution order: installed owners, with each uninstalled guider at its position.
+    skipped = {}
+    for position, stage in getattr(request, "skipped", ()):
+        skipped.setdefault(position, []).append(stage)
+    stages = []
+    for index in range(len(request.owners) + 1):
+        for stage in skipped.get(index, ()):
+            stages.append({"stage_role": stage, "installed": False,
+                           "reason": "outside every stage scope, or every operator is an identity in this pass",
+                           "sample_sigmas": "unavailable(no guidance owner installed in this pass)"})
+        if index < len(request.owners):
+            stages.append(stage_provenance(request.owners[index]))
+    return {
+        "record": "krea2_generation_provenance", "version": 2, "run_id": uuid.uuid4().hex,
+        "implementation": implementation_identity(),
+        "context": dict(context or {}),
+        "prompt": meta.prompt or None, "annotated_prompt": meta.annotated_prompt or None,
+        "targets": meta.describe(),
+        "requested": {"settings": settings.describe(), "token_guidance": token.describe(),
+                      "asag": asag.describe()},
+        "reference_fingerprints": references,
+        "stages": stages,
+    }
+
+
+def report_generation_provenance(request, context: Optional[dict] = None) -> Optional[dict]:
+    """Log (and with provenance=log_and_file write) the generation provenance manifest; None when off."""
     import json as _json
-    record = provenance_record(owner, label, stats, context)
+    record = generation_provenance(request, context)
     if record is None:
         return None
     text = _json.dumps(record, sort_keys=True, default=str)
-    _LOGGER.info("Krea 2 semantic provenance %s: %s", label, text)
-    if owner._token.provenance == "log_and_file":
+    _LOGGER.info("Krea 2 generation provenance %s: %s", record["run_id"][:8], text)
+    if provenance_mode(request.settings) == "log_and_file":
         import os
         import time
         try:
@@ -2988,7 +3170,7 @@ def report_provenance(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] =
         except Exception:  # noqa: BLE001 - outside ComfyUI
             base = os.getcwd()
         directory = os.path.join(base, "krea2_semantic_provenance")
-        name = "%s-%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), label, owner._run_id[:8])
+        name = "%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), record["run_id"][:12])
         path = os.path.join(directory, name)
         temporary = path + ".tmp"
         try:
@@ -2998,14 +3180,14 @@ def report_provenance(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] =
             os.replace(temporary, path)
         except OSError as error:
             # The record is already in the log; a failed file write must not abort the generation.
-            _LOGGER.error("Krea 2 semantic provenance %s could not be written to %s: %s", label, path, error)
+            _LOGGER.error("Krea 2 generation provenance could not be written to %s: %s", path, error)
             try:
                 os.remove(temporary)
             except OSError:
                 pass
         else:
             record["path"] = path
-            _LOGGER.info("Krea 2 semantic provenance %s written to %s", label, path)
+            _LOGGER.info("Krea 2 generation provenance written to %s", path)
     return record
 
 

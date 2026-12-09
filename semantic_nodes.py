@@ -70,25 +70,27 @@ class Krea2SemanticTextEncode:
 
 def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=True, occurrences="all",
                     counterfactual="none", replacement="", counterfactual_groups="", inline_weights=False,
-                    label="Krea 2 Semantic Text Encode"):
+                    label="Krea 2 Semantic Text Encode", neutral_metadata=False):
     """``(conditioning, counterfactual or None, targets_json, clean prompt)`` of one prompt.
 
     The single implementation behind both encode nodes. With ``inline_weights`` the inline annotations
     are parsed from the received text, removed, and the clean prompt is encoded exactly as
     ``CLIPTextEncode`` encodes it; annotations resolve to their own character spans and explicit
     ``targets`` are matched in the clean prompt. Without targets or annotations the conditioning is
-    the plain encoding of the (clean) prompt.
+    the plain encoding of the (clean) prompt; with ``neutral_metadata`` it then carries group-less
+    metadata (the weighted encoder's marker of an intentionally unweighted prompt).
     """
     if clip is None:
         raise RuntimeError(f"{label}: the CLIP input is invalid (no text encoder loaded)")
     inline = None
+    annotated = ""
     try:
+        groups = semantic.parse_targets(targets)
         if inline_weights:
-            inline = semantic.parse_inline(text)
-            text = inline.clean
+            inline = semantic.parse_inline(text, reserved=[g.name for g in groups])
+            text, annotated = inline.clean, inline.annotated
             if not inline.annotations:
                 inline = None
-        groups = semantic.parse_targets(targets)
     except semantic.SemanticUnsupported as exc:
         raise ValueError(f"{label}: {exc}") from None
     tokens = clip.tokenize(text)
@@ -96,6 +98,13 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
     if not groups and inline is None:
         if counterfactual != "none":
             raise ValueError(f"{label}: counterfactual editing needs targets")
+        if neutral_metadata:
+            try:
+                conditioning, _ = semantic.attach(
+                    conditioning, semantic.empty_metadata(clip.tokenizer, tokens, text, annotated))
+            except semantic.SemanticUnsupported as exc:
+                raise ValueError(f"{label}: {exc}") from None
+            logger.info("%s: the prompt has no weighted phrase; weighting is neutral", label)
         return (conditioning, None, json.dumps({"targets": [], "prompt": text}), text)
     try:
         metadata = semantic.resolve(clip.tokenizer, tokens, text, groups, case_sensitive=case_sensitive,
@@ -272,7 +281,7 @@ class Krea2TokenGuidance:
                                "L'_T both replace the native text partition (the selective rewrite). "
                                "preserve_text_mass: T' with the native L_T. mass_only: native T with L'_T "
                                "(control: the text-mass change alone)."}),
-                "consolidation": (list(semantic.CONSOLIDATIONS), {"default": "exact_equal_gain",
+                "consolidation": (list(semantic.CONSOLIDATIONS), {"default": "off",
                     "tooltip": "exact_equal_gain: groups whose effective gain is equal at a block share one "
                                "attention partition over the union of their keys (the same operator, fewer "
                                "launches; equal up to kernel rounding). off: one partition per group."}),
@@ -292,13 +301,24 @@ class Krea2TokenGuidance:
               execution, projection=False, orthogonal_retention=1.0, parallel_retention=1.0,
               expansive_retention=1.0, contractive_retention=1.0,
               partition_chunk_mb=semantic.PARTITION_CHUNK_MB, group_overrides="", mass_policy="coupled",
-              consolidation="exact_equal_gain", provenance="off", asag=None):
+              consolidation="off", provenance="off", asag=None):
         if not enabled:
             return (asag,)
         if asag is not None and (not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None):
             raise ValueError("Krea 2 Token Guidance: the asag input must come from Krea 2 ASAG Settings")
+        # Stored preferences of controls the selected operator cannot use are kept on the node but are
+        # inactive: they do not reach the configuration (and apply again when the mode uses them).
+        inactive = []
+        if projection and not (mode == "independent_residual" and budget == "independent"):
+            inactive.append("projection=true (needs mode=independent_residual and budget=independent)")
+            projection = False
+        if mass_policy != "coupled" and mode != "selective_log_odds":
+            inactive.append(f"mass_policy={mass_policy} (needs mode=selective_log_odds)")
+            mass_policy = "coupled"
+        if inactive:
+            logger.info("Krea 2 token guidance: inactive for mode=%s: %s", mode, "; ".join(inactive))
         metadata = semantic.metadata_of(semantic_conditioning)
-        if metadata is None:
+        if metadata is None or not metadata.groups:
             raise ValueError("Krea 2 Token Guidance: semantic_conditioning carries no targets; connect the "
                              "conditioning output of Krea 2 Semantic Text Encode with at least one target group")
         try:
@@ -345,7 +365,8 @@ class Krea2WeightedPromptEncode:
 
     def encode(self, clip, text, targets=""):
         conditioning, _, report, clean = encode_semantic(clip, text, targets, inline_weights=True,
-                                                         label="Krea 2 Weighted Prompt Encode")
+                                                         label="Krea 2 Weighted Prompt Encode",
+                                                         neutral_metadata=True)
         return (conditioning, clean, report)
 
 
@@ -381,24 +402,49 @@ class Krea2PromptWeighting:
             "optional": {
                 "asag": (ASAG_TYPE, {"tooltip": "Krea 2 ASAG Settings. Without it the weights run alone "
                                                 "(partitioned_int8 execution)."}),
+                "consolidation": (list(semantic.CONSOLIDATIONS), {"default": "exact_equal_gain", "advanced": True,
+                    "tooltip": "exact_equal_gain: groups with exactly equal effective gains share one attention "
+                               "partition (same operator, fewer launches; equal to off up to rounding). off: one "
+                               "partition per group (the earlier execution, and per-group diagnostics)."}),
             },
         }
 
     def apply(self, semantic_conditioning, enabled, stage_scope, group_overrides, mass_policy, diagnostics,
-              provenance, asag=None):
+              provenance, asag=None, consolidation="exact_equal_gain"):
         if not enabled:
             return (asag,)
         if asag is not None and (not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None):
             raise ValueError("Krea 2 Prompt Weighting: the asag input must come from Krea 2 ASAG Settings")
-        metadata = semantic.metadata_of(semantic_conditioning)
+        try:
+            metadata = semantic.metadata_of(semantic_conditioning)
+        except semantic.SemanticUnsupported as exc:
+            raise ValueError(f"Krea 2 Prompt Weighting: {exc}") from None
         if metadata is None:
-            raise ValueError("Krea 2 Prompt Weighting: semantic_conditioning carries no weighted groups; connect "
-                             "the conditioning output of Krea 2 Weighted Prompt Encode with at least one "
-                             "'(phrase:gain)' annotation")
+            raise ValueError("Krea 2 Prompt Weighting: semantic_conditioning does not come from Krea 2 Weighted "
+                             "Prompt Encode (or Semantic Text Encode with targets or inline weights); connect its "
+                             "conditioning output")
+        if not metadata.groups:
+            # The weighted encoder's output for a prompt without weighted phrases: neutral. Overrides
+            # cannot name any group, so non-empty ones are a configuration error.
+            try:
+                gains, overrides = semantic.parse_group_overrides(str(group_overrides))
+            except semantic.SemanticUnsupported as exc:
+                raise ValueError(f"Krea 2 Prompt Weighting: {exc}") from None
+            if gains or overrides:
+                raise ValueError("Krea 2 Prompt Weighting: group_overrides name groups, but the prompt has no "
+                                 "weighted phrase")
+            logger.info("Krea 2 prompt weighting: the prompt has no weighted phrase; the asag input is used "
+                        "unchanged")
+            return (asag,)
         try:
             token = build_token_guidance(metadata, mode="selective_log_odds", gain=1.0,
                                          group_overrides=group_overrides, stage_scope=stage_scope,
-                                         mass_policy=mass_policy, diagnostics=diagnostics, provenance=provenance)
+                                         mass_policy=mass_policy, diagnostics=diagnostics, provenance=provenance,
+                                         consolidation=consolidation)
+            if token.identity:
+                logger.info("Krea 2 prompt weighting: every weighted group has gain 1; the asag input is used "
+                            "unchanged")
+                return (asag,)
             settings = _make_settings(token, asag, "partitioned_int8")
         except (semantic.SemanticUnsupported, krea2_asag.ASAGUnsupported) as exc:
             raise ValueError(f"Krea 2 Prompt Weighting: {exc}") from None

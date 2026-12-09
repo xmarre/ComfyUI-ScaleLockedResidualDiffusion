@@ -1,5 +1,8 @@
-// Krea 2 Token Guidance / Prompt Weighting: grey out controls that have no effect for the chosen mode.
-// Display only: values are never changed, and the backend validation stays authoritative.
+// Krea 2 Token Guidance: grey out controls that have no effect for the chosen mode.
+// Display only: stored values are never changed. The node treats the stored value of an inactive
+// control (projection outside independent_residual with an independent budget, a non-coupled
+// mass_policy outside selective_log_odds) as inactive, logs it, and applies it again when the mode
+// makes the control active. Backend validation stays authoritative for active controls.
 import { app } from "../../scripts/app.js";
 
 const RESIDUAL_ONLY = ["normalization", "correction_limit", "budget", "mass_basis", "projection"];

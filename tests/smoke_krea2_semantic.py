@@ -365,7 +365,7 @@ def checks(torch, model, package, package_name):
     try:
         ops_.token_step = lambda *_: 4
         whole = token_settings(base_asag, mode="independent_residual", gain=1.5, correction_limit=0.05,
-                               partition_chunk_mb=0)
+                               partition_chunk_mb=0, consolidation="exact_equal_gain")
         whole_out, (_, whole_stats) = run(whole)
         sem.TokenGuidanceConfig.partition_queries = lambda self, per_query, step, total: step
         streamed_out, (_, streamed_stats) = run(whole)
@@ -519,7 +519,7 @@ def checks(torch, model, package, package_name):
     return summary
 
 
-def sampler_checks(torch, model, package, package_name):
+def sampler_checks(torch, model, package, package_name, spectrum=None):
     """Token stage scope through the Scale-Locked sampler (trajectory_auto, auto_two_passes)."""
     node = package.NODE_CLASS_MAPPINGS["Krea2TurboFlowAlignedRegenerate"]()
     token_node = package.NODE_CLASS_MAPPINGS["Krea2TokenGuidance"]()
@@ -538,7 +538,7 @@ def sampler_checks(torch, model, package, package_name):
 
     def capture(request, context=None):
         requests.append(request)
-        return original(request)
+        return original(request, context)
 
     nodes_module._report_krea2_nag = capture
     out = {}
@@ -558,6 +558,8 @@ def sampler_checks(torch, model, package, package_name):
             else:
                 assert "planner" in roles and len(roles) >= 2, roles
             out[scope] = roles
+        out["prompt_weighting"] = weighting_sampler_checks(torch, model, package, nodes_module, clip, requests,
+                                                           spectrum)
         # A different positive is rejected before sampling.
         other, _, _ = encode.encode(clip, "photo of ohwx_person woman, blue hair", "id: ohwx_person", True, True,
                                     "all", "none", "")
@@ -573,6 +575,143 @@ def sampler_checks(torch, model, package, package_name):
             raise AssertionError("the sampler accepted a positive other than the semantic conditioning")
     finally:
         nodes_module._report_krea2_nag = original
+    return out
+
+
+def spectrum_checks(spectrum, model, sample, weighting, cond, asag_in):
+    """Multi-slot token regimes through Spectrum forecasting (planner-only weighting)."""
+    selected = spectrum.apply().apply(model, preset="turbo")[0]
+
+    def planner_report(overrides):
+        settings = weighting.apply(cond, True, "planner_only", overrides, "coupled", False, "off", asag=asag_in)[0]
+        reports = []
+        token = spectrum.reports.set(reports)
+        try:
+            sample(settings, selected=selected, steps=12)
+        finally:
+            spectrum.reports.reset(token)
+        planner = reports[0]
+        assert planner["fallback"] is None and planner["nag"]["qualified"], planner
+        return planner["nag"]
+
+    out = {}
+    # Every group over the full window with a constant schedule: one regime, forecasts are allowed.
+    out["constant"] = constant = planner_report("")
+    assert constant["nag_forecast"] > 0, constant
+    # Two windows (hair from sigma 0.8): piecewise-constant regimes ("token", 1, 0) then ("token", 1, 1).
+    out["two_windows"] = two = planner_report("hair: sigma_start=0.8 sigma_end=0")
+    # The forecaster resets its history where hair's slot weight changes (no forecast crosses it).
+    assert two["regime_resets"] > constant["regime_resets"], (two, constant)
+    # One slot with a sigma-varying schedule: the regime changes at every evaluation, so nothing is forecast.
+    out["varying_slot"] = varying = planner_report("hair: schedule=linear_decay")
+    assert varying["nag_forecast"] == 0, varying
+    return out
+
+
+def weighting_sampler_checks(torch, model, package, nodes_module, clip, requests, spectrum=None):
+    """Prompt Weighting through the Scale-Locked sampler: several independent group windows with the planner
+    as the only guided stage (token-only and with ASAG restricted to the planner), the neutral paths, and the
+    generation provenance manifest."""
+    nag = nodes_module.krea2_nag
+    weighted = package.NODE_CLASS_MAPPINGS["Krea2WeightedPromptEncode"]()
+    weighting = package.NODE_CLASS_MAPPINGS["Krea2PromptWeighting"]()
+    settings_node = package.NODE_CLASS_MAPPINGS["Krea2ASAGSettings"]()
+    defaults = {name: spec[1]["default"] for name, spec in settings_node.INPUT_TYPES()["required"].items()}
+    planner_asag = settings_node.build(**dict(defaults, preset="advanced", strength=1.5,
+                                              reference_mode="zero_conditioning", execution="partitioned",
+                                              stage_scope="planner_only"))[0]
+    # Token-only: an identity ASAG input (strength 0) with exact partitions (partitioned_int8, the default
+    # without an asag input, needs CUDA). The preflight then sees token guidance as the only operator.
+    token_only = settings_node.build(**dict(defaults, preset="advanced", strength=0.0,
+                                            reference_mode="zero_conditioning", execution="partitioned",
+                                            stage_scope="all"))[0]
+    assert token_only.asag.identity
+    cond, _, _ = weighted.encode(clip, "photo of (ohwx_person:2@id) woman, (red hair:1.5@hair)")
+    negative = [[torch.zeros_like(cond[0][0]), {}]]
+    # Two schedule slots: id over the full window, hair over [0, 0.8].
+    overrides = "hair: sigma_start=0.8 sigma_end=0"
+
+    def sample(settings, positive=cond, selected=model, steps=6):
+        requests.clear()
+        with torch.inference_mode():
+            return nodes_module.Krea2TurboFlowAlignedRegenerate().sample(
+                selected, positive, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01, 0.0, 0.0, steps=steps,
+                regeneration_mode="trajectory_auto", stage_planning="auto_two_passes", composition_lock_sigma=0.4,
+                asag=settings)[0]["samples"]
+
+    records = []
+    original_report = nag.report_generation_provenance
+
+    def capture_manifest(request, context=None):
+        record = original_report(request, context)
+        records.append(record)
+        return record
+
+    nag.report_generation_provenance = capture_manifest
+    out = {}
+    try:
+        for label, asag_in in (("token_only", token_only), ("planner_asag", planner_asag)):
+            settings = weighting.apply(cond, True, "planner_only", overrides, "coupled", False, "log", asag=asag_in)[0]
+            assert settings.asag.token_guidance.slots == 2
+            records.clear()
+            sample(settings)
+            roles = {o.stage_role: o.stats.token_guided_calls for o in requests[-1].owners}
+            assert roles.get("planner", 0) > 0 and set(roles) == {"planner"}, roles
+            # Generation manifest: every pass, guided or not, under one run id.
+            (manifest,) = records
+            stages = manifest["stages"]
+            assert [st["installed"] for st in stages][0] is True and stages[0]["stage_role"] == "planner"
+            assert any(not st["installed"] for st in stages), stages      # refinement passes ran unguided
+            planner = stages[0]
+            weights = {tuple(e["token_slot_weights"]) for e in planner["evaluations"]}
+            assert (1.0, 0.0) in weights and (1.0, 1.0) in weights, weights   # hair starts below sigma 0.8
+            assert planner["token_guidance"]["group_of_slot"] == [["id"], ["hair"]]
+            assert isinstance(planner["sample_sigmas"], list) and planner["counts"]["forwards"] > 0
+            assert manifest["context"]["samplers"]["planner"] and manifest["context"]["seed"] == 42
+            assert manifest["reference_fingerprints"] == {"reference": None, "concept": None}
+            assert "weight_patches" in planner["model_patches"]
+            out[label] = {"roles": roles, "stages": [(st["stage_role"], st["installed"]) for st in stages]}
+        # Neutral paths: no weighted phrase, or every gain 1 -> the asag input unchanged (bitwise).
+        plain, _, _ = weighted.encode(clip, "photo of ohwx_person woman, red hair")
+        assert weighting.apply(plain, True, "planner_only", "", "coupled", False, "off")[0] is None
+        assert weighting.apply(plain, True, "planner_only", "", "coupled", False, "off",
+                               asag=planner_asag)[0] is planner_asag
+        ones, _, _ = weighted.encode(clip, "photo of (ohwx_person:1) woman, (red hair:1)")
+        assert weighting.apply(ones, True, "planner_only", "", "coupled", False, "off",
+                               asag=planner_asag)[0] is planner_asag
+        reference = sample(planner_asag, positive=plain)
+        neutral = weighting.apply(plain, True, "planner_only", "", "coupled", False, "off", asag=planner_asag)[0]
+        assert torch.equal(sample(neutral, positive=plain), reference)
+        for bad in ((plain, "hair: gain=2"), (clip.encode_from_tokens_scheduled(clip.tokenize("photo")), "")):
+            try:
+                weighting.apply(bad[0], True, "planner_only", bad[1], "coupled", False, "off")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Prompt Weighting accepted %r" % (bad[1] or "plain conditioning"))
+        # The research node keeps its stricter contract: an unweighted prompt is rejected there.
+        token_node = package.NODE_CLASS_MAPPINGS["Krea2TokenGuidance"]()
+        try:
+            token_node.apply(plain, **dict(_token_defaults(package), gain=1.2))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Token Guidance accepted conditioning without target groups")
+        out["neutral"] = "ok"
+        if spectrum is not None:
+            out["spectrum"] = spectrum_checks(spectrum, model, sample, weighting, cond, token_only)
+        # Stored preferences of controls the mode cannot use are inactive (kept on the node, not rejected).
+        tg_cond, _, _ = package.NODE_CLASS_MAPPINGS["Krea2SemanticTextEncode"]().encode(
+            clip, "photo of ohwx_person woman, red hair", "id: ohwx_person", True, True, "all", "none", "")
+        kept = token_node.apply(tg_cond, **dict(_token_defaults(package), mode="selective_log_odds", gain=1.2,
+                                                projection=True, execution="partitioned"))[0].asag.token_guidance
+        assert kept.projection is False and kept.mode == "selective_log_odds"
+        kept = token_node.apply(tg_cond, **dict(_token_defaults(package), mode="independent_residual", gain=1.2,
+                                                mass_policy="preserve_text_mass", execution="partitioned"))[0]
+        assert kept.asag.token_guidance.mass_policy == "coupled"
+        out["inactive_preferences"] = "ok"
+    finally:
+        nag.report_generation_provenance = original_report
     return out
 
 
@@ -601,7 +740,7 @@ def weighting_checks(torch, package, nag, sem, clip, token_settings, run, base_a
     inline_out, (_, inline_stats) = go(weights_cfg())
     explicit = package.NODE_CLASS_MAPPINGS["Krea2TokenGuidance"]().apply(
         cond, **dict(_token_defaults(package), mode="selective_log_odds", gain=1.0,
-                     group_gains="id=4, hair=2, eyes=2"), asag=base_asag)[0]
+                     group_gains="id=4, hair=2, eyes=2", consolidation="exact_equal_gain"), asag=base_asag)[0]
     explicit_out, _ = go(explicit)
     assert torch.equal(inline_out, explicit_out)
     # Equal-gain consolidation: hair and eyes (gain 2) share one partition; same operator up to rounding.
@@ -665,12 +804,15 @@ def weighting_checks(torch, package, nag, sem, clip, token_settings, run, base_a
     p_out, (_, p_stats) = go(staged, stage="planner")
     assert p_stats.token_partition_calls == 2 * p_stats.token_guided_calls
     out["schedules"] = "ok"
-    # Provenance: one record per guided pass, logged and (log_and_file) written atomically.
+    # Provenance: one generation manifest, logged and (log_and_file) written atomically.
     prov = weighting.apply(cond, True, "inherit", "hair: sigma_start=0.5 sigma_end=0", "coupled", False,
                            "log_and_file", asag=base_asag)[0]
     pv_out, (pv_owner, pv_stats) = go(prov)
     assert torch.equal(pv_out, w_out)   # provenance never changes the operator
-    record = nag.report_provenance(pv_owner, "smoke", pv_stats, context={"seed": 5})
+    object.__setattr__(pv_owner, "_stats", pv_stats)   # the run's scoped witnesses as the owner's own
+    from types import SimpleNamespace
+    request = SimpleNamespace(settings=prov, owners=[pv_owner], skipped=[(1, "final")])
+    record = nag.report_generation_provenance(request, {"seed": 5})
     import os
     try:
         on_disk = json.loads(open(record["path"], encoding="utf-8").read())
@@ -678,11 +820,16 @@ def weighting_checks(torch, package, nag, sem, clip, token_settings, run, base_a
         os.remove(record["path"])
     assert on_disk["prompt"] == clean and on_disk["annotated_prompt"] == meta.annotated_prompt
     assert on_disk["context"] == {"seed": 5}, on_disk["context"]
-    assert math.isclose(on_disk["pass"]["sample_sigmas"][0], 0.6, rel_tol=1e-6), on_disk["pass"]
-    assert [g["name"] for g in on_disk["token_guidance"]["active_groups"]] == ["id", "hair", "eyes"]
-    assert on_disk["token_guidance"]["active_groups"][1]["sigma_start"] == 0.5
+    stage = on_disk["stages"][0]
+    assert math.isclose(stage["sample_sigmas"][0], 0.6, rel_tol=1e-6), stage
+    assert [g["name"] for g in stage["token_guidance"]["active_groups"]] == ["id", "hair", "eyes"]
+    assert stage["token_guidance"]["active_groups"][1]["sigma_start"] == 0.5
+    assert [tuple(e["token_slot_weights"]) for e in stage["evaluations"]] == [(1.0, 0.0)]
+    assert on_disk["stages"][1] == {"stage_role": "final", "installed": False,
+                                    "reason": on_disk["stages"][1]["reason"],
+                                    "sample_sigmas": "unavailable(no guidance owner installed in this pass)"}
     assert len(on_disk["implementation"]["source_sha256"]) == 64
-    assert nag.report_provenance(w_owner, "smoke", w_stats) is None     # provenance off
+    assert nag.report_generation_provenance(SimpleNamespace(settings=windowed, owners=[w_owner], skipped=[])) is None
     out["provenance_keys"] = sorted(on_disk)
 
     # -- Frozen baseline fixture: the nine-group configuration, inline vs explicit, consolidated vs per group ----
@@ -694,7 +841,7 @@ def weighting_checks(torch, package, nag, sem, clip, token_settings, run, base_a
     gains = ", ".join(f"{k}={v:g}" for k, v in BASELINE_GAINS.items())
     explicit_settings = package.NODE_CLASS_MAPPINGS["Krea2TokenGuidance"]().apply(
         explicit_cond, **dict(_token_defaults(package), mode="selective_log_odds", gain=1.0, group_gains=gains,
-                              stage_scope="planner_only"), asag=base_asag)[0]
+                              stage_scope="planner_only", consolidation="exact_equal_gain"), asag=base_asag)[0]
     inline_settings = weighting.apply(b_cond, True, "planner_only", "", "coupled", False, "off", asag=base_asag)[0]
     e_out, (_, e_stats) = run(explicit_settings, positive=explicit_cond, stage="planner")
     i_out, (_, i_stats) = run(inline_settings, positive=b_cond, stage="planner")
@@ -767,10 +914,10 @@ def main():
     parser.add_argument("--comfy-root", type=Path, required=True)
     parser.add_argument("--spectrum-root", type=Path)
     args = parser.parse_args()
-    torch, comfy, base, model, package, package_name, _ = _shared().setup(args)
+    torch, comfy, base, model, package, package_name, spectrum = _shared().setup(args)
     result = {"tokenizer": tokenizer_checks(torch, package_name),
               "runtime": checks(torch, model, package, package_name),
-              "sampler": sampler_checks(torch, model, package, package_name),
+              "sampler": sampler_checks(torch, model, package, package_name, spectrum),
               "workflow": workflow_checks(package)}
     print(json.dumps({"case": "semantic", "summary": result}, default=str))
     print("krea2 semantic token guidance smoke: ok")

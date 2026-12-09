@@ -8,7 +8,7 @@ import math
 import sys
 import time
 import types
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import dataclasses
 from functools import wraps
 from typing import Any, Optional
@@ -689,6 +689,9 @@ class Krea2NAGRequest:
     # Latent (h, w) of this invocation's planner: the reference grid of ASAG
     # resolution compensation with resolution_reference=planner.
     planner_latent_hw: Optional[tuple] = None
+    # (number of installed owners before it, stage role) of each guider that got no installation
+    # (outside every scope, or identity operators): passes without guidance in the provenance.
+    skipped: list = field(default_factory=list)
 
 
 _NAG_REQUEST = contextvars.ContextVar("slrd_krea2_nag_request", default=None)
@@ -733,6 +736,7 @@ def _with_stage_nag(model, model_options: dict, negative, stage: str, positive=N
     if owner is None:
         _LOGGER.info("Krea 2 NAG: stage=%s is outside nag_stage_scope=%s or its effective operator is an "
                      "identity; native attention", stage, request.settings.stage_scope)
+        request.skipped.append((len(request.owners), stage))
         return model_options
     request.owners.append(owner)
     return options
