@@ -1118,7 +1118,8 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     # The asag socket occupies no widget slot; widgets added after it are appended, so every earlier
     # widget keeps its saved position.
     assert optional[optional.index("img2img_step_increment") + 1] == "asag"
-    assert optional[optional.index("asag") + 1:] == ["first_stage_source", "first_stage_blend"], optional
+    assert optional[optional.index("asag") + 1:] == ["first_stage_source", "first_stage_blend", "first_stage_steps",
+                                                       "first_stage_upscale", "first_stage_start_sigma"], optional
     widget_defaults = {name: spec[1]["default"] for name, spec in settings_node.INPUT_TYPES()["required"].items()}
     g = torch.Generator().manual_seed(11)
     pos_tensor = torch.randn(1, 3, 32, generator=g)

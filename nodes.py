@@ -679,7 +679,7 @@ class Krea2TurboFlowAlignedRegenerate:
                                "stochastic solver steps the per-interval increments and coefficients follow the "
                                "new intervals. The restart policy, including highres_min_step_fraction, still chooses "
                                "the restart sigma; this replaces only the interval count and knots below it. The "
-                               "first trajectory stage keeps the planner-aligned schedule. Requires "
+                               "first trajectory stage keeps the planner-aligned schedule (see first_stage_steps). Requires "
                                "coarse_lock_strength and mid_lock_strength of 0; an infeasible grid is rejected "
                                "before sampling where it can be known. Inactive in other regeneration modes and "
                                "without intermediate stages."}),
@@ -714,7 +714,8 @@ class Krea2TurboFlowAlignedRegenerate:
                                "release. trajectory (default): the clean state of the composition-locked planner "
                                "prefix; planner evaluations after the release do not reach the refinement. "
                                "completed_planner_*: the completed planner latent (blended by first_stage_blend), "
-                               "with the same first-stage release sigma, schedule and evaluation count. Later "
+                               "with the same first-stage release sigma, schedule and evaluation count (first_stage_steps and "
+                               "first_stage_start_sigma change those explicitly). Later "
                                "stages restart from the changed stage output; under trajectory_auto their restart "
                                "sigmas and step counts can change too (regeneration_mode trajectory keeps them "
                                "fixed). coupled_noise keeps the trajectory's planner-lifted noise (isolates the "
@@ -726,6 +727,34 @@ class Krea2TurboFlowAlignedRegenerate:
                 "first_stage_blend": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05,
                     "tooltip": "completed_planner_* only: C_release + blend * (C_completed - C_release) in the clean "
                                "latent space; 1 is the completed planner, 0 the trajectory source."}),
+                "first_stage_steps": ("INT", {"default": 0, "min": 0, "max": 64,
+                    "tooltip": "Experimental. 0 (default): the first trajectory stage integrates the planner "
+                               "schedule's suffix after the composition-lock release, exactly as before. N > 0: it "
+                               "takes N intervals from the same start sigma to 0, uniform in flow time (the simple "
+                               "scheduler's spacing), without raising the start noise. The planner, the clean source, "
+                               "the noise and the start sigma are unchanged; the first stage makes N model "
+                               "evaluations. Later stages restart from the changed output; under trajectory_auto "
+                               "their restart sigmas and step counts can change, still bounded by the planner "
+                               "release sigma. Needs a trajectory mode with an intermediate stage, the Euler "
+                               "first-stage sampler and zero coarse/mid lock strengths; an infeasible grid is "
+                               "rejected before sampling."}),
+                "first_stage_upscale": (["interpolate", "configured"], {"default": "interpolate",
+                    "tooltip": "Experimental; completed_planner_* only. Enlargement of the completed planner to the "
+                               "first stage's grid. interpolate (default): bilinear interpolation, exactly as "
+                               "before. configured: latent_upscale_method (the enlargement the later stages use, "
+                               "for example a learned latent upscaler), run once. With first_stage_blend 1 the "
+                               "enlarged latent is the clean source; at 0 nothing is enlarged; in between the "
+                               "learned and trajectory sources are blended (their geometry and fine detail can "
+                               "differ). Inactive with the trajectory source or an interpolate "
+                               "latent_upscale_method."}),
+                "first_stage_start_sigma": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.999, "step": 0.001,
+                    "tooltip": "Experimental. 0 (default): the first trajectory stage starts at the "
+                               "composition-lock release sigma. A value in (0, 1): a completed-planner first stage "
+                               "noises its clean source to this sigma instead (higher re-noises more; lower "
+                               "preserves more of the source). Needs a completed_planner_* first_stage_source, "
+                               "first_stage_blend 1 and first_stage_steps > 0. It changes only the first stage's "
+                               "noise level and grid: the composition lock, the planner, and the bound on later "
+                               "adaptive restart sigmas (the release sigma) are unchanged."}),
             },
         }
 
@@ -787,6 +816,9 @@ class Krea2TurboFlowAlignedRegenerate:
         asag=None,
         first_stage_source="trajectory",
         first_stage_blend=1.0,
+        first_stage_steps=0,
+        first_stage_upscale="interpolate",
+        first_stage_start_sigma=0.0,
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
@@ -887,6 +919,14 @@ class Krea2TurboFlowAlignedRegenerate:
             raise ValueError("img2img_step_increment must be an integer between 0 and 64")
         if type(stage_profiling) is not bool:
             raise ValueError("stage_profiling must be a boolean")
+        if (isinstance(first_stage_steps, bool) or not isinstance(first_stage_steps, int)
+                or not 0 <= first_stage_steps <= 64):
+            raise ValueError("first_stage_steps must be an integer between 0 and 64")
+        if first_stage_upscale not in ("interpolate", "configured"):
+            raise ValueError(f"first_stage_upscale must be interpolate or configured, not {first_stage_upscale!r}")
+        first_stage_start_sigma = float(first_stage_start_sigma)
+        if not math.isfinite(first_stage_start_sigma) or not 0.0 <= first_stage_start_sigma < 1.0:
+            raise ValueError("first_stage_start_sigma must be 0 (inherit) or lie in (0, 1)")
         if restart_noise not in ("coupled", "independent"):
             raise ValueError(f"restart_noise must be coupled or independent, not {restart_noise!r}")
         inherit_highres = highres_sampler_name == "same_as_planner"
@@ -1148,6 +1188,9 @@ class Krea2TurboFlowAlignedRegenerate:
                 # Omitted at the default: the established call is unchanged.
                 **({"first_stage_source": first_stage_source, "first_stage_blend": float(first_stage_blend)}
                    if first_stage_source != "trajectory" else {}),
+                **({"first_stage_steps": first_stage_steps} if first_stage_steps else {}),
+                **({"first_stage_upscale": first_stage_upscale} if first_stage_upscale != "interpolate" else {}),
+                **({"first_stage_start_sigma": first_stage_start_sigma} if first_stage_start_sigma else {}),
             )
         _report_krea2_nag(nag_request)
         output, denoised_output = result.output, result.denoised_output

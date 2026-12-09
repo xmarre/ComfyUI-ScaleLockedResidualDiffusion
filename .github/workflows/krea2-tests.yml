@@ -43,6 +43,8 @@ on:
       - "tests/smoke_krea2_highres_sampler.py"
       - "tests/smoke_krea2_restart_noise.py"
       - "tests/smoke_krea2_sa_handoff.py"
+      - "tests/smoke_krea2_asag_stage_policy.py"
+      - "tests/smoke_krea2_first_stage.py"
       - ".github/workflows/krea2-tests.yml"
   push:
     branches: [main]
@@ -87,6 +89,8 @@ on:
       - "tests/smoke_krea2_highres_sampler.py"
       - "tests/smoke_krea2_restart_noise.py"
       - "tests/smoke_krea2_sa_handoff.py"
+      - "tests/smoke_krea2_asag_stage_policy.py"
+      - "tests/smoke_krea2_first_stage.py"
       - ".github/workflows/krea2-tests.yml"
 
 jobs:
@@ -163,3 +167,5 @@ jobs:
         run: python tests/smoke_krea2_restart_noise.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Krea 2 first-handoff diagnostics (real ComfyUI, CPU)
         run: python tests/smoke_krea2_sa_handoff.py --comfy-root _comfy --spectrum-root _spectrum_nag
+      - name: First-stage controls smoke (trajectory_auto, real SesquiLSR)
+        run: python tests/smoke_krea2_first_stage.py --comfy-root _comfy --spectrum-root _spectrum_nag
