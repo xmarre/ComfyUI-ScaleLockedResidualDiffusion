@@ -796,6 +796,30 @@ native blocks:
 Off by default; existing workflows are unchanged. See
 [Krea 2 ASAG](docs/krea2-asag.md).
 
+### Selective semantic guidance (token groups)
+
+**Krea 2 Semantic Text Encode (Scale-Locked)** encodes the prompt exactly as
+`CLIPTextEncode` does and resolves named target phrases (`identity: ohwx
+person`) to the exact Qwen subword rows of the conditioning, with provenance
+that rejects a different or modified positive before sampling. Prompt weighting
+syntax such as `(word:1.3)` has no effect on Krea 2: the tokenizer runs with
+weights disabled.
+
+**Krea 2 Token Guidance (Scale-Locked)** gives each group its own gain, either
+as an exact log-odds offset on the group's text keys before ASAG
+(`selective_log_odds`) or as an independently bounded residual
+`(g − 1) m_H (H − I)` after it (`independent_residual`). It has its own sigma
+window, schedule, stage scope and blocks. It works with or without ASAG,
+reuses ASAG's image partition (no extra image attention or model forwards),
+and a gain of 1 is bitwise neutral. The encoder can also produce a matched
+counterfactual prompt (targets removed or replaced) for an ASAG concept
+contrast, which the new `correction_budget = independent` bounds separately
+from the global contrast. Two research probes measure a LoRA's velocity
+response under a guidance configuration and how far a target edit spreads
+through the text stream. See
+[Krea 2 selective semantic guidance](docs/krea2-semantic-guidance.md) and
+[`workflows/krea2-semantic-guidance.api.json`](workflows/krea2-semantic-guidance.api.json).
+
 ## Resolution Selector (Uncapped)
 
 `Resolution Selector (Uncapped)` (category `utilities`) behaves like ComfyUI's
@@ -977,4 +1001,7 @@ What is not implemented yet:
 - `krea2_asag.py` - ASAG configuration and presets
 - `krea2_guidance_ops.py` - ASAG operators, scheduling and partitioned attention
 - `asag_nodes.py` - ASAG settings and native-sampling nodes
+- `krea2_semantic.py` - semantic token targets, provenance and token guidance operators
+- `semantic_nodes.py` - Semantic Text Encode and Token Guidance nodes
+- `krea2_response_probe.py` - LoRA response and contextual localization probes
 - `slrd_core.py` - algorithm core, nested noise, latent resizing, residual locking, trajectory helpers

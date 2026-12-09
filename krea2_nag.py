@@ -2704,7 +2704,9 @@ def report_token_guidance(owner: "Krea2NAG", label: str, stats: Optional[NAGStat
     summary["configuration"] = token.describe()
     summary["counts"] = {"token_guided_calls": s.token_guided_calls,
                          "token_partition_calls": s.token_partition_calls}
-    _LOGGER.info("Krea 2 token guidance diagnostics %s: %s; %s", label, token.describe(), summary["overall"])
+    _LOGGER.info("Krea 2 token guidance diagnostics %s: %s; overall %s; per block %s", label, token.describe(),
+                 summary["overall"], summary["per_block"])
+    _LOGGER.debug("Krea 2 token guidance diagnostics %s per evaluation: %s", label, summary["per_evaluation"])
     return summary
 
 

@@ -1081,12 +1081,13 @@ blocks `all`.
 | `resolution_reference_tokens` | 4096 | 1–16777216 | `N_ref` for `fixed_tokens`. |
 | `resolution_diagnostics` | false | | Per-(block, head) partition statistics; see [Resolution diagnostics](#resolution-diagnostics). |
 | `resolution_diagnostics_path` | "" | directory | Where resolution records are saved (empty: log only). |
+| `correction_budget` | shared | shared, independent | `shared`: the global and concept contrasts are projected and bounded together. `independent`: each is projected and bounded relative to `B` on its own and the bounded corrections are added (the sum can reach twice `correction_limit`); with both contrasts active it needs partitioned execution. See [Krea 2 selective semantic guidance](krea2-semantic-guidance.md#independent-concept-budget). |
 
 The widgets `expansive_retention` to `competition_strength` follow
 `diagnostics`, and `competition_basis` to `concept_competition_anchor`
 follow the two conditioning sockets, `anchored_fast_path` follows
-`concept_competition_anchor`, and the `resolution_*` widgets follow
-`anchored_fast_path`, so workflows saved without them keep
+`concept_competition_anchor`, the `resolution_*` widgets follow
+`anchored_fast_path`, and `correction_budget` follows them, so workflows saved without them keep
 their widget slots and load with the defaults above, which reproduce the
 earlier behavior exactly.
 

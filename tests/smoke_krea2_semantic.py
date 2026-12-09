@@ -17,6 +17,7 @@ from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
 
 
 def _shared():
@@ -387,6 +388,37 @@ def sampler_checks(torch, model, package, package_name):
     return out
 
 
+def workflow_checks(package):
+    """The example workflow's inputs of this package's nodes match their schemas exactly."""
+    workflow = json.loads((ROOT / "workflows" / "krea2-semantic-guidance.api.json").read_text())
+    checked = []
+    for key, node in workflow.items():
+        cls = package.NODE_CLASS_MAPPINGS.get(node["class_type"])
+        if cls is None:
+            continue
+        schema = cls.INPUT_TYPES()
+        required, optional = schema["required"], schema.get("optional", {})
+        inputs = node["inputs"]
+        missing = [n for n in required if n not in inputs]
+        unknown = [n for n in inputs if n not in required and n not in optional]
+        assert not missing and not unknown, (key, node["class_type"], missing, unknown)
+        for name, value in inputs.items():
+            spec = (required.get(name) or optional.get(name))
+            if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
+                continue                                   # link
+            kind, opts = spec[0], (spec[1] if len(spec) > 1 else {})
+            if isinstance(kind, (list, tuple)):
+                assert value in kind, (key, name, value)
+            elif kind in ("FLOAT", "INT"):
+                assert opts.get("min", -1e30) <= value <= opts.get("max", 1e30), (key, name, value)
+            elif kind == "BOOLEAN":
+                assert isinstance(value, bool), (key, name, value)
+        checked.append(node["class_type"])
+    assert {"Krea2SemanticTextEncode", "Krea2TokenGuidance", "Krea2ASAGSettings",
+            "Krea2TurboFlowAlignedRegenerate", "Krea2ContextualLocalizationProbe"} <= set(checked), checked
+    return sorted(set(checked))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comfy-root", type=Path, required=True)
@@ -395,7 +427,8 @@ def main():
     torch, comfy, base, model, package, package_name, _ = _shared().setup(args)
     result = {"tokenizer": tokenizer_checks(torch, package_name),
               "runtime": checks(torch, model, package, package_name),
-              "sampler": sampler_checks(torch, model, package, package_name)}
+              "sampler": sampler_checks(torch, model, package, package_name),
+              "workflow": workflow_checks(package)}
     print(json.dumps({"case": "semantic", "summary": result}, default=str))
     print("krea2 semantic token guidance smoke: ok")
 
