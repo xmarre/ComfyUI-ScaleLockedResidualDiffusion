@@ -88,7 +88,10 @@ class Krea2SemanticTextEncode:
             other_ids = [int(t[0]) for t in other_tokens[semantic.TOKENIZER_KEY][0]]
             provenance = {"source_prompt_sha256": metadata.prompt_sha256, "policy": counterfactual,
                           "edits": edits, "text": edited,
-                          "ids": other_ids[semantic.template_end(other_ids):]}
+                          "ids": other_ids[semantic.template_end(other_ids):],
+                          # Bound to the positive's encoded tensors and to this encoding's own tensors.
+                          "source_fingerprints": list(metadata.fingerprints),
+                          "fingerprints": [semantic.fingerprint(t) for t, _ in other]}
             other = [[t, {**o, semantic.COUNTERFACTUAL_KEY: json.dumps(provenance, sort_keys=True)}]
                      for t, o in other]
             report["counterfactual"] = provenance

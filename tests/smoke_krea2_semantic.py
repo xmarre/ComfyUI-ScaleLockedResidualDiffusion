@@ -247,9 +247,39 @@ def checks(torch, model, package, package_name):
     _, (s_owner, s_stats) = run(sel_diag)
     sd = nag.report_token_guidance(s_owner, "smoke", s_stats)["overall"]
     assert sd["mass_effective"] > sd["mass_adjusted"] > sd["mass_native"]
-    shared = token_settings(base_asag, mode="independent_residual", gain=1.5, budget="shared_with_asag")
-    shared_out, _ = run(shared)
+    shared = token_settings(base_asag, mode="independent_residual", gain=1.5, budget="shared_with_asag",
+                            diagnostics=True)
+    shared_out, (sh_owner, sh_stats) = run(shared)
     assert not torch.equal(shared_out, res_out)
+    shd = nag.report_token_guidance(sh_owner, "smoke", sh_stats)["overall"]
+    assert shd["requested_rms"] > 0.0 and shd["shared_correction_rms"] > 0.0
+    assert str(shd["realized_rms"]).startswith("unavailable") and str(shd["asag_rms"]).startswith("unavailable")
+    # Per-group requests and masses; the groups' masses add up to the overall target mass.
+    groups_ = diag["groups"]
+    assert set(groups_) == {"id", "hair"} and all(g["requested_rms"] > 0.0 for g in groups_.values())
+    assert math.isclose(sum(g["mass_native"] for g in groups_.values()), diag["mass_native"], rel_tol=1e-9)
+    # Evaluations carry their sigma with token diagnostics on (constant window).
+    assert all(e[0] is not None for e in r_stats.evaluations)
+
+    # -- Group partitions streamed over spans: same result, counted launches -----------------------------
+    ops_ = sys.modules[package_name + ".krea2_guidance_ops"]
+    original_step, original_span = ops_.token_step, sem.TokenGuidanceConfig.partition_queries
+    try:
+        ops_.token_step = lambda *_: 4
+        whole = token_settings(base_asag, mode="independent_residual", gain=1.5, correction_limit=0.05,
+                               partition_chunk_mb=0)
+        whole_out, (_, whole_stats) = run(whole)
+        sem.TokenGuidanceConfig.partition_queries = lambda self, per_query, step, total: step
+        streamed_out, (_, streamed_stats) = run(whole)
+    finally:
+        ops_.token_step = original_step
+        sem.TokenGuidanceConfig.partition_queries = original_span
+    image_rows = 16
+    assert whole_stats.token_partition_calls == streamed_stats.token_partition_calls
+    assert whole_stats.token_kernel_calls == whole_stats.token_partition_calls
+    assert streamed_stats.token_kernel_calls == whole_stats.token_partition_calls * (image_rows // 4)
+    assert torch.allclose(whole_out, streamed_out, atol=1e-5, rtol=0), float((whole_out - streamed_out).abs().max())
+    assert torch.allclose(whole_out, res_out, atol=1e-5, rtol=0)
     summary["residual"] = {"bounded": diag, "unbounded": big_diag, "selective_masses": sd}
 
     # -- ASAG competition disabled: token guidance alone (no asag input) -------------------------------
@@ -298,6 +328,36 @@ def checks(torch, model, package, package_name):
     ib, _ = run(independent_budget)
     assert not torch.equal(sb, ib)
     summary["independent_budget_difference"] = float((sb - ib).abs().max())
+    # Diagnostics of separately bounded contrasts: their own population, not the pooled one; the output
+    # is unchanged by diagnostics.
+    measured = asag_settings(preset="advanced", strength=2.0, reference_mode="zero_conditioning",
+                             concept_strength=2.0, concept_conditioning=concept, execution="partitioned",
+                             correction_limit=0.05, correction_budget="independent", diagnostics=True)
+    md, (m_owner, m_stats) = run(measured)
+    assert torch.equal(md, ib)
+    text_ = m_owner.describe_diagnostics(m_stats)
+    assert "independent_budget[" in text_ and "pooled_correction_rms" not in text_, text_
+    assert "delivered_attribution(separately_bounded_corrections)" in text_, text_
+    summary["independent_budget_diagnostics"] = text_[text_.index("independent_budget["):][:300]
+
+    # -- Matched counterfactual as concept_conditioning: bound to its positive ---------------------------
+    matched = asag_settings(preset="advanced", strength=1.0, reference_mode="zero_conditioning",
+                            concept_strength=0.5, concept_conditioning=counterfactual, concept_decomposition="independent",
+                            concept_content_strength=1.0, concept_competition_strength=0.0, execution="partitioned")
+    assert matched.asag.matched_sources and run(matched)[1] is not None
+    try:
+        run(matched, positive=other)
+    except nag.Krea2NAGUnsupported as exc:
+        assert "different positive" in str(exc), str(exc)
+    else:
+        raise AssertionError("a matched counterfactual of another positive was accepted")
+    try:
+        asag_settings(preset="advanced", strength=1.0, concept_strength=0.5, execution="partitioned",
+                      concept_conditioning=[[counterfactual[0][0] * 1.01, dict(counterfactual[0][1])]])
+    except ValueError as exc:
+        assert "re-encoded" in str(exc), str(exc)
+    else:
+        raise AssertionError("a modified matched counterfactual was accepted")
 
     # -- LoRA response probe (a weight patch stands in for the LoRA) -----------------------------------
     lora = model.clone()
@@ -318,12 +378,38 @@ def checks(torch, model, package, package_name):
                                    "")["result"][0])
     assert "R" not in empty["states"][0]["A"] and empty["states"][0]["A"]["rms_native"] == 0.0
     summary["lora_response"] = {arm: {k: v["mean"] for k, v in report["summary"][arm].items()} for arm in ("A", "B")}
+    # The probe installs the guidance for the selected role: refinement_strength_scale applies to
+    # refinement roles exactly as in the Scale-Locked sampler.
+    scaled = asag_settings(preset="advanced", strength=1.5, reference_mode="zero_conditioning",
+                           execution="partitioned", refinement_strength_scale=0.25)
+    roles = {}
+    for role in ("planner", "final"):
+        r = json.loads(probe.probe(lora, model, conditioning, source, scaled, role, "0.5", 1, 7, "")["result"][0])
+        roles[role] = r["states"][0]["A"]["guidance_rms_without_lora"]
+    assert roles["final"] < roles["planner"], roles
+    plain_final = asag_settings(preset="advanced", strength=1.5, reference_mode="zero_conditioning",
+                                execution="partitioned")
+    r = json.loads(probe.probe(lora, model, conditioning, source, plain_final, "final", "0.5", 1, 7, "")["result"][0])
+    assert math.isclose(r["states"][0]["A"]["guidance_rms_without_lora"], roles["planner"], rel_tol=1e-6)
 
     # -- Contextual localization probe ---------------------------------------------------------------
     localization = package.NODE_CLASS_MAPPINGS["Krea2ContextualLocalizationProbe"]()
     loc = json.loads(localization.probe(model, conditioning, counterfactual)["result"][0])
     align = loc["alignment"]
-    assert align["prefix_rows"] == meta.group("id").rows[0] and align["unaligned_rows"] > 0
+    id_rows = meta.group("id").rows
+    # The trigger occurs twice: the unchanged text between the two edits stays aligned.
+    assert align["before_first_edit_rows"] == id_rows[0] and align["edited_rows"] == len(id_rows)
+    assert align["between_edits_rows"] > 0, align
+    assert any(r["region"] == "between_edits" and r["encoder_rel_diff"] is not None for r in loc["rows"])
+    # A counterfactual tensor changed after the encoder, or bound to another positive, is rejected.
+    tampered = [[counterfactual[0][0] * 1.01, dict(counterfactual[0][1])]]
+    for label, bad_model, bad_cond, bad_cf in (("modified counterfactual", model, conditioning, tampered),):
+        try:
+            localization.probe(bad_model, bad_cond, bad_cf)
+        except ValueError as exc:
+            assert "re-encoded" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"localization probe accepted a {label}")
     # The stand-in encoder is per token: aligned rows are identical before the adapter.
     assert all(r["encoder_rel_diff"] == 0.0 for r in loc["rows"] if r["encoder_rel_diff"] is not None)
     assert any((r["adapter_rel_diff"] or 0.0) > 0.0 for r in loc["rows"]), "txtfusion is bidirectional"

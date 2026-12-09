@@ -81,13 +81,19 @@ def _probe_settings(settings, role: str):
     return replace(role_settings, stage_scope="all", asag=cfg)
 
 
-def _evaluate(model, positive, settings, state, noise, sigma, seed):
-    """Denoised prediction of one evaluation at the frozen state; (D, owner stats or None)."""
+def _evaluate(model, positive, settings, state, noise, sigma, seed, role="native", reference_tokens=None):
+    """Denoised prediction of one evaluation at the frozen state; (D, owner stats or None).
+
+    The guidance is installed for resolution ``role`` (its refinement strength scale and, with
+    ``reference_tokens``, resolution compensation relative to the planner), as the Scale-Locked
+    sampler installs it.
+    """
     import comfy.samplers
     patched = model.clone()
     owner = None
     if settings is not None:
-        owner = krea2_nag.install(patched.model_options, patched, settings, None, "native", positive=positive)
+        owner = krea2_nag.install(patched.model_options, patched, settings, None, role, positive=positive,
+                                  reference_tokens=reference_tokens)
         if owner is None:
             raise RuntimeError("Krea 2 LoRA Response Probe: the guidance configuration installed nothing")
     guider = comfy.samplers.CFGGuider(patched)
@@ -131,12 +137,16 @@ class Krea2LoRAResponseProbe:
             "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
             "output_path": ("STRING", {"default": "", "tooltip": "Directory for the JSON report; empty returns it only."}),
         }, "optional": {
+            "planner_tokens": ("INT", {"default": 0, "min": 0, "max": 1 << 24,
+                "tooltip": "Planner image-token count of the run, for resolution compensation with "
+                           "resolution_reference=planner. 0: the source latent's own count for role=planner; "
+                           "required for refinement roles when compensation acts."}),
             "guidance_b": ("KREA2_ASAG", {"tooltip": "Optional configuration B, measured on the same states "
                                                      "(e.g. A plus token guidance)."}),
         }}
 
     def probe(self, model, model_without_lora, positive, source_latent, guidance, role, sigmas, seeds, seed,
-              output_path, guidance_b=None):
+              output_path, guidance_b=None, planner_tokens=0):
         sigma_values = _floats(sigmas, "sigmas", 1e-3, 1.0)
         arms = {"A": guidance}
         if guidance_b is not None:
@@ -152,6 +162,15 @@ class Krea2LoRAResponseProbe:
         if source.ndim != 5 or source.shape[2] != 1:
             raise ValueError("the source latent must be a single-frame Krea 2 image latent")
         source = source[:1]
+        inner = krea2_nag._diffusion_model(model)
+        own_tokens = krea2_nag.image_tokens(inner, tuple(int(v) for v in source.shape[-2:]))
+        reference_tokens = int(planner_tokens) or (own_tokens if role == "planner" else None)
+        for name, arm in settings.items():
+            cfg = arm.asag
+            plan = cfg.plan(len(inner.blocks), "highres" if role != "planner" else "planner")
+            if plan.compensation and cfg.resolution_reference == "planner" and reference_tokens is None:
+                raise ValueError(f"guidance {name} uses resolution compensation relative to the planner: set "
+                                 "planner_tokens to the planner image-token count of the run")
         started = time.perf_counter()
         rows = []
         for sigma in sigma_values:
@@ -166,8 +185,10 @@ class Krea2LoRAResponseProbe:
                 dv_native = (base_native - lora_native) / sigma
                 row = {"sigma": sigma, "noise_index": k}
                 for name, arm in settings.items():
-                    base_guided, _ = _evaluate(model_without_lora, positive, arm, source, noise, sigma, run_seed)
-                    lora_guided, stats = _evaluate(model, positive, arm, source, noise, sigma, run_seed)
+                    base_guided, _ = _evaluate(model_without_lora, positive, arm, source, noise, sigma, run_seed,
+                                               role, reference_tokens)
+                    lora_guided, stats = _evaluate(model, positive, arm, source, noise, sigma, run_seed, role,
+                                                   reference_tokens)
                     dv_guided = (base_guided - lora_guided) / sigma
                     metrics = response_metrics(dv_native, dv_guided)
                     # Guidance displacement at this state with and without the LoRA.
@@ -188,7 +209,8 @@ class Krea2LoRAResponseProbe:
                     std = math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
                     summary.setdefault(name, {})[key] = {"mean": mean, "std": std, "min": min(values),
                                                          "max": max(values)}
-        report = {"role": role, "configurations": {n: s.describe() for n, s in settings.items()},
+        report = {"role": role, "image_tokens": own_tokens, "planner_tokens": reference_tokens,
+                  "configurations": {n: s.describe() for n, s in settings.items()},
                   "states": rows, "summary": summary, "model_evaluations": len(rows) * (2 + 2 * len(settings)),
                   "elapsed_seconds": time.perf_counter() - started,
                   "note": "R and P compare LoRA velocity responses at frozen states; they do not measure likeness."}
@@ -202,27 +224,36 @@ class Krea2LoRAResponseProbe:
         return {"ui": {"text": [text]}, "result": (text,)}
 
 
-def align_rows(ids_a, ids_b) -> tuple:
-    """(prefix length, suffix length) of the longest common prefix and suffix of two token sequences."""
-    n = min(len(ids_a), len(ids_b))
-    prefix = 0
-    while prefix < n and ids_a[prefix] == ids_b[prefix]:
-        prefix += 1
-    suffix = 0
-    while suffix < n - prefix and ids_a[-1 - suffix] == ids_b[-1 - suffix]:
-        suffix += 1
-    return prefix, suffix
+def align_pairs(ids_a, ids_b) -> list:
+    """Row pairs ``(i, j)`` of identical tokens in unchanged spans of two token sequences.
+
+    Matching blocks of a longest-matching-subsequence alignment (``difflib``, no junk heuristic):
+    unchanged text between several edits stays aligned, edited tokens have no counterpart.
+    """
+    import difflib
+    matcher = difflib.SequenceMatcher(a=list(ids_a), b=list(ids_b), autojunk=False)
+    return [(blk.a + t, blk.b + t) for blk in matcher.get_matching_blocks() for t in range(blk.size)]
 
 
-def row_differences(a: torch.Tensor, b: torch.Tensor, prefix: int, suffix: int) -> list:
-    """Per-row relative difference ||a - b|| / ||a|| of aligned rows of a (None for unaligned rows)."""
+def row_differences(a: torch.Tensor, b: torch.Tensor, pairs) -> list:
+    """Per-row relative difference ||a_i - b_j|| / ||a_i|| for aligned pairs (None for unaligned rows of a)."""
     a, b = a.double()[0], b.double()[0]
     out = [None] * a.shape[0]
-    pairs = [(i, i) for i in range(prefix)] + [(a.shape[0] - 1 - j, b.shape[0] - 1 - j) for j in range(suffix)]
     for i, j in pairs:
         norm = float(a[i].norm())
         out[i] = float((a[i] - b[j]).norm()) / norm if norm > 0.0 else float("nan")
     return out
+
+
+def row_regions(rows: int, pairs) -> list:
+    """Per row of the first sequence: before_first_edit, between_edits, after_last_edit or edited."""
+    aligned = {i for i, _ in pairs}
+    edited = [r for r in range(rows) if r not in aligned]
+    if not edited:
+        return ["unchanged"] * rows
+    first, last = edited[0], edited[-1]
+    return ["edited" if r not in aligned else "before_first_edit" if r < first
+            else "after_last_edit" if r > last else "between_edits" for r in range(rows)]
 
 
 class Krea2ContextualLocalizationProbe:
@@ -247,17 +278,26 @@ class Krea2ContextualLocalizationProbe:
         meta = semantic.metadata_of(semantic_conditioning)
         if meta is None or not meta.ids:
             raise ValueError("semantic_conditioning carries no semantic metadata with token ids")
-        if not counterfactual or semantic.COUNTERFACTUAL_KEY not in counterfactual[0][1]:
+        if not counterfactual or len(counterfactual) != 1:
             raise ValueError("counterfactual must be the counterfactual output of Krea 2 Semantic Text Encode")
-        provenance = json.loads(counterfactual[0][1][semantic.COUNTERFACTUAL_KEY])
-        if provenance.get("source_prompt_sha256") != meta.prompt_sha256:
-            raise ValueError("the counterfactual was not produced from this semantic conditioning")
         positive, other = semantic_conditioning[0][0], counterfactual[0][0]
-        semantic.verify_tensors([positive], meta, "semantic")
+        try:
+            provenance = semantic.counterfactual_provenance(counterfactual[0][1])
+            if provenance is None:
+                raise semantic.SemanticUnsupported(
+                    "counterfactual must be the counterfactual output of Krea 2 Semantic Text Encode")
+            if provenance.get("source_prompt_sha256") != meta.prompt_sha256:
+                raise semantic.SemanticUnsupported("the counterfactual was not produced from this prompt")
+            semantic.verify_tensors([positive], meta, "semantic")
+            semantic.verify_counterfactual(other, provenance)
+            semantic.verify_counterfactual_source(provenance, [positive])
+        except semantic.SemanticUnsupported as exc:
+            raise ValueError(f"Krea 2 Contextual Localization Probe: {exc}") from None
         ids_b = provenance["ids"]
         if len(ids_b) != other.shape[1]:
             raise ValueError("the counterfactual conditioning does not match its recorded tokens")
-        prefix, suffix = align_rows(meta.ids, ids_b)
+        pairs = align_pairs(meta.ids, ids_b)
+        regions = row_regions(meta.rows, pairs)
         comfy.model_management.load_models_gpu([model])
         inner = krea2_nag._diffusion_model(model)
         device = model.load_device
@@ -271,26 +311,28 @@ class Krea2ContextualLocalizationProbe:
                 return inner.txtmlp(inner.txtfusion(inner._unpack_context(context), mask=None,
                                                     transformer_options={})).float().cpu()
 
-        encoder = row_differences(positive, other, prefix, suffix)
-        adapter = row_differences(fused(positive), fused(other), prefix, suffix)
+        encoder = row_differences(positive, other, pairs)
+        adapter = row_differences(fused(positive), fused(other), pairs)
         targets = {r: g.name for g in meta.groups for r in g.rows}
-        rows = [{"row": r, "token_id": meta.ids[r], "target": targets.get(r), "encoder_rel_diff": encoder[r],
-                 "adapter_rel_diff": adapter[r]} for r in range(meta.rows)]
+        rows = [{"row": r, "token_id": meta.ids[r], "target": targets.get(r), "region": regions[r],
+                 "encoder_rel_diff": encoder[r], "adapter_rel_diff": adapter[r]} for r in range(meta.rows)]
 
         def mean(key, select):
             values = [row[key] for row in rows if select(row) and row[key] is not None]
             return sum(values) / len(values) if values else None
 
-        report = {"alignment": {"prefix_rows": prefix, "suffix_rows": suffix, "positive_rows": meta.rows,
-                                "counterfactual_rows": len(ids_b),
-                                "unaligned_rows": meta.rows - prefix - suffix},
+        names = ("before_first_edit", "between_edits", "after_last_edit")
+        report = {"alignment": {"positive_rows": meta.rows, "counterfactual_rows": len(ids_b),
+                                "aligned_rows": len(pairs),
+                                **{f"{n}_rows": regions.count(n) for n in names + ("edited",)}},
                   "edits": provenance.get("edits"),
-                  "summary": {f"{key}_{where}": mean(key, fn) for key in ("encoder_rel_diff", "adapter_rel_diff")
-                              for where, fn in (("prefix", lambda r: r["row"] < prefix),
-                                                ("suffix", lambda r: r["row"] >= meta.rows - suffix))},
+                  "summary": {f"{key}_{where}": mean(key, lambda r, w=where: r["region"] == w)
+                              for key in ("encoder_rel_diff", "adapter_rel_diff") for where in names},
                   "rows": rows,
-                  "note": "Causal text attention: rows before the first edit are identical in the encoder "
-                          "output; differences after txtfusion (bidirectional) measure contextual spread."}
+                  "note": "Representation differences between the prompt and its counterfactual per aligned "
+                          "row; they measure where the edit changes the text stream, not causal importance. "
+                          "Causal text attention leaves rows before the first edit unchanged in the encoder "
+                          "output; differences after txtfusion (bidirectional) include spread to earlier rows."}
         text = json.dumps(report, indent=1, default=str)
         _LOGGER.info("Krea 2 contextual localization probe: %s", report["summary"])
         return {"ui": {"text": [text]}, "result": (text,)}

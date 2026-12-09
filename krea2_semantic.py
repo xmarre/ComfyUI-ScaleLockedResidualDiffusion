@@ -476,6 +476,41 @@ def verify_conditioning(conditioning, metadata: SemanticMetadata, name: str = "p
     verify_tensors([entry[0] for entry in conditioning], metadata, name)
 
 
+def counterfactual_provenance(options) -> Optional[dict]:
+    """The matched-counterfactual provenance a conditioning entry advertises, or None."""
+    raw = options.get(COUNTERFACTUAL_KEY) if isinstance(options, dict) else None
+    if raw is None:
+        return None
+    try:
+        provenance = json.loads(raw)
+    except (TypeError, ValueError):
+        raise SemanticUnsupported("the counterfactual provenance record is malformed") from None
+    if (not isinstance(provenance, dict) or not provenance.get("fingerprints")
+            or not provenance.get("source_fingerprints")):
+        raise SemanticUnsupported("the counterfactual provenance record carries no tensor fingerprints "
+                                  "(re-run Krea 2 Semantic Text Encode)")
+    return provenance
+
+
+def verify_counterfactual(tensor: torch.Tensor, provenance: dict, name: str = "counterfactual") -> None:
+    """Reject a counterfactual tensor that is not the one Krea 2 Semantic Text Encode produced."""
+    if fingerprint(tensor) not in set(provenance["fingerprints"]):
+        raise SemanticUnsupported(
+            f"the {name} conditioning advertises a matched counterfactual, but its tensor is not the one "
+            "Krea 2 Semantic Text Encode encoded (modified or re-encoded after the encoder)")
+
+
+def verify_counterfactual_source(provenance: dict, positives, name: str = "counterfactual") -> None:
+    """Reject a matched counterfactual that was not derived from the sampler's positive conditioning."""
+    allowed = set(provenance["source_fingerprints"])
+    for tensor in positives:
+        if not torch.is_tensor(tensor) or fingerprint(tensor) not in allowed:
+            raise SemanticUnsupported(
+                f"the {name} conditioning is a matched counterfactual of a different positive conditioning "
+                "(another prompt or text encoder); connect the conditioning output of the same Krea 2 Semantic "
+                "Text Encode to the sampler")
+
+
 # ---------------------------------------------------------------------------
 # Counterfactual prompt
 # ---------------------------------------------------------------------------

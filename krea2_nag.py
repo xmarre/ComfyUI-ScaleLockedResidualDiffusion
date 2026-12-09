@@ -2681,6 +2681,8 @@ def install(model_options: dict, model_patcher, settings: NAGSettings, negative,
             return None
         if plan.token_active and positive is not None:
             _verify_token_positive(cfg, positive)
+        if cfg.matched_sources and positive is not None:
+            verify_matched_sources(cfg, [entry[0] for entry in positive])
         references, snapshot = _asag_references(cfg, (plan,), inner, positive)
         _check_transformer_options(model_options, registered, model_patcher)
         _check_asag_model(plan, inner)
@@ -2773,17 +2775,22 @@ def report_token_guidance(owner: "Krea2NAG", label: str, stats: Optional[NAGStat
 def check_token_positive(owner: "Krea2NAG", guider) -> None:
     """Native sampling: the guider's positive conditioning must be the one the token targets were resolved for."""
     token = getattr(owner, "_token", None)
-    if token is None:
+    sources = getattr(owner.asag, "matched_sources", ()) if owner.asag is not None else ()
+    if token is None and not sources:
         return
     conds = getattr(guider, "original_conds", None) or {}
     entries = conds.get("positive")
     if not entries:
-        raise Krea2NAGUnsupported("Krea 2 token guidance could not read the sampler's positive conditioning")
+        raise Krea2NAGUnsupported("Krea 2 token guidance / matched counterfactual: could not read the sampler's "
+                                  "positive conditioning")
     tensors = [entry.get("cross_attn") if isinstance(entry, dict) else None for entry in entries]
-    try:
-        semantic.verify_tensors(tensors, token.metadata)
-    except semantic.SemanticUnsupported as exc:
-        raise Krea2NAGUnsupported(f"Krea 2 token guidance: {exc}") from None
+    if token is not None:
+        try:
+            semantic.verify_tensors(tensors, token.metadata)
+        except semantic.SemanticUnsupported as exc:
+            raise Krea2NAGUnsupported(f"Krea 2 token guidance: {exc}") from None
+    if sources:
+        verify_matched_sources(owner.asag, tensors)
 
 
 def save_records(directory: str, stem: str, payload, suffix: str = ".pt", text: Optional[str] = None) -> str:
@@ -2873,6 +2880,15 @@ def _verify_token_positive(cfg, positive) -> None:
         semantic.verify_conditioning(positive, cfg.token_guidance.metadata)
     except semantic.SemanticUnsupported as exc:
         raise Krea2NAGUnsupported(f"Krea 2 token guidance: {exc}") from None
+
+
+def verify_matched_sources(cfg, positives) -> None:
+    """Reject matched counterfactual references derived from another positive than ``positives`` (tensors)."""
+    for name, fingerprints in getattr(cfg, "matched_sources", ()) or ():
+        try:
+            semantic.verify_counterfactual_source({"source_fingerprints": fingerprints}, positives, name)
+        except semantic.SemanticUnsupported as exc:
+            raise Krea2NAGUnsupported(f"Krea 2 ASAG: {exc}") from None
 
 
 def _plan(cfg, inner, stage):
@@ -2996,6 +3012,8 @@ def preflight(model_patcher, settings: NAGSettings, negative, positive=None, sta
             plans = (_plan(cfg, inner, stage),)
             if plans[0].token_active and positive is not None:
                 _verify_token_positive(cfg, positive)
+            if cfg.matched_sources and positive is not None:
+                verify_matched_sources(cfg, [entry[0] for entry in positive])
             references, _ = _asag_references(cfg, plans, inner, positive)
             for plan in plans:
                 _check_asag_model(plan, inner)

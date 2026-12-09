@@ -291,3 +291,183 @@ def test_counterfactual_text_edits():
     assert replaced == "a photo of a woman, and a."
     with pytest.raises(sem.SemanticUnsupported):
         sem.counterfactual_text(text, meta, "replace", " ")
+
+
+# ---------------------------------------------------------------------------
+# Execution routing, composed gains, launch sizing
+# ---------------------------------------------------------------------------
+def test_auto_execution_outside_the_token_window_keeps_the_asag_route():
+    import dataclasses
+    import types
+    cfg = asag.ASAGConfig(strength=1.0, reference_mode="zero_conditioning", execution="auto",
+                          token_guidance=_token())
+    plan = cfg.plan(3, "planner")
+    without = dataclasses.replace(plan, token=())
+    assert plan.needs_partitions and not without.needs_partitions
+    inner = types.SimpleNamespace(blocks=[types.SimpleNamespace(attn=types.SimpleNamespace(headdim=8))])
+    owner = types.SimpleNamespace(asag=cfg, plan=plan, inner=inner)
+    # A selected route that is not exact dense attention: auto keeps it unless partitions are needed.
+    routes = [types.SimpleNamespace(name="custom", exact_dense=False, kind="override", rectangular=True)] * 3
+    cpu = torch.device("cpu")
+    assert nag._resolve_execution(owner, routes, cpu, torch.float32, without)[0] == "backend"
+    assert nag._resolve_execution(owner, routes, cpu, torch.float32)[0] == "partitioned"
+    assert nag._unmeasured_execution(owner, routes, "backend", without) == "backend"
+
+
+def test_selective_composed_attenuation_is_bounded():
+    def plan(gain, blocks, mode="selective_log_odds"):
+        token = _token(mode=mode, groups=(("id", (2, 3, 4), gain),), blocks=blocks)
+        return asag.ASAGConfig(strength=0.0, execution="partitioned", token_guidance=token).plan(3, "planner")
+    assert plan(0.5, "all").token_active
+    assert plan(0.8, "all:3").token_active                       # 0.8 ** 3 = 0.512
+    with pytest.raises(asag.ASAGUnsupported, match="effective gain"):
+        plan(0.5, "all:10")                                       # 0.5 ** 10
+    with pytest.raises(asag.ASAGUnsupported, match="effective gain"):
+        plan(0.7, "0:1,1-2:2")                                    # 0.7 ** 2 = 0.49 in blocks 1-2
+    # Reinforcing gains have no cancellation; the residual operator has no denominator.
+    assert plan(4.0, "all:2").token_active
+    assert plan(0.5, "all:10", mode="independent_residual").token_active
+
+
+def test_selective_rewrite_at_the_composed_floor_matches_dense_fp64():
+    q, kt, vt, _, _ = _qkv(11, lt=6)
+    rows = (0, 1, 2, 3, 4)                                        # nearly all of the text mass
+    bias = torch.zeros(6, dtype=torch.float64)
+    bias[list(rows)] = 4.0
+    kt_logits = q @ kt.transpose(-1, -2) / math.sqrt(q.shape[-1]) + bias
+    text, lse = torch.softmax(kt_logits, -1) @ vt, torch.logsumexp(kt_logits, -1)
+    g = sem.MIN_SELECTIVE_EFFECTIVE_GAIN
+    sub = kt_logits[..., list(rows)]
+    h, lh = torch.softmax(sub, -1) @ vt[:, :, list(rows)], torch.logsumexp(sub, -1)
+    got, got_lse = sem.selective_text(text.float(), lse.float(), [(h.float(), lh.float(), math.log(g))])
+    ref_logits = kt_logits.clone()
+    ref_logits[..., list(rows)] += math.log(g)
+    ref = torch.softmax(ref_logits, -1) @ vt
+    assert torch.allclose(got.double(), ref, atol=2e-5)
+    assert torch.allclose(got_lse.double(), torch.logsumexp(ref_logits, -1), atol=2e-5)
+
+
+def test_partition_span_sizing():
+    token = _token(partition_chunk_mb=1)
+    # 1 MiB / 1000 bytes per query = 1048 queries -> multiple of the 100-query correction chunk.
+    assert token.partition_queries(1000, 100, 10_000) == 1000
+    assert token.partition_queries(10 << 20, 100, 10_000) == 100     # never below one correction chunk
+    assert token.partition_queries(1000, 100, 500) == 500             # never beyond the image rows
+    assert _token(partition_chunk_mb=0).partition_queries(1000, 100, 10_000) == 10_000
+    with pytest.raises(sem.SemanticUnsupported):
+        _token(partition_chunk_mb=-1)
+
+
+def test_token_projection_configuration():
+    spec = _token(projection=True, parallel_retention=0.0).correction_spec
+    assert spec.project and spec.parallel == 0.0 and spec.orthogonal == 1.0
+    assert not _token().correction_spec.project
+    with pytest.raises(sem.SemanticUnsupported, match="projection"):
+        _token(projection=True, budget="shared_with_asag")
+    with pytest.raises(sem.SemanticUnsupported, match="projection"):
+        _token(projection=True, mode="selective_log_odds")
+    with pytest.raises(sem.SemanticUnsupported):
+        _token(orthogonal_retention=5.0)
+
+
+# ---------------------------------------------------------------------------
+# correction_budget=independent: arithmetic and diagnostics
+# ---------------------------------------------------------------------------
+def test_apply_independent_matches_the_separately_bounded_sum_bitwise():
+    g = torch.Generator().manual_seed(3)
+    base = torch.randn(2, 5, 16, generator=g)
+    cg, cc = torch.randn(2, 5, 16, generator=g) * 3, torch.randn(2, 5, 16, generator=g)
+    spec = ops.CorrectionSpec(normalization="correction_l2", limit=0.3)
+    expected = ops.apply_correction(base, cg.clone(), spec).sub_(base).add_(ops.apply_correction(base, cc.clone(),
+                                                                                                  spec))
+    assert torch.equal(ops.apply_independent(base, cg.clone(), cc.clone(), spec), expected)
+    diag = ops.new_diagnostics(base.device)
+    assert torch.equal(ops.apply_independent(base, cg.clone(), cc.clone(), spec, diag), expected)
+    d = dict(zip(ops.DIAG_FIELDS, diag.tolist()))
+    assert d["correction_tokens"] == 0 and d["factor_sum"] == 0          # pooled population untouched
+    assert d["independent_tokens"] == 10 and d["independent_elements"] == base.numel()
+    # Per-term bounds: each separately clipped against B.
+    assert 0 < d["independent_global_factor_sum"] < 10 and d["independent_global_clipped"] > 0
+    assert d["independent_global_bounded_sq"] <= d["independent_global_pre_bound_sq"]
+    # Exact delivered attribution: the two delivered parts sum to out - B up to FP32 rounding.
+    total = float(((expected - base).double() ** 2).sum())
+    joint = d["delivered_global_sq"] + d["delivered_concept_sq"] + 2 * d["delivered_dot"]
+    assert abs(joint - total) <= 1e-4 * total and d["delivered_residual_sq"] <= 1e-8 * total
+
+
+# ---------------------------------------------------------------------------
+# Token diagnostics: per group, availability
+# ---------------------------------------------------------------------------
+def test_residual_term_accumulates_per_group_requests():
+    q, kt, vt, ki, vi = _qkv(5)
+    parts = _parts(q, kt, vt, [((0, 1), 1.3), ((4, 5, 6), 0.8)])
+    text, lse = _attn(q, kt, vt)
+    image, _ = _attn(q, ki, vi)
+    mass = torch.full(lse.shape + (1,), 0.4, dtype=torch.float32)
+    diag = sem.new_token_diagnostics("cpu", 2)
+    term = sem.residual_term(image.float(), mass, lse.float(), [(o.float(), l.float(), g) for o, l, g in parts],
+                             diag)
+    single = [sem.residual_term(image.float(), mass, lse.float(), [(o.float(), l.float(), g)])
+              for o, l, g in parts]
+    for k, piece in enumerate(single):
+        assert math.isclose(float(diag[sem.token_group_index(k, "requested_sq")]),
+                            float((piece.double() ** 2).sum()), rel_tol=1e-5)
+    assert torch.allclose(term, single[0] + single[1], atol=1e-6)
+
+
+def _entries(config, groups=1):
+    t = sem.new_token_diagnostics("cpu", groups)
+    t[sem.TOKEN_DIAG["mass_samples"]] = 4
+    t[sem.TOKEN_DIAG["elements"]] = 8
+    t[sem.TOKEN_DIAG["asag_sq"]] = 8
+    t[sem.TOKEN_DIAG["shared_sq"]] = 18
+    t[sem.TOKEN_DIAG["shared_requested_sq"]] = 2
+    b = ops.new_diagnostics("cpu")
+    return {(0, 0): (t, b)}
+
+
+def test_token_summary_marks_unavailable_and_not_applicable_values():
+    shared = _token(budget="shared_with_asag")
+    s = sem.summarize_token_diagnostics(_entries(shared), shared)["overall"]
+    assert s["shared_correction_rms"] == 1.5 and s["requested_rms"] == 0.5
+    assert str(s["realized_rms"]).startswith("unavailable") and str(s["asag_rms"]).startswith("unavailable")
+    selective = _token(mode="selective_log_odds")
+    s = sem.summarize_token_diagnostics(_entries(selective), selective)["overall"]
+    assert s["asag_rms"] == 1.0 and str(s["requested_rms"]).startswith("not_applicable")
+    independent = _token()
+    s = sem.summarize_token_diagnostics(_entries(independent), independent)["overall"]
+    assert s["asag_rms"] == 1.0 and "id" in s["groups"]
+
+
+# ---------------------------------------------------------------------------
+# Matched counterfactual provenance
+# ---------------------------------------------------------------------------
+def test_counterfactual_provenance_binds_both_tensors():
+    import json
+    positive = torch.randn(1, 6, 4)
+    other = torch.randn(1, 4, 4)
+    record = {"source_prompt_sha256": "p", "source_fingerprints": [sem.fingerprint(positive)],
+              "fingerprints": [sem.fingerprint(other)], "ids": [1, 2, 3, 4]}
+    options = {sem.COUNTERFACTUAL_KEY: json.dumps(record)}
+    provenance = sem.counterfactual_provenance(options)
+    sem.verify_counterfactual(other, provenance)
+    sem.verify_counterfactual_source(provenance, [positive])
+    with pytest.raises(sem.SemanticUnsupported, match="re-encoded"):
+        sem.verify_counterfactual(other * 1.01, provenance)
+    with pytest.raises(sem.SemanticUnsupported, match="different positive"):
+        sem.verify_counterfactual_source(provenance, [positive + 1.0])
+    with pytest.raises(sem.SemanticUnsupported, match="fingerprints"):
+        sem.counterfactual_provenance({sem.COUNTERFACTUAL_KEY: json.dumps({"ids": []})})
+    assert sem.counterfactual_provenance({}) is None
+    # ASAG inputs: a matched counterfactual is verified and its source recorded; plain conditioning as before.
+    cfg = asag.build_config("advanced", strength=1.0, concept_strength=1.0, execution="partitioned",
+                            concept_conditioning=[[other, options]])
+    assert cfg.matched_sources == (("concept_conditioning", (sem.fingerprint(positive),)),)
+    assert asag.build_config("advanced", strength=1.0, concept_strength=1.0, execution="partitioned",
+                             concept_conditioning=[[other, {}]]).matched_sources == ()
+    with pytest.raises(asag.ASAGUnsupported, match="re-encoded"):
+        asag.build_config("advanced", strength=1.0, concept_strength=1.0, execution="partitioned",
+                          concept_conditioning=[[other * 2.0, options]])
+    nag.verify_matched_sources(cfg, [positive])
+    with pytest.raises(nag.Krea2NAGUnsupported, match="different positive"):
+        nag.verify_matched_sources(cfg, [positive * 2.0])

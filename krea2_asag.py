@@ -294,6 +294,8 @@ class ASAGConfig:
     correction_budget: str = "shared"
     # Selective token guidance (krea2_semantic.TokenGuidanceConfig) or None.
     token_guidance: Optional[object] = field(default=None, repr=False)
+    # Matched counterfactual references: ((input name, positive fingerprints it was derived from), ...).
+    matched_sources: tuple = field(default=(), repr=False)
 
     def __post_init__(self):
         set_ = lambda n, v: object.__setattr__(self, n, v)  # noqa: E731
@@ -329,6 +331,10 @@ class ASAGConfig:
                 raise ASAGUnsupported(f"{name} must be a boolean")
         for name, (lo, hi) in RANGES.items():
             set_(name, _finite(getattr(self, name), name, lo, hi))
+        if not isinstance(self.matched_sources, tuple) or any(
+                not (isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
+                     and isinstance(item[1], tuple) and item[1]) for item in self.matched_sources):
+            raise ASAGUnsupported("matched_sources must be ((input name, positive fingerprints), ...)")
         if self.correction_budget not in CORRECTION_BUDGETS:
             raise ASAGUnsupported(f"correction_budget must be one of {', '.join(CORRECTION_BUDGETS)}")
         token = self.token_guidance
@@ -596,6 +602,7 @@ class ASAGConfig:
             self, strength=0.0, concept_strength=0.0, text_attention_gain=1.0, text_residual_strength=0.0,
             resolution_compensation=0.0, resolution_diagnostics=False, anchored_fast_path="off",
             reference=None, concept=None, refinement_strength_scale=1.0, correction_budget="shared",
+            matched_sources=(),
             **{f"{kind}_ramp": NEUTRAL_RAMP for kind in RAMP_OPERATORS})
 
     @property
@@ -904,6 +911,25 @@ def conditioning_tensor(conditioning, name: str) -> Optional[torch.Tensor]:
     return tensor.detach().clone()
 
 
+def conditioning_sources(conditioning, name: str) -> Optional[tuple]:
+    """(name, positive fingerprints) of a conditioning that advertises a matched counterfactual, else None.
+
+    The advertised record is verified against the entry's own tensor; ordinary conditioning
+    (no record) is accepted unchanged.
+    """
+    if conditioning is None:
+        return None
+    tensor, options = conditioning[0]
+    try:
+        provenance = semantic.counterfactual_provenance(options)
+        if provenance is None:
+            return None
+        semantic.verify_counterfactual(tensor, provenance, name)
+    except semantic.SemanticUnsupported as exc:
+        raise ASAGUnsupported(f"{name}: {exc}") from None
+    return (name, tuple(provenance["source_fingerprints"]))
+
+
 def build_config(preset: str, **widgets) -> ASAGConfig:
     """Resolve a preset and widget values into an explicit configuration.
 
@@ -914,8 +940,13 @@ def build_config(preset: str, **widgets) -> ASAGConfig:
     if preset not in PRESETS:
         raise ASAGUnsupported(f"preset must be one of {', '.join(PRESETS)}")
     values = dict(widgets)
-    reference = conditioning_tensor(values.pop("reference_conditioning", None), "reference_conditioning")
-    concept = conditioning_tensor(values.pop("concept_conditioning", None), "concept_conditioning")
+    reference_in = values.pop("reference_conditioning", None)
+    concept_in = values.pop("concept_conditioning", None)
+    reference = conditioning_tensor(reference_in, "reference_conditioning")
+    concept = conditioning_tensor(concept_in, "concept_conditioning")
+    sources = tuple(item for item in (conditioning_sources(reference_in, "reference_conditioning"),
+                                      conditioning_sources(concept_in, "concept_conditioning"))
+                    if item is not None)
     if not values.pop("text_residual_enabled", True):
         values["text_residual_strength"] = 0.0
     values.update(PRESET_FIELDS[preset])
@@ -926,7 +957,7 @@ def build_config(preset: str, **widgets) -> ASAGConfig:
             "matched_prompt contrasts the positive prompt with the reference_conditioning input; connect an "
             "encoded prompt that keeps the context and removes or replaces the targeted attribute"
         )
-    return ASAGConfig(preset=preset, reference=reference, concept=concept, **values)
+    return ASAGConfig(preset=preset, reference=reference, concept=concept, matched_sources=sources, **values)
 
 
 def with_window(config: ASAGConfig, **changes) -> ASAGConfig:
