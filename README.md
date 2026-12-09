@@ -811,7 +811,9 @@ as an exact log-odds offset on the group's text keys before ASAG
 `(g − 1) m_H (H − I)` after it (`independent_residual`). It has its own sigma
 window, schedule, stage scope and blocks. It works with or without ASAG,
 reuses ASAG's image partition (no extra image attention or model forwards),
-and a gain of 1 is bitwise neutral. The encoder can also produce a matched
+and a gain of 1 is bitwise neutral. The group partitions are computed over
+image-query spans sized by `partition_chunk_mb` (a memory-versus-launch
+trade-off), and the residual can be projected relative to the ASAG output. The encoder can also produce a matched
 counterfactual prompt (targets removed or replaced) for an ASAG concept
 contrast, which the new `correction_budget = independent` bounds separately
 from the global contrast. Two research probes measure a LoRA's velocity

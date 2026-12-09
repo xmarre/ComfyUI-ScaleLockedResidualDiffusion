@@ -1826,7 +1826,8 @@ RES_SPATIAL_FIELDS = ("count", "logit", "lse_text", "lse_image")
 # unmeasured evaluation would execute through its backend (execution=auto
 # without another partition consumer).
 RES_ROUTES = ("operator", "measurement_only", "rerouted_operator")
-RESOLUTION_RECORD_VERSION = 3
+# 4: correction records carry the independent-budget population (wider DIAG_FIELDS vector).
+RESOLUTION_RECORD_VERSION = 4
 
 
 def resolution_bins(img_ids: torch.Tensor, grid: int = RES_GRID):
