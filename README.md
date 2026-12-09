@@ -798,12 +798,22 @@ Off by default; existing workflows are unchanged. See
 
 ### Selective semantic guidance (token groups)
 
+**Krea 2 Weighted Prompt Encode (Scale-Locked)** and **Krea 2 Prompt Weighting
+(Scale-Locked)** are the production interface: annotate phrases inline as
+`(ohwx person:4)`, `(overcast light:2@lighting)` or `(sharp focus:1.5)`; the
+annotations are removed, the clean prompt is encoded exactly as `CLIPTextEncode`
+encodes it, and each annotated occurrence gets its own attention-odds gain
+(range 0.5 to 4) in the image-query attention. Groups can have their own stage,
+sigma window, schedule and blocks; equal-gain groups execute as one exact union
+partition. Conventional `(word:1.3)` syntax in a plain `CLIPTextEncode` has no
+effect on Krea 2, whose tokenizer runs with weights disabled. See
+[Krea 2 prompt weighting](docs/krea2-prompt-weighting.md) and
+[`workflows/krea2-prompt-weighting.api.json`](workflows/krea2-prompt-weighting.api.json).
+
 **Krea 2 Semantic Text Encode (Scale-Locked)** encodes the prompt exactly as
 `CLIPTextEncode` does and resolves named target phrases (`identity: ohwx
 person`) to the exact Qwen subword rows of the conditioning, with provenance
-that rejects a different or modified positive before sampling. Prompt weighting
-syntax such as `(word:1.3)` has no effect on Krea 2: the tokenizer runs with
-weights disabled.
+that rejects a different or modified positive before sampling.
 
 **Krea 2 Token Guidance (Scale-Locked)** gives each group its own gain, either
 as an exact log-odds offset on the group's text keys before ASAG
@@ -1004,6 +1014,7 @@ What is not implemented yet:
 - `krea2_guidance_ops.py` - ASAG operators, scheduling and partitioned attention
 - `asag_nodes.py` - ASAG settings and native-sampling nodes
 - `krea2_semantic.py` - semantic token targets, provenance and token guidance operators
-- `semantic_nodes.py` - Semantic Text Encode and Token Guidance nodes
+- `semantic_nodes.py` - Weighted Prompt Encode, Prompt Weighting, Semantic Text Encode and Token Guidance nodes
+- `js/krea2_semantic_widgets.js` - frontend helper that greys out inapplicable Token Guidance controls
 - `krea2_response_probe.py` - LoRA response and contextual localization probes
 - `slrd_core.py` - algorithm core, nested noise, latent resizing, residual locking, trajectory helpers

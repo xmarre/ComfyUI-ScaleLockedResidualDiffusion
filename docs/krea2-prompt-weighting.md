@@ -1,0 +1,672 @@
+# Krea 2 prompt weighting (selective semantic guidance)
+
+Prompt weighting gives chosen phrases of a Krea 2 prompt their own attention-odds
+multiplier inside the image-query attention of the DiT. It is the production interface of
+the `selective_log_odds` operator described in
+[Krea 2 selective semantic guidance](krea2-semantic-guidance.md), which also documents the
+research nodes, the independent residual operator, the probes and the A/B protocol.
+
+- [Ordinary use](#ordinary-use)
+- [What a weight means](#what-a-weight-means)
+- [Inline syntax](#inline-syntax)
+- [Groups, gains and precedence](#groups-gains-and-precedence)
+- [Per-group schedules, stages and blocks](#per-group-schedules-stages-and-blocks)
+- [Mass policies](#mass-policies)
+- [Execution: exact equal-gain partitions](#execution-exact-equal-gain-partitions)
+- [Diagnostics](#diagnostics)
+- [Provenance](#provenance)
+- [Reference configuration](#reference-configuration)
+- [Compatibility and migration](#compatibility-and-migration)
+- [Qualification protocol](#qualification-protocol)
+- [Adaptive guidance: assessment](#adaptive-guidance-assessment)
+- [What is and is not verified](#what-is-and-is-not-verified)
+
+## Ordinary use
+
+1. Encode the prompt with **Krea 2 Weighted Prompt Encode (Scale-Locked)** and annotate
+   the phrases to weight:
+
+   ```
+   (ohwx_person:4), short brown hair, (overcast light:2), winking, (sharp focus:1.5)
+   ```
+
+2. Connect its `conditioning` output both to the sampler's `positive` input and to
+   **Krea 2 Prompt Weighting (Scale-Locked)**. Connect your **Krea 2 ASAG Settings** to its
+   optional `asag` input.
+3. Connect the Prompt Weighting output to the sampler's `asag` input and generate.
+
+The Weighted Prompt Encode node removes the annotations and encodes the clean prompt
+exactly as `CLIPTextEncode` would. The conditioning tensor is therefore identical to the
+unweighted prompt's. The weights act only through the Prompt Weighting node.
+
+An example API workflow is
+[`workflows/krea2-prompt-weighting.api.json`](../workflows/krea2-prompt-weighting.api.json).
+Its model, LoRA and reference-prompt names are placeholders.
+
+## What a weight means
+
+ComfyUI's Krea 2 text encoder disables conventional prompt weighting. Writing
+`(word:1.3)` into a plain `CLIPTextEncode` prompt only adds the parentheses and the number
+as text. The weights described here are a different mechanism.
+
+A gain `g` on a group adds `log g` to the attention logits of that group's text keys, for
+image queries, in every guided block. Embeddings are not scaled; the text encoder's output
+is unchanged.
+
+Within the positive text partition, the group's attention odds against the other text keys
+are multiplied by `g`:
+
+- `g = 1` is neutral. The group adds no partition, and its tokens behave exactly as
+  unweighted text.
+- `g > 1` reinforces the group. `g < 1` attenuates it.
+- The supported range is `[0.5, 4]`. With `selective_log_odds`, the composed gain
+  `g^(block multiplier)` of an attenuating group must also stay at or above 0.5. Below that,
+  the rewrite loses precision by cancellation.
+
+Weights are relative within the text partition and coupled through the softmax. Raising one
+group lowers the share of every other text token, including unweighted ones. Text tokens are
+contextual: a token's key already carries information about its neighbours. Groups are
+therefore not independent controls, and a weight does not guarantee adherence. A phrase that
+already renders correctly needs no weight; weight deficient phrases rather than everything
+desirable.
+
+## Inline syntax
+
+The text is first normalized to Unicode NFC. Grammar:
+
+```
+prompt     := ( literal | escape | annotation )*
+escape     := "\(" | "\)" | "\:"           -> the literal character
+annotation := "(" body ":" gain [ "@" name ] ")"
+gain       := digits [ "." digits ] | "." digits
+name       := letters, digits, "_" or "-"
+```
+
+- **Gain.** The gain is the text after the last unescaped `:` of the body, so a phrase may
+  contain colons: `(ratio 16:9 frame:2)`. Write `\:` for a colon that must not separate a
+  gain.
+- **Whitespace.** Leading and trailing whitespace inside the parentheses stays in the clean
+  prompt but is not part of the weighted span.
+- **Occurrences.** Each annotation weights exactly the occurrence it encloses. In
+  `(red hair:2), a woman with red hair, (red hair:0.5)`, the middle `red hair` is not
+  weighted. The first gets gain 2 and the last 0.5.
+- **Literal parentheses.** Write them as `\(` and `\)`. They appear as `(` and `)` in the
+  clean prompt, as ComfyUI's tokenizer would produce them.
+- **Rejected input.** The following are rejected with a precise error, never interpreted
+  silently:
+  - parenthesized text without a gain, such as `(cat)`;
+  - nested annotations;
+  - unbalanced parentheses;
+  - an empty phrase;
+  - a malformed gain or name, or a gain outside `[0.5, 4]`;
+  - one `@name` with two different gains;
+  - an annotation boundary that joins a combining character to its neighbour.
+- **Token boundaries.** Each annotated span must cover whole tokens of the real tokenizer;
+  the parts of a covering token outside the span may only be whitespace. A span that cuts
+  through a token is rejected, for example `(ohw:2)x_person`. Two annotations that merge
+  into one token are also rejected.
+- **Template.** Chat-template and special tokens are never selected.
+
+Annotations are parsed from the text the node receives. Dynamic-prompt `{a|b}` choices and
+upstream wildcard or prompt-manager nodes have therefore already been expanded. A
+prompt-manager node can feed the `text` input directly.
+
+## Groups, gains and precedence
+
+An annotation without `@name` forms a group of its own. Its name is the phrase in
+lower-case ASCII letters and digits joined by `_`, with accents transliterated. Repeats get
+`_2`, `_3` and so on: `(red hair:2)` is group `red_hair`. Annotations with the same
+`@name` form one group and must share its gain. Group names appear in diagnostics and are
+what `group_overrides` refers to.
+
+**Krea 2 Semantic Text Encode** also accepts inline annotations when its optional
+`inline_weights` is on. Its explicit `targets` remain available and keep their
+established matching:
+
+- every whole-word occurrence, or the first only;
+- matched in the clean prompt.
+
+Explicit and inline groups may be combined, but must be disjoint: a token selected by both is
+rejected.
+
+The gain of a group comes from exactly one source, in this order:
+
+1. An explicit group control. That is `group_gains` (Token Guidance) or a `gain=` key in
+   `group_overrides`. Naming a group in both is rejected.
+2. The group's inline annotation gain.
+3. The Token Guidance node's `gain`, for explicit target groups without one of the above.
+   Prompt Weighting uses 1.
+
+## Per-group schedules, stages and blocks
+
+The shared controls (`stage_scope`, `sigma_start`, `sigma_end`, `schedule`, `blocks`) are
+inherited defaults. `group_overrides` changes them for individual groups, one line per
+group:
+
+```
+skin: stage=refinement_only
+framing: sigma_start=1 sigma_end=0.6
+facial_detail: schedule=linear_rise blocks=14-27
+identity: gain=3
+```
+
+**Keys.**
+
+- `gain`.
+- `stage`: a token stage scope. `inherit` means ASAG's `stage_scope`.
+- `sigma_start`, `sigma_end`: absolute flow sigmas, the same domain as ASAG's window.
+- `schedule`: one of ASAG's sigma schedules.
+- `blocks`: ASAG block-selection syntax, without spaces. Block multipliers allowed.
+
+Unknown keys, repeated keys or groups, and groups that are not guided are rejected.
+
+**Effective gain.** At an evaluation with sigma `σ`, in block `b`:
+
+```
+log g_effective = w_k(σ) · m_k(b) · log g_k
+```
+
+- `w_k` is the group's sigma-schedule weight: 0 outside its window.
+- `m_k` is its block multiplier.
+
+Outside its stage scope, its window or its blocks, a group's effective gain is exactly 1, and
+it adds no partition.
+
+**Stages.**
+
+- A group may act in a pass where other groups do not.
+- A pass that no ASAG scope selects, but some group does, runs with every ASAG operator
+  neutral, as before.
+- Stage restriction builds a new configuration per pass; nothing shared is mutated.
+
+**Absolute sigma.** The sigma controls are absolute flow sigmas, not stage-relative progress.
+Refinement passes start at their own (lower) sigmas, so a window `[1, 0.6]` does not act in a
+refinement pass that starts at 0.35. Stage-relative scheduling is not provided.
+
+**Hot path.**
+
+- The sigma is read at most once per evaluation, and only when some group has a partial
+  window or a non-constant schedule.
+- Each block's execution partitions are cached per (slot weights, group block multipliers):
+  a constant configuration builds them once.
+
+**Spectrum.** The forecaster regime of an evaluation carries one weight per distinct
+(window, schedule) of the active groups, as `("token", w_1, ..., w_n)`. A forecast never
+shares history across evaluations whose weights differ. Gains, block plans, mass policy and
+consolidation are fixed per installed pass. The regime of a configuration with one shared
+window is `("token", w)`, unchanged from earlier versions.
+
+## Mass policies
+
+The selective rewrite changes two quantities of the positive text partition. With
+`T, L_T` the native text output and log-sum-exp, `H_k, L_k` a group's, and
+`r_k = exp(L_k − L_T)`:
+
+```
+S     = 1 + Σ_k (g_k − 1) r_k
+T'    = (T + Σ_k (g_k − 1) r_k H_k) / S      (mixture within the text partition)
+L'_T  = L_T + log S                          (total text log-mass)
+```
+
+`mass_policy` selects which of them replace `(T, L_T)` before ASAG:
+
+| `mass_policy` | Text mixture | Text log-mass | Meaning |
+|---|---|---|---|
+| `coupled` (default) | `T'` | `L'_T` | The selective log-odds rewrite: dense attention with `log g` on the group keys. |
+| `preserve_text_mass` | `T'` | `L_T` | Semantic redistribution only. |
+| `mass_only` | `T` | `L'_T` | Control: the change of text-versus-image mass alone. |
+
+**Downstream.** Everything downstream uses the selected pair:
+
+- `text_attention_gain` and resolution compensation, added to the log-mass;
+- the baseline mixture `B`;
+- every ASAG contrast and competition coefficient (reference partitions are compared
+  against the selected `L`);
+- correction normalization and projection.
+
+Reference streams, reference conditioning and text-query rows are unchanged.
+
+`preserve_text_mass` keeps the text partition's local log-mass at the frozen attention state
+of each block. It does not hold attention mass, composition or the ASAG trajectory fixed
+downstream: later blocks see hidden states changed by earlier ones.
+
+`mass_only` does not read the group outputs, but the partitions are still computed. Their
+log-sum-exps are needed.
+
+Mass policies apply to `selective_log_odds` only. `independent_residual` leaves the text
+partition unchanged and rejects them. A continuous interpolation `L_T + α(L'_T − L_T)` is
+not provided. The three discrete policies are the controls needed to tell the two effects
+apart.
+
+## Execution: exact equal-gain partitions
+
+Each guided block computes the native text partition and the image partition once, plus one
+partition per active weight class: image queries over the class's text keys. Groups whose
+effective log gains are equal as floating-point numbers, in the block and evaluation, form
+one class. Its partition runs over the union of their keys, with rows in prompt order. This
+is `consolidation = exact_equal_gain`, the default.
+
+Two disjoint groups with one gain `g` contribute `(g − 1)(r_a H_a + r_b H_b)`. That equals
+`(g − 1) r_u H_u` for their union `u`, so the operator is the same. Groups are never merged
+by tolerance:
+
+- schedules that diverge give separate partitions;
+- schedules that meet at an evaluation share one;
+- neutral groups (effective gain 1) get none.
+
+`consolidation = off` runs one partition per group. It reproduces the per-group execution of
+earlier versions bitwise.
+
+The union changes floating-point summation and kernel output rounding, so consolidated and
+per-group outputs agree to rounding, not bitwise. Measured differences:
+
+- FP32 on CPU, 16-bit tiny-model runs: up to `≈ 8e-6` on outputs of magnitude 15;
+- per-partition kernel outputs in BF16: about `1e-2` in the test suite.
+
+The same applies to `independent_residual`, whose residual is linear in the same terms.
+
+Partition spans are sized from the number of executed partitions. The run summary
+reports:
+
+| Counter | Meaning |
+|---|---|
+| `token_guided_calls` | guided blocks |
+| `token_partition_calls` | logical group partitions (active groups × guided blocks) |
+| `token_execution_partitions` | executed partitions (weight classes × guided blocks) |
+| `token_query_spans` | partition spans (one launch per executed partition each) |
+| `token_kernel_calls` | attention launches of the partitions (also in `partition_attention_calls`) |
+| `token_span_bytes_max` | largest span of partition outputs and LSEs, in bytes (no kernel workspace) |
+
+### Launch arithmetic of a representative planner
+
+This is arithmetic from the model geometry and the span rule, not a timing measurement.
+
+**Assumptions.**
+
+- Krea 2: 28 blocks, 48 heads of dimension 128.
+- A 1152×1728 planner has 7,776 image tokens.
+- A 16-bit output costs 12,480 bytes per query, partition and batch row (with its FP32
+  LSE).
+- The span is the largest multiple of 682 queries (the correction chunk) within
+  `partition_chunk_mb`.
+
+**At 256 MiB, per guided block:**
+
+- Eight separate partitions fit 2,046 queries per span: 4 spans and 32 launches.
+- Three classes fit 6,820 queries per span: 2 spans and 6 launches.
+
+**Ten planner evaluations of eight active groups in three gain classes** therefore need
+8,960 launches per group but 1,680 consolidated. The tiny-model tests confirm the counting
+rule. GPU time saved has not been measured: launch count is not wall time, and the union
+partitions are wider.
+
+## Diagnostics
+
+`diagnostics` stays off by default. It never changes the executed partitions: the
+diagnostics-on output is bitwise the diagnostics-off output.
+
+Per (evaluation, block) it accumulates FP64 device sums, read once per entry after the pass.
+The summary reports:
+
+**Target mass.**
+
+- `mass_native`: the weighted groups' joint mass under native attention.
+- `mass_adjusted`: after `text_attention_gain` and compensation.
+- `mass_effective`: their share of the text mixture ASAG receives, times the text mass it
+  receives (per mass policy).
+
+**Text-partition decomposition (selective_log_odds).**
+
+- `text_mass_native → text_mass_adjusted → text_mass_applied`.
+- `log_mass_shift_requested`: the mean `log S`.
+- `log_mass_shift_applied`: 0 with `preserve_text_mass`.
+- `mixture_shift_rms`: `‖T_out − T‖`, 0 with `mass_only`.
+
+**Displacements.** `asag_rms` and `total_rms`, and the residual magnitudes of
+`independent_residual`.
+
+**Per partition.** Masses per executed partition, under its label: a group name, or `a+b`
+for an equal-gain class. A class's masses cannot be split by group; use
+`consolidation = off` for per-group values.
+
+Attention mass is not semantic adherence and not causal importance. These quantities
+describe the operator, not the image.
+
+Diagnostics cost device reductions per chunk and one sigma read per evaluation. Compare
+runtime only with diagnostics off.
+
+## Provenance
+
+`provenance` (Prompt Weighting and Token Guidance) records every guided pass:
+
+- `log` writes one JSON line to the log;
+- `log_and_file` also writes it atomically under `<output>/krea2_semantic_provenance/`.
+
+The record contains:
+
+- **Prompts:** the clean prompt actually encoded and the annotated prompt.
+- **Targets:** every group with its occurrence spans, token rows, token ids and pieces;
+  conditioning fingerprints.
+- **Effective configuration:** each active group's gain, stage scope, window, schedule and
+  blocks; mode, mass policy and consolidation; the ASAG configuration and sigma window.
+- **Pass:** stage role, image- and text-token counts, the pass's sampler sigma grid, and
+  per-evaluation sigma and ASAG weight.
+- **Execution:** execution routes, attention dispatch routes, and partition and launch
+  counters.
+- **Context:** seed, sampler, scheduler, steps, regeneration mode and stage sizes, as passed
+  by **Krea 2 Turbo Flow-Aligned Regenerate**.
+- **Implementation:** package version, the git revision of the package checkout when it is
+  one, and a SHA-256 digest of the semantic-guidance sources. The digest identifies the code
+  even without git.
+
+The record is built from the values the sampler actually received. Prompt managers that
+substitute text or settings at run time are therefore recorded as executed.
+
+With provenance on, the sampler grid is read once per pass and the sigma once per evaluation (host transfers, never per block). A failed file write is logged as an error and does not abort the generation; the record is still in the log. Status of other
+model patches (ModeExplorer, ReDiverse, Spectrum forecasts) is not inferred here. Their own
+logs report it. The attention dispatch routes in the record show which attention backend
+served each block.
+
+Image-metadata extensions commonly take the prompt from the literal `text` widget of the
+node feeding the sampler's `positive` input. They take steps and seed from literal widgets of
+the sampler nodes they recognise. When those values arrive through links (for example from a
+prompt or state manager) or from a sampler they do not recognise, their fields stay empty.
+Some extensions then drop the whole parameter block. That behaviour belongs to the extension
+and is not changed by this package. The provenance record above does not depend on it.
+
+## Reference configuration
+
+The following configuration is preserved as a regression fixture. The tests reproduce its
+operator on the tiny native model, both from inline annotations and from explicit targets.
+
+Prompt (inline form):
+
+```
+(frdrk_rntz:4@identity), short brown hair, green patterned sleeveless dress, long necklace,
+crossbody bag, by the railing, sea and island, (overcast light:4@lighting),
+(subdued lighting:4@lighting), (soft shadows:4@lighting), (winking:1@expression),
+(three-quarter body:2@framing), realistic, (natural skin texture:2@skin),
+(fine facial details:2@facial_detail), (detailed eyes:2@facial_detail),
+(intricate fabric texture:2@texture), (sharp focus:1.5@clarity),
+(natural color reproduction:2@color), (subtle tonal transitions:2@color)
+```
+
+(one line in practice). The clean prompt is byte-identical to the unannotated prompt, so the
+conditioning is unchanged.
+
+**Explicit-target form.**
+
+- Semantic Text Encode `targets`:
+
+  ```
+  identity: frdrk_rntz
+  lighting: overcast light | subdued lighting | soft shadows
+  framing: three-quarter body
+  expression: winking
+  skin: natural skin texture
+  facial_detail: fine facial details | detailed eyes
+  texture: intricate fabric texture
+  clarity: sharp focus
+  color: natural color reproduction | subtle tonal transitions
+  ```
+
+- Token Guidance: `mode = selective_log_odds`, `gain = 1`, and
+
+  ```
+  group_gains = identity=4, lighting=4, framing=2, expression=1, skin=2, facial_detail=2,
+                texture=2, clarity=1.5, color=2
+  ```
+
+**Token guidance settings.**
+
+- window `[0, 1]`, `constant` schedule;
+- `stage_scope = planner_only`, `blocks = all`;
+- `projection = off`, `diagnostics = off`, `partition_chunk_mb = 256`;
+- `mass_policy = coupled`.
+
+`consolidation` is `exact_equal_gain` by default. Set `off` to reproduce the earlier
+per-group execution bitwise.
+
+**Resolved rows** (real Krea 2 tokenizer, this prompt):
+
+| Group | Rows |
+|---|---:|
+| identity | 6 |
+| lighting | 7 |
+| framing | 3 |
+| expression | 2 |
+| skin | 3 |
+| facial_detail | 5 |
+| texture | 3 |
+| clarity | 2 |
+| color | 7 |
+
+That gives eight active groups in three gain classes:
+
+- gain 4: 13 rows;
+- gain 2: 21 rows;
+- gain 1.5: 2 rows;
+- expression at gain 1 is neutral.
+
+A longer prompt, or one with repeated occurrences, resolves to more rows. The rows of any
+prompt are listed in `targets_json` and in the provenance record.
+
+**ASAG.**
+
+- `strength = 2.1`, `text_attention_gain = 1.25`;
+- `reference_mode = provided_conditioning` with the appearance-reference conditioning;
+- `content_strength = 0`, `competition_strength = 1`;
+- `competition_basis = continuous`, `competition_anchor = 1`;
+- `normalization = correction_l2`, `correction_limit = 1`;
+- window `[0, 1]`, `constant` schedule, `stage_scope = all`;
+- `execution = partitioned_int8`, `anchored_fast_path = arithmetic_only`;
+- `resolution_compensation = 0`.
+
+**Scale-Locked sampler.**
+
+- `regeneration_mode = trajectory_auto`, `stage_planning = auto_two_passes`;
+- `planner_megapixels = 2`, `composition_lock_sigma = 0.40`, `max_stage_upscale = 3`;
+- `first_stage_source = completed_planner_independent_noise`, `first_stage_blend = 1`;
+- `first_stage_upscale = configured`, `latent_upscale_method = sesqui_wan21`;
+- `first_stage_steps = 4`, `first_stage_start_sigma = 0.35`;
+- `restart_stage_steps = 2`, `restart_noise = independent`;
+- `highres_min_step_fraction = 0.1`;
+- all lock, fidelity and detail strengths `0`;
+- Euler / simple, 10 planner steps.
+
+## Compatibility and migration
+
+- **Node identifiers and widgets.** Existing node identifiers and widget positions are
+  unchanged.
+  - Token Guidance gains four widgets after `partition_chunk_mb`: `group_overrides`,
+    `mass_policy`, `consolidation`, `provenance`.
+  - Semantic Text Encode gains the optional `inline_weights` (off).
+  - Saved workflows load with the new widgets at their defaults.
+- **Defaults and changes.**
+  - Neutral defaults: `mass_policy = coupled`, `provenance = off`, no overrides.
+  - `consolidation = exact_equal_gain` is the one default that changes execution. Same
+    operator, fewer launches, results equal to rounding. `off` restores the earlier
+    execution bitwise.
+- **Plain prompts.** The unannotated, untargeted path is plain native encoding. With inline
+  weighting on, an unannotated prompt encodes as written, after NFC and the inline escapes.
+  Parenthesized text without a gain is rejected, not passed through.
+- **Diagnostics.** Per-group diagnostics are keyed by executed partition. With equal-gain
+  classes, the labels join group names; set `consolidation = off` for per-group masses as
+  before.
+- **Semantic metadata.** It carries the clean and annotated prompt and each group's source
+  and inline gain (metadata version 2).
+- **Moving an explicit-target workflow to inline weights.** Replace Semantic Text Encode
+  with Weighted Prompt Encode, annotate the target phrases with their gains (`@name` keeps
+  the group names), and replace Token Guidance with Prompt Weighting. Set the same
+  `stage_scope`. Explicit targets match every whole-word occurrence; inline annotations
+  weight only the annotated ones, so annotate every occurrence that the explicit form
+  selected.
+
+## Qualification protocol
+
+CPU tests and CI establish operator correctness, not image quality. The following protocol
+qualifies image behaviour on the real model.
+
+### Rules
+
+- **Hold fixed:** seed, clean prompt text, LoRA coefficients, reference conditioning,
+  resolution, sampler and every unrelated guidance setting, unless the arm changes it.
+- **Record:** run each arm with `provenance = log_and_file`, and compare the records before
+  comparing images.
+- **Seeds:** use paired seeds, at least 8 per arm for a qualitative claim. Include seeds where
+  the baseline succeeds and seeds where it fails.
+- **Reporting:** report per-seed outcomes and their distribution, not a best example.
+- **Planner first.** Compare completed planner outputs (the sampler's `lowres_planner`) first.
+  They reproduce the planner geometry, model patches, schedule and guidance of the full run at
+  a fraction of the cost.
+- **Refinement arms** must reuse the same completed planner with
+  `first_stage_source = completed_planner_independent_noise` and a fixed seed. Differences
+  between independently generated planners are not refinement effects.
+
+### Arms
+
+| Arm | Change from the reference configuration |
+|---|---|
+| A | No Prompt Weighting (ASAG only) |
+| B | Reference configuration, `consolidation = off` |
+| C | Reference configuration (`exact_equal_gain`) |
+| D | C with `mass_policy = preserve_text_mass` |
+| E | C with `mass_policy = mass_only` |
+| F | C with skin, facial_detail, texture, clarity, color at `stage=refinement_only` |
+| G | C with skin, facial_detail, texture at `stage=final_only` |
+| H | Mixed: identity and framing planner_only, lighting planner_and_intermediate, detail groups refinement_only |
+
+What each comparison tests:
+
+- **B vs C:** consolidation must not change images visibly. Pixel differences should be at
+  rounding level. Also compare runtime and peak memory.
+- **C vs D vs E:** separates the redistribution and the text-mass effects of the selective
+  rewrite.
+- **F, G, H vs C:** whether moving detail groups out of the planner keeps detail without
+  enlarging the subject. Refinement guidance costs more launches per pass, because
+  refinement grids are larger. Measure that cost.
+
+### Single-concept panels
+
+Run each panel against the clean prompt at gains 0.5, 1, 2 and 4, where meaningful:
+
+| Class | Panel |
+|---|---|
+| Continuous lighting | bright daylight versus subdued overcast; weight one, then the other |
+| Localized expression | winking; check that one eye stays open at each gain |
+| Identity | the identity LoRA with matched prompt and seed |
+| Framing | three-quarter versus full body; subject size and camera distance |
+| Fine texture | skin and fabric phrases |
+| Color | one specific color attribute, and natural color reproduction |
+| Composition | subject count; duplicated anatomy |
+| Interaction | the full reference configuration versus each single group alone |
+
+### Measurements
+
+**Prompt adherence and anatomy** (blinded preference or pass/fail per criterion):
+
+- prompt-specific success;
+- identity likeness;
+- facial anatomy;
+- eye state;
+- subject count and duplicated anatomy.
+
+**Image measurements:**
+
+- subject bounding-box area and position;
+- mean luminance and the luminance histogram of the subject region;
+- skin and fabric detail (blinded preference);
+- color fidelity.
+
+**Costs:** wall time per pass and peak VRAM.
+
+Global image similarity alone is insufficient, and so are attention statistics alone.
+
+### Model-patch isolation
+
+When the stack includes ModeExplorer feature guidance or ReDiverse, separate:
+
+- each alone;
+- both;
+- a route-matched sham;
+- semantic weighting on and off.
+
+Early clean-latent previews are predictions of the clean image, not the sampling state, and
+are not evidence on their own.
+
+## Adaptive guidance: assessment
+
+An automatic controller that chooses gains per concept would need a signal that predicts
+whether a concept is under-expressed in the image. None of the available measurements has
+been shown to do that.
+
+**Candidate signals, and why none is reliable yet:**
+
+- **Target attention mass, native or effective.** It describes the operator, not the
+  image. A phrase can render correctly at low mass and fail at high mass. A controller that
+  equalizes mass would amplify everything already well represented.
+- **Mixture displacement and log-mass shift.** Same objection: they measure the cause, not
+  the effect.
+- **Contextual localization and LoRA-response probes.** These are offline measurements at
+  frozen states. They indicate where an intervention acts, not whether the image needs it.
+- **External image scoring** (detectors for eye state, subject count, face similarity to a
+  reference). These measure outcomes. They need a decoded image per adjustment, so they
+  suit offline gain search, not in-loop control.
+
+**Evidence required.** A causal link, across seeds and prompts, between a signal measured
+during sampling and the image outcome. The signal must predict, before the gain changes,
+which concept will fail.
+
+**Minimal discriminating experiment.**
+
+- For one concept class (expression or subject count), record per-evaluation group masses
+  for 32 paired seeds at gain 1.
+- Score the decoded images for that concept.
+- Test whether any planner-time mass statistic separates failing from succeeding seeds
+  (AUC > 0.75), and whether it still does at a second prompt.
+
+Without such a signal, adaptive guidance is deferred. No production heuristic is provided.
+
+## What is and is not verified
+
+**Verified by tests.** The tests run on CPU against FP64 references, the real Krea 2
+tokenizer, and the real ComfyUI Krea 2 transformer at tiny size with a stand-in text
+encoder.
+
+- **Inline grammar.** Spans, names, escapes, decimal gains and NFC; every rejection listed
+  above.
+- **Real-tokenizer resolution.** Equivalence of the clean prompt with native encoding.
+  Occurrence-specific spans for repeated phrases with different gains. Unicode and escape
+  handling. Mid-token spans rejected. Inline/explicit coexistence and overlap rejection.
+  Equal rows for the inline and explicit forms of the reference configuration.
+- **Equal-gain unions.**
+  - Union partitions equal separate group partitions for every mass policy, in FP64, FP32,
+    BF16 and FP16 partition dtypes.
+  - Equal to dense attention with additive key bias, including mixed amplification and
+    attenuation.
+  - The partition builder merges only exactly equal effective gains, excludes neutral and
+    out-of-window groups, and follows block multipliers.
+- **Mass policies.** Each policy against dense references. The policies differ on the native
+  runtime, and their diagnostics are consistent.
+- **Per-group configuration.** Override parsing, inheritance, per-group windows and stages,
+  per-role restriction without mutation, the per-group composed-gain floor, and per-window
+  forecaster regimes.
+- **Bitwise equalities.**
+  - The inline and explicit forms of the reference configuration give bitwise equal sampled
+    outputs.
+  - `consolidation = off` is bitwise equal to the per-group implementation it replaces. This
+    was checked once against the previous revision; within one build, CI checks agreement of
+    `exact_equal_gain` with `off` to rounding.
+  - Diagnostics and provenance do not change the output.
+- **Counters and records.** Launch and span counters, and the provenance record (contents and
+  atomic file).
+
+**Not verified:**
+
+- GPU runtime and memory of consolidated versus per-group execution, and of refinement-stage
+  weighting at production resolutions.
+- `partitioned_int8` together with token guidance on GPU.
+- Any image-quality effect of the mass policies, per-group stages or consolidation. The
+  protocol above defines the tests.
+- Behaviour of the frontend helper that greys out inapplicable Token Guidance controls, in a
+  running ComfyUI frontend. It is display-only; the backend validation is authoritative.

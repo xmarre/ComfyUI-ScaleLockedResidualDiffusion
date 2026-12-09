@@ -242,9 +242,9 @@ def node_checks(torch, base, model, package, package_name):
     requests = []
     original_report = nodes_module._report_krea2_nag
 
-    def capture(request):
+    def capture(request, context=None):
         requests.append(request)
-        return original_report(request)
+        return original_report(request, context)
 
     nodes_module._report_krea2_nag = capture
 

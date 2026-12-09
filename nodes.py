@@ -350,8 +350,11 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
     return settings
 
 
-def _report_krea2_nag(request) -> None:
-    """Log per-stage NAG execution and reject a NAG run that guided nothing."""
+def _report_krea2_nag(request, context=None) -> None:
+    """Log per-stage NAG execution and reject a NAG run that guided nothing.
+
+    ``context`` (seed, sampler, ...) is recorded in the semantic guidance provenance when it is enabled.
+    """
     if request is None:
         return
     guided = inert = 0
@@ -382,6 +385,7 @@ def _report_krea2_nag(request) -> None:
             logger.info("Krea 2 ASAG diagnostics pass %d (%s): %s", index, owner.stage_role, diagnostics)
         krea2_nag.report_resolution(owner, "pass%d-%s" % (index, owner.stage_role))
         krea2_nag.report_token_guidance(owner, "pass%d-%s" % (index, owner.stage_role))
+        krea2_nag.report_provenance(owner, "pass%d-%s" % (index, owner.stage_role), context=context)
         if stats.active_forwards == 0:
             if stats.inert_forwards:
                 logger.warning(
@@ -1200,7 +1204,10 @@ class Krea2TurboFlowAlignedRegenerate:
                 **({"first_stage_upscale": first_stage_upscale} if first_stage_upscale != "interpolate" else {}),
                 **({"first_stage_start_sigma": first_stage_start_sigma} if first_stage_start_sigma else {}),
             )
-        _report_krea2_nag(nag_request)
+        _report_krea2_nag(nag_request, {"node": "Krea2TurboFlowAlignedRegenerate", "seed": int(seed),
+                                        "steps": steps, "sampler_name": sampler_name, "scheduler": scheduler,
+                                        "regeneration_mode": regeneration_mode, "stage_hw": list(stage_hw),
+                                        "planner_megapixels": float(planner_megapixels)})
         output, denoised_output = result.output, result.denoised_output
         if patch_lattice_correction == "final_latent":
             shared = denoised_output is output

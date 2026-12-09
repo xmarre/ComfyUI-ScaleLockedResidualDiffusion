@@ -52,6 +52,9 @@ on:
       - "tests/smoke_krea2_semantic.py"
       - "workflows/krea2-semantic-guidance.api.json"
       - "docs/krea2-semantic-guidance.md"
+      - "docs/krea2-prompt-weighting.md"
+      - "workflows/krea2-prompt-weighting.api.json"
+      - "js/**"
       - ".github/workflows/krea2-tests.yml"
   push:
     branches: [main]
@@ -105,6 +108,9 @@ on:
       - "tests/smoke_krea2_semantic.py"
       - "workflows/krea2-semantic-guidance.api.json"
       - "docs/krea2-semantic-guidance.md"
+      - "docs/krea2-prompt-weighting.md"
+      - "workflows/krea2-prompt-weighting.api.json"
+      - "js/**"
       - ".github/workflows/krea2-tests.yml"
 
 jobs:

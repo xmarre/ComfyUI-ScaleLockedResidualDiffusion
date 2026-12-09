@@ -10,25 +10,35 @@ attribute, can then lose influence relative to the rest of the prompt. Token gui
 reinforces or attenuates those tokens without changing the global operator. The mechanism
 is general: a group can be any set of phrases in the prompt.
 
-Four nodes are provided:
+Six nodes are provided:
 
 | Node | Role |
 |---|---|
-| **Krea 2 Semantic Text Encode (Scale-Locked)** | Encodes the prompt exactly as `CLIPTextEncode` does. Resolves the target phrases to conditioning rows and attaches provenance-checked metadata. Optionally encodes a matched counterfactual prompt. |
-| **Krea 2 Token Guidance (Scale-Locked)** | Per-group gains, operator mode, sigma window, schedule, stage scope, blocks, bound and budget. Takes an optional `asag` input. Its output connects wherever a `KREA2_ASAG` input is accepted. |
+| **Krea 2 Weighted Prompt Encode (Scale-Locked)** | Production interface. Parses inline `(phrase:gain)` annotations, encodes the clean prompt exactly as `CLIPTextEncode` does and resolves each annotated occurrence to its conditioning rows. |
+| **Krea 2 Prompt Weighting (Scale-Locked)** | Production interface. Applies the annotated gains with `selective_log_odds`, with stage scope, per-group overrides, mass policy, diagnostics and provenance. Takes an optional `asag` input. |
+| **Krea 2 Semantic Text Encode (Scale-Locked)** | Encodes the prompt exactly as `CLIPTextEncode` does. Resolves explicit target phrases (and, optionally, inline annotations) to conditioning rows and attaches provenance-checked metadata. Optionally encodes a matched counterfactual prompt. |
+| **Krea 2 Token Guidance (Scale-Locked)** | Full research control: per-group gains, operator mode, sigma window, schedule, stage scope, blocks, bound, budget, per-group overrides, mass policy, consolidation and provenance. Takes an optional `asag` input. Its output connects wherever a `KREA2_ASAG` input is accepted. |
 | **Krea 2 LoRA Response Probe (Scale-Locked)** | Research probe. Measures how a guidance configuration changes the velocity response to a LoRA at frozen states. |
 | **Krea 2 Contextual Localization Probe (Scale-Locked)** | Research probe. Measures how far a target edit spreads through the text encoder and the DiT text adapter. |
 
-An example API-format workflow is
-[`workflows/krea2-semantic-guidance.api.json`](../workflows/krea2-semantic-guidance.api.json).
+Inline weighting syntax, per-group schedules and stages, mass policies, equal-gain
+partition consolidation, provenance records, a reference configuration and a qualification
+protocol are documented in [Krea 2 prompt weighting](krea2-prompt-weighting.md).
 
-## Prompt weighting syntax has no effect on Krea 2
+Example API-format workflows are
+[`workflows/krea2-prompt-weighting.api.json`](../workflows/krea2-prompt-weighting.api.json)
+and [`workflows/krea2-semantic-guidance.api.json`](../workflows/krea2-semantic-guidance.api.json).
+
+## Conventional prompt weighting syntax has no effect on Krea 2
 
 ComfyUI's Krea 2 tokenizer formats the prompt into the chat template and tokenizes the
 whole templated text in one call with prompt weighting disabled (`disable_weights=True`).
-Writing `(trigger:1.3)` does not weight anything: the parentheses and the number become
-ordinary text tokens. Token guidance does not interpret that syntax either. Gains are set
-on the Token Guidance node, per named group.
+In a plain `CLIPTextEncode`, writing `(trigger:1.3)` does not weight anything: the
+parentheses and the number become ordinary text tokens. The Weighted Prompt Encode node
+(and Semantic Text Encode with `inline_weights` on) parses that syntax instead, removes it
+from the encoded text, and turns each annotation into an attention-odds gain applied by
+Prompt Weighting or Token Guidance; see
+[Krea 2 prompt weighting](krea2-prompt-weighting.md#inline-syntax).
 
 ## Target resolution
 

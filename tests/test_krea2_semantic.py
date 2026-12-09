@@ -471,3 +471,239 @@ def test_counterfactual_provenance_binds_both_tensors():
     nag.verify_matched_sources(cfg, [positive])
     with pytest.raises(nag.Krea2NAGUnsupported, match="different positive"):
         nag.verify_matched_sources(cfg, [positive * 2.0])
+
+
+# ---------------------------------------------------------------------------
+# Inline weighting grammar
+# ---------------------------------------------------------------------------
+def test_inline_grammar_spans_names_and_escapes():
+    p = sem.parse_inline("(a cat:2), on (a mat:0.5@floor), \\(lit\\), (ratio 16\\:9:1.5), ( padded :1), (a cat:4)")
+    assert p.clean == "a cat, on a mat, (lit), ratio 16:9,  padded , a cat"
+    got = [(a.phrase, p.clean[a.start:a.end], a.gain, a.name) for a in p.annotations]
+    assert got == [("a cat", "a cat", 2.0, "a_cat"), ("a mat", "a mat", 0.5, "floor"),
+                   ("ratio 16:9", "ratio 16:9", 1.5, "ratio_16_9"), ("padded", "padded", 1.0, "padded"),
+                   ("a cat", "a cat", 4.0, "a_cat_2")]
+    # Repeated identical phrases: one group per annotation, each with its own span and gain.
+    groups = {name: (spans, gain) for name, _, spans, gain in p.groups()}
+    assert groups["a_cat"] == ([("a cat", 0, 5)], 2.0) and groups["a_cat_2"][1] == 4.0
+    assert groups["a_cat_2"][0][0][1] == len(p.clean) - 5
+    # Named groups collect several annotations with one gain; unnamed names avoid explicit names.
+    q = sem.parse_inline("(x:2@g), (y:2@g), (g:3)")
+    assert [(n, ph) for n, ph, _, _ in q.groups()] == [("g", ("x", "y")), ("g_2", ("g",))]
+    # Decimal gains, NFC normalization.
+    assert sem.parse_inline("(a:.5)").annotations[0].gain == 0.5
+    assert sem.parse_inline("(Café:2)").clean == "Café"
+
+
+@pytest.mark.parametrize("text, match", [
+    ("((a:2):3)", "nested"), ("(a (b:2):3)", "nested"), ("(cat)", "not an inline weight"),
+    ("(cat:)", "not an inline weight"), ("(cat:x)", "not an inline weight"), ("(cat:-1)", "not an inline weight"),
+    ("(cat:1e1)", "not an inline weight"), ("(cat:4.5)", "outside"), ("(cat:0.25)", "outside"),
+    ("(:2)", "empty phrase"), ("(  :2)", "empty phrase"), ("a)", "unbalanced"), ("(a:2", "unbalanced"),
+    ("(a:2@bad name)", "not an inline weight"), ("(a:2@g) (b:3@g)", "different gains"),
+    ("(a\\:2)", "not an inline weight"), ("(e:2)́", "combining character"),
+])
+def test_inline_grammar_rejects(text, match):
+    with pytest.raises(sem.SemanticUnsupported, match=match):
+        sem.parse_inline(text).groups()
+
+
+def test_inline_without_annotations_is_the_text():
+    p = sem.parse_inline("a plain prompt: with colons, 3:2 ratio")
+    assert p.clean == "a plain prompt: with colons, 3:2 ratio" and not p.annotations
+
+
+def test_group_overrides_parsing():
+    gains, overrides = sem.parse_group_overrides(
+        "# comment\nskin: stage=refinement_only gain=2\nframing: sigma_start=1 sigma_end=0.6 schedule=linear_decay "
+        "blocks=0-13:1.5,14-27")
+    assert gains == {"skin": 2.0}
+    assert overrides == (sem.GroupOverride("skin", stage_scope="refinement_only"),
+                         sem.GroupOverride("framing", sigma_start=1.0, sigma_end=0.6, schedule="linear_decay",
+                                           blocks="0-13:1.5,14-27"))
+    for bad in ("skin stage=all", "skin: color=red", "skin: stage=all stage=all", "a: gain=x", "a: gain=2\na: stage=all",
+                "a:"):
+        with pytest.raises(sem.SemanticUnsupported):
+            sem.parse_group_overrides(bad)
+
+
+# ---------------------------------------------------------------------------
+# Per-group schedules, mass policy, consolidation
+# ---------------------------------------------------------------------------
+def _multi(**kw):
+    meta = _meta(rows=16, groups=(("a", (1, 2)), ("b", (4,)), ("c", (6, 7)), ("d", (9,))))
+    groups = kw.pop("groups", (("a", (1, 2), 2.0), ("b", (4,), 2.0), ("c", (6, 7), 0.5), ("d", (9,), 1.0)))
+    return _token(metadata=meta, groups=groups, mode=kw.pop("mode", "selective_log_odds"), **kw)
+
+
+def test_group_schedules_inherit_and_override():
+    t = _multi(stage_scope="planner_only", sigma_start=0.9, sigma_end=0.1,
+               group_overrides=(sem.GroupOverride("b", stage_scope="refinement_only", sigma_end=0.5),
+                                sem.GroupOverride("c", blocks="0:1,1:0")))
+    a, b, c = t.active_schedules
+    assert (a.stage_scope, a.sigma_start, a.sigma_end, a.blocks) == ("planner_only", 0.9, 0.1, "all")
+    assert (b.stage_scope, b.sigma_start, b.sigma_end) == ("refinement_only", 0.9, 0.5)
+    assert c.blocks == "0:1,1:0" and c.window == a.window
+    assert t.slots == 2 and t.slot_of == (0, 1, 0) and not t.constant
+    assert t.weights(0.7) == (1.0, 1.0) and t.weights(0.3) == (1.0, 0.0) and t.weights(0.95) == (0.0, 0.0)
+    assert t.group_block_multipliers(2) == ((1.0, 1.0, 1.0), (1.0, 1.0, 0.0))
+    with pytest.raises(RuntimeError):
+        t.weight(0.5)       # several slots: weights() only
+    # Stage restriction: a new configuration with only the groups acting in the role.
+    planner = t.for_stage("planner", False)
+    assert [g[0] for g in planner.groups] == ["a", "c"] and [o.name for o in planner.group_overrides] == ["c"]
+    final = t.for_stage("final", False)
+    assert [g[0] for g in final.groups] == ["b"] and final.slots == 1
+    assert t.for_stage("native", True) is None and [g[0] for g in t.groups] == ["a", "b", "c", "d"]
+    assert t.stage_enabled("final", False) and t.stage_enabled("planner", False)
+    with pytest.raises(sem.SemanticUnsupported, match="not guided"):
+        _multi(group_overrides=(sem.GroupOverride("zz", stage_scope="all"),))
+    with pytest.raises(sem.SemanticUnsupported, match="sigma window"):
+        _multi(group_overrides=(sem.GroupOverride("a", sigma_start=0.2, sigma_end=0.4),))
+
+
+def test_shared_schedule_keeps_one_slot_and_the_old_weight():
+    t = _multi(sigma_start=0.8, sigma_end=0.2, schedule="linear_decay")
+    assert t.slots == 1 and t.slot_of == (0, 0, 0)
+    for sigma in (0.9, 0.8, 0.5, 0.2, 0.1):
+        assert t.weights(sigma) == (t.weight(sigma),)
+    assert _multi().constant and _multi().weights(None) == (1.0,)
+
+
+def test_mass_policy_and_consolidation_validation():
+    for policy in sem.MASS_POLICIES:
+        assert _multi(mass_policy=policy).mass_policy == policy
+    with pytest.raises(sem.SemanticUnsupported, match="selective_log_odds"):
+        _multi(mode="independent_residual", mass_policy="mass_only")
+    with pytest.raises(sem.SemanticUnsupported):
+        _multi(mass_policy="half")
+    with pytest.raises(sem.SemanticUnsupported):
+        _multi(consolidation="approximate")
+
+
+def test_per_group_composed_floor_uses_each_groups_blocks():
+    ok = asag.ASAGConfig(strength=0.0, execution="partitioned", token_guidance=_multi(
+        group_overrides=(sem.GroupOverride("c", blocks="0:1,1:0"),)))
+    plan = ok.plan(2, "planner")
+    assert plan.token_groups == ((1.0, 1.0, 1.0), (1.0, 1.0, 0.0)) and plan.token == (1.0, 1.0)
+    with pytest.raises(asag.ASAGUnsupported, match="'c'"):
+        asag.ASAGConfig(strength=0.0, execution="partitioned", token_guidance=_multi(
+            group_overrides=(sem.GroupOverride("c", blocks="0:1.5,1:0"),))).plan(2, "planner")
+
+
+def _union_parts(q, kt, vt, classes):
+    out = []
+    for rows, log_gain in classes:
+        idx = torch.tensor(sorted(rows))
+        h, lse = _attn(q, kt[:, :, idx], vt[:, :, idx])
+        out.append((h, lse, log_gain))
+    return out
+
+
+# The rewrite accumulates in FP32 (inputs of any float dtype); group outputs carry the kernel's dtype.
+@pytest.mark.parametrize("dtype, tol", [(torch.float64, 3e-6), (torch.float32, 3e-6),
+                                        (torch.bfloat16, 2e-2), (torch.float16, 3e-3)])
+def test_equal_gain_union_partition_equals_separate_groups(dtype, tol):
+    # Disjoint groups a, b (gain 2) and c (gain 0.5): the union of a and b with one log gain is the
+    # same operator as a and b separately, in every policy; equal to the dense biased reference.
+    q, kt, vt, _, _ = _qkv(11, lt=12)
+    groups = [((1, 2), 2.0), ((4, 9), 2.0), ((6, 7), 0.5)]
+    t, lse = _attn(q, kt, vt)
+    separate = [(h.to(dtype), l.float(), g) for h, l, g in _parts(q, kt, vt, groups)]
+    union = [(h.to(dtype), l.float(), g) for h, l, g in
+             _union_parts(q, kt, vt, [((1, 2, 4, 9), math.log(2.0)), ((6, 7), math.log(0.5))])]
+    ref, ref_lse = _dense_selective(q, kt, vt, groups)
+    for policy in sem.MASS_POLICIES:
+        a = sem.selective_partition(t.to(dtype), lse.float(), separate, policy)
+        b = sem.selective_partition(t.to(dtype), lse.float(), union, policy)
+        assert torch.allclose(a[0].double(), b[0].double(), atol=tol, rtol=0), policy
+        assert torch.allclose(a[1].double(), b[1].double(), atol=max(tol, 1e-6), rtol=0), policy
+        if policy == "coupled":
+            assert torch.allclose(b[0].double(), ref, atol=tol + 2e-6, rtol=0)
+            assert torch.allclose(b[1].double(), ref_lse, atol=2e-6)
+        assert torch.isfinite(b[0]).all() and torch.isfinite(b[1]).all()
+
+
+def test_mass_policies_against_dense_references():
+    q, kt, vt, ki, vi = _qkv(13, lt=10)
+    groups = [((0, 3), 4.0), ((5,), 0.5)]
+    t, lse = _attn(q, kt, vt)
+    parts = _parts(q, kt, vt, groups)
+    ref_t, ref_lse = _dense_selective(q, kt, vt, groups)
+    coupled = sem.selective_partition(t, lse, parts, "coupled")
+    preserve = sem.selective_partition(t, lse, parts, "preserve_text_mass")
+    mass_only = sem.selective_partition(t, lse, parts, "mass_only")
+    assert torch.allclose(coupled[0].double(), ref_t, atol=3e-6) and torch.allclose(coupled[1], ref_lse, atol=1e-12)
+    # preserve_text_mass: reweighted mixture, native log-mass; mass_only: native mixture, reweighted log-mass.
+    assert torch.allclose(preserve[0].double(), ref_t, atol=3e-6) and torch.equal(preserve[1], lse)
+    assert mass_only[0] is t and torch.allclose(mass_only[1], ref_lse, atol=1e-12)
+    assert torch.allclose(coupled[2], ref_lse - lse, atol=1e-12)
+    # Joint [text | image] outputs: coupled = dense biased attention; the controls swap one factor.
+    i, lse_i = _attn(q, ki, vi)
+    joint = lambda tt, ll: ops.combine_partitions(((tt, ll), (i, lse_i)))[0]  # noqa: E731
+    dense, _ = _attn(q, torch.cat((kt, ki), 2), torch.cat((vt, vi), 2),
+                     torch.cat((torch.tensor([math.log(4.0) if r in (0, 3) else math.log(0.5) if r == 5 else 0.0
+                                              for r in range(10)], dtype=torch.float64),
+                                torch.zeros(ki.shape[2], dtype=torch.float64))))
+    assert torch.allclose(joint(coupled[0].double(), coupled[1]), dense, atol=3e-6)
+    assert not torch.allclose(joint(preserve[0].double(), preserve[1]), dense, atol=1e-3)
+    assert not torch.allclose(joint(*mass_only[:2]), dense, atol=1e-3)
+    # Neutral partitions: every policy is the native partition.
+    for policy in sem.MASS_POLICIES:
+        out = sem.selective_partition(t, lse, [(h, l, 0.0) for h, l, _ in parts], policy)
+        assert torch.equal(out[1], lse) and torch.allclose(out[0].double(), t, atol=1e-6)
+
+
+class _PartitionOwner:
+    """The attributes Krea2NAG.token_partitions reads (no model)."""
+
+    def __init__(self, token):
+        self._token = token
+        self._token_groups = tuple((n, torch.tensor(r), math.log(g)) for n, r, g in token.active_groups)
+        self._device_context, self._token_plans = {}, {}
+
+    def token_rows(self, device):
+        return nag.Krea2NAG.token_rows(self, device)
+
+
+def test_token_partitions_group_exact_equal_effective_gains():
+    t = _multi(sigma_start=1.0, sigma_end=0.0,
+               group_overrides=(sem.GroupOverride("b", sigma_start=0.8, sigma_end=0.0, schedule="linear_decay"),))
+    owner = _PartitionOwner(t)
+    parts = lambda w, m=(1.0, 1.0, 1.0): nag.Krea2NAG.token_partitions(owner, w, m, "cpu")  # noqa: E731
+    # b's weight 1 at its window edge: a and b have the same effective log gain -> one union partition.
+    same = parts((1.0, 1.0))
+    assert [(p[2], p[0].tolist()) for p in same] == [((0, 1), [1, 2, 4]), ((2,), [6, 7])]
+    assert same[0][1] == math.log(2.0) and same[1][1] == math.log(0.5)
+    # Diverging schedules: separate partitions; an inactive group (weight 0) gets none.
+    assert [p[2] for p in parts((1.0, 0.5))] == [(0,), (1,), (2,)]
+    assert [p[2] for p in parts((1.0, 0.0))] == [(0,), (2,)]
+    # Block multipliers enter the effective gain; a zero multiplier excludes the group.
+    assert [p[2] for p in parts((1.0, 1.0), (1.0, 0.5, 0.0))] == [(0,), (1,)]
+    assert parts((0.0, 0.0)) == ()
+    # Cached per (weights, multipliers): the same tuple object is returned.
+    assert parts((1.0, 1.0)) is same
+    # consolidation=off: one partition per group, the per-group execution order and gains.
+    off = _PartitionOwner(_multi(consolidation="off"))
+    plain = nag.Krea2NAG.token_partitions(off, (1.0,), (1.0, 1.0, 1.0), "cpu")
+    assert [(p[2], p[0].tolist(), p[1]) for p in plain] == [((0,), [1, 2], math.log(2.0)), ((1,), [4], math.log(2.0)),
+                                                            ((2,), [6, 7], math.log(0.5))]
+    # Effective log gain = (slot weight x block multiplier) x log g, the previous per-group expression.
+    w, m = 0.37, 0.8
+    scaled = nag.Krea2NAG.token_partitions(off, (w,), (m, m, m), "cpu")
+    assert [p[1] for p in scaled] == [(w * m) * math.log(2.0), (w * m) * math.log(2.0), (w * m) * math.log(0.5)]
+
+
+def test_token_summary_labels_partitions():
+    t = _multi(diagnostics=True)
+    width = len(sem.TOKEN_DIAG_FIELDS) + 3 * len(sem.TOKEN_GROUP_FIELDS)
+    vec = torch.zeros(width, dtype=torch.float64)
+    vec[sem.TOKEN_DIAG["mass_samples"]] = 10
+    vec[sem.token_group_index(0, "mass_native")] = 3.0
+    vec[sem.token_group_index(1, "mass_native")] = 1.0
+    entries = {(0, 0): (vec, ops.new_diagnostics("cpu"), ("a+b", "c")),
+               (0, 1): (vec.clone(), ops.new_diagnostics("cpu"), ("a+b", "c"))}
+    summary = sem.summarize_token_diagnostics(entries, t)
+    groups = summary["overall"]["groups"]
+    assert list(groups) == ["a+b", "c"] and groups["a+b"]["mass_native"] == pytest.approx(0.3)
+    assert summary["overall"]["log_mass_shift_requested"] == 0.0

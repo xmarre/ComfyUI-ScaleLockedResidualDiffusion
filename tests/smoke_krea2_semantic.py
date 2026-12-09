@@ -382,6 +382,7 @@ def checks(torch, model, package, package_name):
     assert torch.allclose(whole_out, streamed_out, atol=1e-5, rtol=0), float((whole_out - streamed_out).abs().max())
     assert torch.allclose(whole_out, res_out, atol=1e-5, rtol=0)
     summary["residual"] = {"bounded": diag, "unbounded": big_diag, "selective_masses": sd}
+    summary["weighting"] = weighting_checks(torch, package, nag, sem, clip, token_settings, run, base_asag)
 
     # -- ASAG competition disabled: token guidance alone (no asag input) -------------------------------
     solo = token_settings(None, gain=1.2, execution="partitioned")
@@ -535,7 +536,7 @@ def sampler_checks(torch, model, package, package_name):
     requests = []
     original = nodes_module._report_krea2_nag
 
-    def capture(request):
+    def capture(request, context=None):
         requests.append(request)
         return original(request)
 
@@ -573,6 +574,159 @@ def sampler_checks(torch, model, package, package_name):
     finally:
         nodes_module._report_krea2_nag = original
     return out
+
+
+def weighting_checks(torch, package, nag, sem, clip, token_settings, run, base_asag):
+    """Inline weights, equal-gain consolidation, mass policies and per-group schedules on the native runtime."""
+    out = {}
+    weighted = package.NODE_CLASS_MAPPINGS["Krea2WeightedPromptEncode"]()
+    weighting = package.NODE_CLASS_MAPPINGS["Krea2PromptWeighting"]()
+    text = "photo of (ohwx_person:4@id) woman with (red hair:2@hair), (blue eyes:2@eyes), ohwx_person"
+    cond, clean, report = weighted.encode(clip, text)
+    assert clean == "photo of ohwx_person woman with red hair, blue eyes, ohwx_person"
+    plain = clip.encode_from_tokens_scheduled(clip.tokenize(clean))
+    assert torch.equal(cond[0][0], plain[0][0]), "inline weighting must encode the clean prompt natively"
+    meta = sem.metadata_of(cond)
+    assert meta.annotated_prompt == sem.parse_inline(text).annotated and meta.prompt == clean
+    assert [(g.name, g.gain) for g in meta.groups] == [("id", 4.0), ("hair", 2.0), ("eyes", 2.0)]
+    assert len(meta.group("id").occurrences) == 1     # the unannotated second occurrence is not weighted
+    weights_cfg = lambda **kw: weighting.apply(cond, True, "inherit", kw.pop("group_overrides", ""),  # noqa: E731
+                                               kw.pop("mass_policy", "coupled"), kw.pop("diagnostics", False),
+                                               "off", asag=base_asag)[0]
+
+    def go(settings, **kw):
+        return run(settings, positive=cond, **kw)
+
+    # Inline defaults == explicit group controls (same rows and gains): bitwise equal.
+    inline_out, (_, inline_stats) = go(weights_cfg())
+    explicit = package.NODE_CLASS_MAPPINGS["Krea2TokenGuidance"]().apply(
+        cond, **dict(_token_defaults(package), mode="selective_log_odds", gain=1.0,
+                     group_gains="id=4, hair=2, eyes=2"), asag=base_asag)[0]
+    explicit_out, _ = go(explicit)
+    assert torch.equal(inline_out, explicit_out)
+    # Equal-gain consolidation: hair and eyes (gain 2) share one partition; same operator up to rounding.
+    blocks = inline_stats.token_guided_calls
+    assert inline_stats.token_partition_calls == 3 * blocks and inline_stats.token_execution_partitions == 2 * blocks
+    assert inline_stats.token_kernel_calls == 2 * blocks
+    off = sem.TokenGuidanceConfig(**{**_fields(weights_cfg().asag.token_guidance), "consolidation": "off"})
+    off_settings = _with_token(weights_cfg(), off)
+    off_out, (_, off_stats) = go(off_settings)
+    assert off_stats.token_execution_partitions == 3 * blocks and off_stats.token_kernel_calls == 3 * blocks
+    diff = float((off_out - inline_out).abs().max())
+    assert diff <= 1e-5, diff
+    out["consolidation"] = {"logical": inline_stats.token_partition_calls,
+                            "executed": inline_stats.token_execution_partitions,
+                            "kernel_calls": inline_stats.token_kernel_calls,
+                            "per_group_kernel_calls": off_stats.token_kernel_calls, "max_difference": diff}
+    # Diagnostics never change the executed operator.
+    diag_out, (d_owner, d_stats) = go(weights_cfg(diagnostics=True))
+    assert torch.equal(diag_out, inline_out)
+    d = nag.report_token_guidance(d_owner, "smoke", d_stats)["overall"]
+    assert set(d["groups"]) == {"id", "hair+eyes"} and d["mass_effective"] > d["mass_adjusted"]
+    assert d["log_mass_shift_requested"] > 0.0 and d["log_mass_shift_applied"] == d["log_mass_shift_requested"]
+    assert d["text_mass_applied"] > d["text_mass_adjusted"] > d["text_mass_native"]   # gain 1.25 x selective
+    assert d["mixture_shift_rms"] > 0.0
+    # Mass policies: the two controls differ from the coupled rewrite and from each other.
+    policies = {}
+    for policy in ("preserve_text_mass", "mass_only"):
+        p_out, (p_owner, p_stats) = go(weights_cfg(mass_policy=policy, diagnostics=True))
+        assert not torch.equal(p_out, inline_out)
+        policies[policy] = (p_out, nag.report_token_guidance(p_owner, "smoke", p_stats)["overall"])
+    preserve, mass_only = policies["preserve_text_mass"][1], policies["mass_only"][1]
+    assert not torch.equal(policies["preserve_text_mass"][0], policies["mass_only"][0])
+    assert preserve["log_mass_shift_applied"] == 0.0 and preserve["mixture_shift_rms"] > 0.0
+    assert math.isclose(preserve["text_mass_applied"], preserve["text_mass_adjusted"], rel_tol=1e-12)
+    assert mass_only["mixture_shift_rms"] == 0.0 and mass_only["text_mass_applied"] > mass_only["text_mass_adjusted"]
+    out["mass_policies"] = {k: {n: v[1][n] for n in ("text_mass_adjusted", "text_mass_applied", "mixture_shift_rms",
+                                                    "log_mass_shift_applied")} for k, v in policies.items()}
+    # Per-group sigma windows: hair acts below sigma 0.5 only (sigma 0.6 here): id and eyes act, separately
+    # (gains 4 and 2); the forecaster regime carries one weight per window.
+    windowed = weights_cfg(group_overrides="hair: sigma_start=0.5 sigma_end=0")
+    w_out, (w_owner, w_stats) = go(windowed)
+    blocks = w_stats.token_guided_calls
+    assert w_stats.token_partition_calls == 2 * blocks and w_stats.token_execution_partitions == 2 * blocks
+    assert w_owner.regime({"sigmas": torch.tensor([0.6])})[-1] == ("token", 1.0, 0.0)
+    assert w_owner.regime({"sigmas": torch.tensor([0.4])})[-1] == ("token", 1.0, 1.0)
+    low_out, (_, low_stats) = go(windowed, sigma=0.4)
+    # Below 0.5 every group acts: hair and eyes have equal effective gains again and share a partition.
+    assert low_stats.token_partition_calls == 3 * low_stats.token_guided_calls
+    assert low_stats.token_execution_partitions == 2 * low_stats.token_guided_calls
+    low_ref, _ = go(weights_cfg(), sigma=0.4)
+    assert torch.equal(low_out, low_ref)
+    # Per-group stages: eyes in refinement only, the others in the planner (resolved per role, no mutation).
+    staged = weights_cfg(group_overrides="eyes: stage=refinement_only\nid: stage=planner_only\nhair: stage=planner_only")
+    token = staged.asag.token_guidance
+    planner, final = nag.role_settings(staged, "planner"), nag.role_settings(staged, "final")
+    assert [g[0] for g in planner.asag.token_guidance.groups] == ["id", "hair"]
+    assert [g[0] for g in final.asag.token_guidance.groups] == ["eyes"]
+    assert [g[0] for g in staged.asag.token_guidance.groups] == ["id", "hair", "eyes"] and token is staged.asag.token_guidance
+    # ASAG's own stage scope is all here; outside the token scopes the pass runs ASAG without token guidance.
+    assert nag.role_settings(staged, "native").asag.token_guidance is None
+    p_out, (_, p_stats) = go(staged, stage="planner")
+    assert p_stats.token_partition_calls == 2 * p_stats.token_guided_calls
+    out["schedules"] = "ok"
+    # Provenance: one record per guided pass, logged and (log_and_file) written atomically.
+    prov = weighting.apply(cond, True, "inherit", "hair: sigma_start=0.5 sigma_end=0", "coupled", False,
+                           "log_and_file", asag=base_asag)[0]
+    pv_out, (pv_owner, pv_stats) = go(prov)
+    assert torch.equal(pv_out, w_out)   # provenance never changes the operator
+    record = nag.report_provenance(pv_owner, "smoke", pv_stats, context={"seed": 5})
+    import os
+    try:
+        on_disk = json.loads(open(record["path"], encoding="utf-8").read())
+    finally:
+        os.remove(record["path"])
+    assert on_disk["prompt"] == clean and on_disk["annotated_prompt"] == meta.annotated_prompt
+    assert on_disk["context"] == {"seed": 5}, on_disk["context"]
+    assert math.isclose(on_disk["pass"]["sample_sigmas"][0], 0.6, rel_tol=1e-6), on_disk["pass"]
+    assert [g["name"] for g in on_disk["token_guidance"]["active_groups"]] == ["id", "hair", "eyes"]
+    assert on_disk["token_guidance"]["active_groups"][1]["sigma_start"] == 0.5
+    assert len(on_disk["implementation"]["source_sha256"]) == 64
+    assert nag.report_provenance(w_owner, "smoke", w_stats) is None     # provenance off
+    out["provenance_keys"] = sorted(on_disk)
+
+    # -- Frozen baseline fixture: the nine-group configuration, inline vs explicit, consolidated vs per group ----
+    b_cond, b_clean, _ = weighted.encode(clip, baseline_annotated())
+    assert b_clean == BASELINE_PROMPT
+    explicit_cond, _, _ = package.NODE_CLASS_MAPPINGS["Krea2SemanticTextEncode"]().encode(
+        clip, BASELINE_PROMPT, BASELINE_TARGETS, True, True, "all", "none", "")
+    assert torch.equal(b_cond[0][0], explicit_cond[0][0])
+    gains = ", ".join(f"{k}={v:g}" for k, v in BASELINE_GAINS.items())
+    explicit_settings = package.NODE_CLASS_MAPPINGS["Krea2TokenGuidance"]().apply(
+        explicit_cond, **dict(_token_defaults(package), mode="selective_log_odds", gain=1.0, group_gains=gains,
+                              stage_scope="planner_only"), asag=base_asag)[0]
+    inline_settings = weighting.apply(b_cond, True, "planner_only", "", "coupled", False, "off", asag=base_asag)[0]
+    e_out, (_, e_stats) = run(explicit_settings, positive=explicit_cond, stage="planner")
+    i_out, (_, i_stats) = run(inline_settings, positive=b_cond, stage="planner")
+    assert torch.equal(e_out, i_out)
+    blocks = i_stats.token_guided_calls
+    # Eight active groups (expression has gain 1) in three gain classes (4, 2, 1.5).
+    assert i_stats.token_partition_calls == 8 * blocks and i_stats.token_execution_partitions == 3 * blocks
+    per_group = _with_token(inline_settings, sem.TokenGuidanceConfig(
+        **{**_fields(inline_settings.asag.token_guidance), "consolidation": "off"}))
+    g_out, (_, g_stats) = run(per_group, positive=b_cond, stage="planner")
+    assert g_stats.token_execution_partitions == 8 * blocks
+    baseline_diff = float((g_out - i_out).abs().max())
+    assert baseline_diff <= 1e-4 * max(1.0, float(g_out.abs().max())), baseline_diff
+    out["baseline"] = {"logical": i_stats.token_partition_calls, "executed": i_stats.token_execution_partitions,
+                       "per_group_executed": g_stats.token_execution_partitions, "max_difference": baseline_diff}
+    return out
+
+
+def _token_defaults(package):
+    node = package.NODE_CLASS_MAPPINGS["Krea2TokenGuidance"]
+    return {name: spec[1].get("default") for name, spec in node.INPUT_TYPES()["required"].items()
+            if name != "semantic_conditioning"}
+
+
+def _fields(token):
+    import dataclasses
+    return {f.name: getattr(token, f.name) for f in dataclasses.fields(token)}
+
+
+def _with_token(settings, token):
+    import dataclasses
+    return dataclasses.replace(settings, asag=dataclasses.replace(settings.asag, token_guidance=token))
 
 
 def workflow_checks(package):

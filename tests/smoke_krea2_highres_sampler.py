@@ -124,7 +124,7 @@ def main():
     nodes_module = sys.modules[package_name + ".nodes"]
     requests = []
     original = nodes_module._report_krea2_nag
-    nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+    nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
     try:
         _, nag_counts = run(sampler_name="sa_solver_pece", highres_sampler_name="sa_solver", nag_enabled=True, **ladder)
     finally:
@@ -145,7 +145,7 @@ def main():
     boundary = 0.5 * (snr_first + float(raw[0]))
     one_step = dict(steps=1, composition_lock_sigma=boundary, nag_enabled=True, nag_stage_scope="refinement_only")
     requests.clear()
-    nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+    nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
     try:
         # Euler planner -> SA-Solver refinement: released, guided.
         _, boundary_counts = run(sampler_name="euler", highres_sampler_name="sa_solver", **one_step)
@@ -205,7 +205,7 @@ def main():
         for planner, highres, switches in cases:
             reports, requests = [], []
             token = spectrum.reports.set(reports)
-            nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+            nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
             try:
                 # Uncounted: a forward hook on the transformer fails Spectrum's
                 # native model contract check.
@@ -254,7 +254,7 @@ def main():
         for planner, highres in (("euler", "sa_solver"), ("sa_solver", "sa_solver_pece")):
             reports, requests = [], []
             token = spectrum.reports.set(reports)
-            nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+            nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
             try:
                 run(selected, count=False, steps=12, composition_lock_sigma=0.9, stage_megapixels="0.02",
                     sampler_name=planner, highres_sampler_name=highres, nag_enabled=True,
@@ -512,7 +512,7 @@ def main():
         for label, (highres, final) in arms.items():
             reports, requests = [], []
             token = spectrum.reports.set(reports)
-            nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+            nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
             try:
                 run(selected, count=False, steps=12, composition_lock_sigma=0.9, stage_megapixels="0.02",
                     sampler_name="sa_solver_pece", highres_sampler_name=highres, final_sampler_name=final,

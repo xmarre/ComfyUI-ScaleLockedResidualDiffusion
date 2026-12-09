@@ -189,7 +189,7 @@ def main():
         requests = []
         nodes_module = sys.modules[package_name + ".nodes"]
         original_report = nodes_module._report_krea2_nag
-        nodes_module._report_krea2_nag = lambda request: (requests.append(request), original_report(request))[1]
+        nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original_report(request, context))[1]
         try:
             run(asag=ramped, first_stage_steps=4)
         finally:

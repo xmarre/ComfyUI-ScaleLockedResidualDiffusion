@@ -460,6 +460,9 @@ class NAGStats:
     token_execution_partitions: int = 0
     token_query_spans: int = 0
     token_span_bytes_max: int = 0
+    # Token guidance provenance (provenance != off): the pass's sampler sigmas and image-token count,
+    # read once at its first guided evaluation.
+    provenance: dict = field(default_factory=dict)
     # Token guidance diagnostics: {(evaluation index, block): FP64 device tensor (TOKEN_DIAG_FIELDS)}.
     token_diagnostics: dict = field(default_factory=dict)
     weight_min: Optional[float] = None
@@ -1610,11 +1613,18 @@ class _PostInput:
                      compensation=compensation, ramps=ramps,
                      unmeasured_execution=_unmeasured_execution(owner, routes, execution, plan_now),
                      token_weight=token_weight, token_weights=token_weights)
-        if sigma is None and plan.token_active and owner._token.diagnostics:
-            # Token diagnostics are reported per evaluation with its sigma (one read; diagnostics only).
+        if sigma is None and plan.token_active and (owner._token.diagnostics or owner._token.provenance != "off"):
+            # Token diagnostics and provenance report each evaluation with its sigma (one read per
+            # evaluation; opt-in only).
             sigmas = options.get("sigmas")
             if torch.is_tensor(sigmas) and sigmas.numel() >= 1:
                 sigma = float(ops.sigma_values(sigmas)[0])
+        if plan.token_active and owner._token.provenance != "off" and not stats.provenance:
+            # Opt-in experimental provenance: one host read of the pass's sigma grid.
+            knots = options.get("sample_sigmas")
+            stats.provenance = {"image_tokens": int(img.shape[1]), "text_tokens": int(txt.shape[1]),
+                                "batch": int(img.shape[0]),
+                                "sample_sigmas": ops.sigma_values(knots) if torch.is_tensor(knots) else None}
         stats.evaluations.append((sigma, float(weight)) + tuple(float(m) for m in ramps) + (float(compensation),))
         if plan.compensation:
             stats.note_compensation(int(img.shape[1]), compensation)
@@ -2858,6 +2868,145 @@ def report_token_guidance(owner: "Krea2NAG", label: str, stats: Optional[NAGStat
                  summary["overall"], summary["per_block"])
     _LOGGER.debug("Krea 2 token guidance diagnostics %s per evaluation: %s", label, summary["per_evaluation"])
     return summary
+
+
+_IDENTITY = None
+
+
+def implementation_identity() -> dict:
+    """Package version, git revision of the package checkout (when it is one) and a digest of the semantic
+    guidance sources: identifies the implementation that produced a run, also without git."""
+    global _IDENTITY
+    if _IDENTITY is not None:
+        return _IDENTITY
+    import hashlib
+    import os
+    import re as _re
+    root = os.path.dirname(os.path.abspath(__file__))
+    version = None
+    try:
+        with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as handle:
+            found = _re.search(r'^version\s*=\s*"([^"]+)"', handle.read(), _re.M)
+            version = found.group(1) if found else None
+    except OSError:
+        pass
+    revision = None
+    try:
+        git = os.path.join(root, ".git")
+        if os.path.isfile(git):  # worktree / submodule: "gitdir: <path>"
+            with open(git, encoding="utf-8") as handle:
+                git = os.path.join(root, handle.read().split(":", 1)[1].strip())
+        with open(os.path.join(git, "HEAD"), encoding="utf-8") as handle:
+            head = handle.read().strip()
+        if head.startswith("ref: "):
+            ref = head[5:]
+            candidates = [os.path.join(git, ref)]
+            common = os.path.join(git, "commondir")
+            if os.path.isfile(common):
+                with open(common, encoding="utf-8") as handle:
+                    candidates.append(os.path.join(git, handle.read().strip(), ref))
+            for path in candidates:
+                if os.path.isfile(path):
+                    with open(path, encoding="utf-8") as handle:
+                        revision = handle.read().strip()
+                    break
+            if revision is None:
+                for base in [git] + ([os.path.dirname(candidates[-1][:-len(ref)])] if len(candidates) > 1 else []):
+                    packed = os.path.join(base, "packed-refs")
+                    if os.path.isfile(packed):
+                        with open(packed, encoding="utf-8") as handle:
+                            for line in handle:
+                                if line.strip().endswith(" " + ref):
+                                    revision = line.split()[0]
+                        break
+        else:
+            revision = head
+    except (OSError, IndexError):
+        revision = None
+    digest = hashlib.sha256()
+    for name in ("krea2_semantic.py", "krea2_nag.py", "krea2_asag.py", "krea2_guidance_ops.py", "semantic_nodes.py"):
+        try:
+            with open(os.path.join(root, name), "rb") as handle:
+                digest.update(name.encode() + b"\0" + handle.read())
+        except OSError:
+            digest.update(name.encode() + b"\0missing")
+    _IDENTITY = {"package_version": version, "git_revision": revision, "source_sha256": digest.hexdigest()}
+    return _IDENTITY
+
+
+def provenance_record(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] = None,
+                      context: Optional[dict] = None) -> Optional[dict]:
+    """The experimental provenance of one guided pass (None unless token guidance provenance is on)."""
+    token = getattr(owner, "_token", None)
+    if token is None or token.provenance == "off":
+        return None
+    s = owner.stats if stats is None else stats
+    meta = token.metadata
+    groups = []
+    for (name, rows, gain), schedule in zip(token.active_groups, token.active_schedules):
+        groups.append({"name": name, "gain": gain, "rows": list(rows), "stage_scope": schedule.stage_scope,
+                       "sigma_start": schedule.sigma_start, "sigma_end": schedule.sigma_end,
+                       "schedule": schedule.schedule, "blocks": schedule.blocks})
+    return {
+        "record": "krea2_semantic_provenance", "version": 1, "label": label,
+        "implementation": implementation_identity(),
+        "context": dict(context or {}),
+        "stage_role": owner.stage_role, "plan_stage": owner.stage, "blocks": owner.blocks,
+        "prompt": meta.prompt or None, "annotated_prompt": meta.annotated_prompt or None,
+        "targets": meta.describe(),
+        "token_guidance": {"configuration": token.describe(), "mode": token.mode,
+                           "mass_policy": token.mass_policy, "consolidation": token.consolidation,
+                           "active_groups": groups},
+        "asag": owner.asag.describe() if owner.asag is not None else None,
+        "sigma_window": [owner.settings.sigma_end, owner.settings.sigma_start],
+        "pass": dict(s.provenance),
+        "evaluations": [{"sigma": e[0], "asag_weight": e[1]} for e in s.evaluations],
+        "executions": list(s.executions), "attention_routes": list(s.routes),
+        "counts": {"forwards": s.forwards, "active_forwards": s.active_forwards,
+                   "token_guided_calls": s.token_guided_calls, "token_partition_calls": s.token_partition_calls,
+                   "token_execution_partitions": s.token_execution_partitions,
+                   "token_query_spans": s.token_query_spans, "token_kernel_calls": s.token_kernel_calls,
+                   "token_span_bytes_max": s.token_span_bytes_max},
+    }
+
+
+def report_provenance(owner: "Krea2NAG", label: str, stats: Optional[NAGStats] = None,
+                      context: Optional[dict] = None) -> Optional[dict]:
+    """Log (and with provenance=log_and_file write) one pass's provenance record; None when it is off."""
+    import json as _json
+    record = provenance_record(owner, label, stats, context)
+    if record is None:
+        return None
+    text = _json.dumps(record, sort_keys=True, default=str)
+    _LOGGER.info("Krea 2 semantic provenance %s: %s", label, text)
+    if owner._token.provenance == "log_and_file":
+        import os
+        import time
+        try:
+            import folder_paths
+            base = folder_paths.get_output_directory()
+        except Exception:  # noqa: BLE001 - outside ComfyUI
+            base = os.getcwd()
+        directory = os.path.join(base, "krea2_semantic_provenance")
+        name = "%s-%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), label, owner._run_id[:8])
+        path = os.path.join(directory, name)
+        temporary = path + ".tmp"
+        try:
+            os.makedirs(directory, exist_ok=True)
+            with open(temporary, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(temporary, path)
+        except OSError as error:
+            # The record is already in the log; a failed file write must not abort the generation.
+            _LOGGER.error("Krea 2 semantic provenance %s could not be written to %s: %s", label, path, error)
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+        else:
+            record["path"] = path
+            _LOGGER.info("Krea 2 semantic provenance %s written to %s", label, path)
+    return record
 
 
 def check_token_positive(owner: "Krea2NAG", guider) -> None:
