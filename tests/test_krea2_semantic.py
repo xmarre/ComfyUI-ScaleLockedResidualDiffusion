@@ -267,6 +267,16 @@ def test_correction_budget_validation():
         asag.ASAGConfig(correction_budget="joint")
     # Inactive with one contrast: the original operator.
     assert not asag.ASAGConfig(strength=1.0, correction_budget="independent").independent_budget
+    # A token residual cannot join a correction whose contrasts are bounded separately: rejected when built.
+    with pytest.raises(asag.ASAGUnsupported, match="shared_with_asag"):
+        asag.ASAGConfig(strength=1.0, concept_strength=1.0, concept=concept, execution="partitioned",
+                        correction_budget="independent", token_guidance=_token(budget="shared_with_asag"))
+    assert asag.ASAGConfig(strength=1.0, concept_strength=1.0, concept=concept, execution="partitioned",
+                           correction_budget="independent",
+                           token_guidance=_token(budget="independent")).token_active
+    # One contrast only: the shared token budget is valid.
+    assert asag.ASAGConfig(strength=1.0, execution="partitioned", correction_budget="independent",
+                           token_guidance=_token(budget="shared_with_asag")).token_active
 
 
 def test_counterfactual_text_edits():

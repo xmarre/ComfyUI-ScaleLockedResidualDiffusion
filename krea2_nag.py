@@ -2317,18 +2317,17 @@ class _AttentionOverride:
         if call.image_kernel is not None and call.image_kernel is not kernel:
             stats.quantized_partition_calls += 1
         # Token guidance: one exact partition per active group over its text keys (image queries only).
+        # The group partitions are computed per query chunk below, so no image-length buffer per group is
+        # held; counted once per block.
         token = owner._token if token_w > 0.0 else None
-        token_parts = None
+        token_keys = None
         if token is not None:
             kt, vt = k[:, :, :p], v[:, :, :p]
-            token_parts = []
-            for rows, log_gain_k in owner.token_rows(q.device):
-                h_out, h_lse = ops.attention_lse(kernel, qi, kt.index_select(2, rows), vt.index_select(2, rows),
-                                                 scale)
-                token_parts.append((h_out, h_lse, token_w * log_gain_k))
+            token_keys = [(kt.index_select(2, rows), vt.index_select(2, rows), token_w * log_gain_k)
+                          for rows, log_gain_k in owner.token_rows(q.device)]
             del kt, vt
-            stats.partition_attention_calls += len(token_parts)
-            stats.token_partition_calls += len(token_parts)
+            stats.partition_attention_calls += len(token_keys)
+            stats.token_partition_calls += len(token_keys)
             stats.token_guided_calls += 1
         selective = token is not None and token.mode == "selective_log_odds"
         token_residual = token is not None and not selective
@@ -2431,8 +2430,10 @@ class _AttentionOverride:
             # Positive text partition of this chunk: native, or reweighted by the selective token gains.
             text_s, lse_s = text[:, :, s:e], lse_text[:, :, s:e]
             chunk_parts = None
-            if token_parts is not None:
-                chunk_parts = [(o[:, :, s:e], l[:, :, s:e], g) for o, l, g in token_parts]
+            if token_keys is not None:
+                qc = qi[:, :, s:e]
+                chunk_parts = [ops.attention_lse(kernel, qc, kh, vh, scale) + (g,) for kh, vh, g in token_keys]
+                del qc
                 if selective:
                     text_s, lse_s = semantic.selective_text(text_s, lse_s, chunk_parts)
             mass = ops.text_mass(lse_s, lse_i, log_gain).unsqueeze(-1)

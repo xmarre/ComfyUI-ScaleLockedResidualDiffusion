@@ -238,9 +238,10 @@ Token guidance needs partition statistics of the text keys. It runs in `executio
 `partitioned` or `partitioned_int8`. `auto` resolves to `partitioned` when token guidance is
 active. `backend` and `backend_key_bias` are rejected when the configuration is built.
 
-For each guided block and group, one extra partition attention call runs: image queries over
-the group's keys, with an output and LSE. Its cost is linear in the number of image tokens
-times the group size. There is:
+For each guided block and group, one extra partition attention runs: image queries over the
+group's keys, with an output and LSE. It is computed per query chunk, so no image-length
+buffer is held per group. Its cost is linear in the number of image tokens times the group
+size. There is:
 
 - no extra image-key attention, quadratic or otherwise. The INT8 or exact image partition
   is shared with ASAG;
@@ -257,6 +258,8 @@ path ran.
 Unsupported combinations are rejected before sampling:
 
 - token guidance with `backend` / `backend_key_bias`;
+- token `budget = shared_with_asag` together with an active ASAG
+  `correction_budget = independent`;
 - a stale or foreign positive;
 - unknown group names in `groups` / `group_gains`;
 - gains outside `[0.5, 4]`;

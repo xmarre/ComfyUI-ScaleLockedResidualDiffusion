@@ -338,6 +338,12 @@ class ASAGConfig:
             raise ASAGUnsupported(
                 "token guidance needs partition statistics of the positive text keys: use execution=partitioned, "
                 "partitioned_int8 or auto")
+        if (token is not None and not token.identity and token.budget == "shared_with_asag"
+                and self.independent_budget):
+            raise ASAGUnsupported(
+                "token guidance budget=shared_with_asag joins the ASAG correction before its bound, but "
+                "correction_budget=independent bounds the global and concept contrasts separately: use token "
+                "budget=independent or correction_budget=shared")
         if self.independent_budget and self.execution in ("backend", "backend_key_bias"):
             raise ASAGUnsupported(
                 "correction_budget=independent bounds the global and concept contrasts separately in the "
