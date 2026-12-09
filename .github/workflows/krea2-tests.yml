@@ -50,6 +50,7 @@ on:
       - "krea2_response_probe.py"
       - "tests/test_krea2_semantic.py"
       - "tests/smoke_krea2_semantic.py"
+      - "tests/companion_krea2_semantic_modeexplorer.py"
       - "workflows/krea2-semantic-guidance.api.json"
       - "docs/krea2-semantic-guidance.md"
       - "docs/krea2-prompt-weighting.md"
@@ -106,6 +107,7 @@ on:
       - "krea2_response_probe.py"
       - "tests/test_krea2_semantic.py"
       - "tests/smoke_krea2_semantic.py"
+      - "tests/companion_krea2_semantic_modeexplorer.py"
       - "workflows/krea2-semantic-guidance.api.json"
       - "docs/krea2-semantic-guidance.md"
       - "docs/krea2-prompt-weighting.md"
@@ -167,6 +169,12 @@ jobs:
           repository: xmarre/ComfyUI-Spectrum-Krea2
           ref: d60af4142aa62016cd69113d5a13b5ee81aac173
           path: _spectrum_nag
+      - name: Check out ModeExplorer with ReDiverse (companion integration)
+        uses: actions/checkout@v4
+        with:
+          repository: xmarre/ComfyUI-ModeExplorer
+          ref: d4bc5ff334a7825e47cf881095a732c9f2341ecd
+          path: _modeexplorer
       - name: Install real ComfyUI CPU test dependencies
         run: |
           python -m pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
@@ -191,3 +199,11 @@ jobs:
         run: python tests/smoke_krea2_first_stage.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Semantic token targets, selective token guidance and LoRA-response probes (real ComfyUI, CPU)
         run: python tests/smoke_krea2_semantic.py --comfy-root _comfy --spectrum-root _spectrum_nag
+      - name: Prompt weighting with ModeExplorer, ReDiverse and Spectrum (real ComfyUI, CPU)
+        env:
+          MODEEXPLORER_SCALE_LOCKED: ${{ github.workspace }}
+        run: |
+          cp tests/companion_krea2_semantic_modeexplorer.py _modeexplorer/tests/
+          cd _modeexplorer
+          PYTHONPATH="${{ github.workspace }}/_comfy:${{ github.workspace }}/_spectrum_nag:${{ github.workspace }}/_modeexplorer" \
+            python -m pytest -q -p no:cacheprovider tests/companion_krea2_semantic_modeexplorer.py

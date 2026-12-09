@@ -39,6 +39,18 @@ The Weighted Prompt Encode node removes the annotations and encodes the clean pr
 exactly as `CLIPTextEncode` would. The conditioning tensor is therefore identical to the
 unweighted prompt's. The weights act only through the Prompt Weighting node.
 
+A prompt without any weighted phrase is valid. This happens, for example, when a wildcard
+expansion contains no annotation. Weighted Prompt Encode then marks its output as an
+intentionally unweighted prompt. Prompt Weighting passes its `asag` input through unchanged:
+the generation is exactly the one without Prompt Weighting. The same happens when every
+weighted group has gain 1.
+
+Prompt Weighting still rejects:
+
+- conditioning that does not come from a weighted or semantic encoder, such as a plain
+  `CLIPTextEncode` output;
+- `group_overrides` that name groups the prompt does not contain.
+
 An example API workflow is
 [`workflows/krea2-prompt-weighting.api.json`](../workflows/krea2-prompt-weighting.api.json).
 Its model, LoRA and reference-prompt names are placeholders.
@@ -115,10 +127,19 @@ prompt-manager node can feed the `text` input directly.
 ## Groups, gains and precedence
 
 An annotation without `@name` forms a group of its own. Its name is the phrase in
-lower-case ASCII letters and digits joined by `_`, with accents transliterated. Repeats get
-`_2`, `_3` and so on: `(red hair:2)` is group `red_hair`. Annotations with the same
-`@name` form one group and must share its gain. Group names appear in diagnostics and are
-what `group_overrides` refers to.
+lower-case ASCII letters and digits joined by `_`, with accents transliterated, at most 40
+characters: `(red hair:2)` is group `red_hair`. A name already in use gets the next free
+suffix `_2`, `_3` and so on.
+
+Generated names are unique across:
+
+- explicit `@name`s;
+- explicit target groups of the same encoder;
+- every other generated name.
+
+So `(red dress:2), (red dress:3), (red dress 2:4)` gives `red_dress`, `red_dress_2` and
+`red_dress_2_2`. Annotations with the same `@name` form one group and must share its gain.
+Group names appear in diagnostics and are what `group_overrides` refers to.
 
 **Krea 2 Semantic Text Encode** also accepts inline annotations when its optional
 `inline_weights` is on. Its explicit `targets` remain available and keep their
@@ -186,10 +207,21 @@ refinement pass that starts at 0.35. Stage-relative scheduling is not provided.
 
 **Hot path.**
 
-- The sigma is read at most once per evaluation, and only when some group has a partial
-  window or a non-constant schedule.
+- No sigma is read per block.
+- A sigma is read only when some window is partial or some schedule is not constant, or with
+  diagnostics or provenance on.
+- The per-row sigmas of an evaluation are read once into a snapshot stored in that
+  evaluation's `transformer_options`, keyed by the sigma tensor. Every reader that receives the
+  same options dict shares the snapshot: the window and schedule checks, the token weights,
+  diagnostics and provenance.
+- A reader that receives a different options dict, or a different sigma tensor, reads again.
+  For example, a forecaster's regime query may arrive with its own options. A snapshot is never
+  served across evaluations.
 - Each block's execution partitions are cached per (slot weights, group block multipliers):
   a constant configuration builds them once.
+- The plan cache holds at most 512 entries. Union row-index tensors are cached per (member
+  groups, device). The number of distinct unions is bounded by the subsets of the active groups
+  that occur, so it is small in practice but not capped.
 
 **Spectrum.** The forecaster regime of an evaluation carries one weight per distinct
 (window, schedule) of the active groups, as `("token", w_1, ..., w_n)`. A forecast never
@@ -245,7 +277,12 @@ Each guided block computes the native text partition and the image partition onc
 partition per active weight class: image queries over the class's text keys. Groups whose
 effective log gains are equal as floating-point numbers, in the block and evaluation, form
 one class. Its partition runs over the union of their keys, with rows in prompt order. This
-is `consolidation = exact_equal_gain`, the default.
+is `consolidation = exact_equal_gain`.
+
+| Node | `consolidation` default |
+|---|---|
+| Prompt Weighting | `exact_equal_gain` (advanced optional input) |
+| Token Guidance | `off`: the established per-group execution, until GPU parity is qualified |
 
 Two disjoint groups with one gain `g` contribute `(g − 1)(r_a H_a + r_b H_b)`. That equals
 `(g − 1) r_u H_u` for their union `u`, so the operator is the same. Groups are never merged
@@ -256,7 +293,9 @@ by tolerance:
 - neutral groups (effective gain 1) get none.
 
 `consolidation = off` runs one partition per group. It reproduces the per-group execution of
-earlier versions bitwise.
+earlier versions bitwise. Small rounding differences can grow through a nonlinear sampling
+trajectory. Qualify the image-level parity of the two settings on the real model before
+relying on it: see the [qualification protocol](#qualification-protocol), arms B and C.
 
 The union changes floating-point summation and kernel output rounding, so consolidated and
 per-group outputs agree to rounding, not bitwise. Measured differences:
@@ -338,42 +377,79 @@ runtime only with diagnostics off.
 
 ## Provenance
 
-`provenance` (Prompt Weighting and Token Guidance) records every guided pass:
+`provenance` (Prompt Weighting and Token Guidance) records one generation manifest per run of
+**Krea 2 Turbo Flow-Aligned Regenerate**:
 
 - `log` writes one JSON line to the log;
 - `log_and_file` also writes it atomically under `<output>/krea2_semantic_provenance/`.
 
-The record contains:
+A failed file write is logged as an error and does not abort the generation; the manifest is
+still in the log. The manifest is written after the last pass, also when the run is then
+rejected for guiding nothing.
+
+The manifest has one run id and contains:
 
 - **Prompts:** the clean prompt actually encoded and the annotated prompt.
 - **Targets:** every group with its occurrence spans, token rows, token ids and pieces;
   conditioning fingerprints.
-- **Effective configuration:** each active group's gain, stage scope, window, schedule and
-  blocks; mode, mass policy and consolidation; the ASAG configuration and sigma window.
-- **Pass:** stage role, image- and text-token counts, the pass's sampler sigma grid, and
-  per-evaluation sigma and ASAG weight.
-- **Execution:** execution routes, attention dispatch routes, and partition and launch
-  counters.
-- **Context:** seed, sampler, scheduler, steps, regeneration mode and stage sizes, as passed
-  by **Krea 2 Turbo Flow-Aligned Regenerate**.
+- **Requested configuration:** the shared guidance settings, token guidance and ASAG
+  configuration before per-stage resolution, and SHA-256 fingerprints of the reference and
+  concept conditioning.
+- **Context:**
+  - seed, steps, scheduler, regeneration mode, planner size and stage sizes;
+  - the solver of each resolution role (planner, intermediate, final).
 - **Implementation:** package version, the git revision of the package checkout when it is
   one, and a SHA-256 digest of the semantic-guidance sources. The digest identifies the code
   even without git.
+- **Stages:** one entry per pass, in execution order, guided or not.
 
-The record is built from the values the sampler actually received. Prompt managers that
+Each guided pass (`installed: true`) records what was executed:
+
+- **Resolved configuration:** the stage role, the ASAG configuration and window resolved for
+  the pass, and the active token groups with their stage scope, window, schedule and blocks.
+- **Schedule slots:** the distinct (window, schedule) pairs and the groups in each.
+- **Grid:** image- and text-token counts and the pass's sampler sigma grid.
+- **Evaluations:** every native forward with its sigma and the weight of each schedule slot in
+  effect. The effective gain of group `k` in block `b` is `g_k^(w_slot(k) · m_k(b))`.
+- **Guided evaluations:** the guided evaluations with their ASAG weight.
+- **Execution:** execution routes, attention dispatch routes, and partition and launch
+  counters.
+- **Request counts:** requested predictions, native forwards and the requests answered without
+  a forward (`forecast_requests`, for example Spectrum forecasts).
+- **Model patches:**
+  - Weight patches (LoRA, DoRA and other adapters): patched-key count, strengths, and a
+    SHA-256 of the patched keys, strengths and tensor shapes. Tensor contents are not
+    hashed.
+  - The model's `patches_uuid`.
+  - Model wrappers, callbacks and transformer patches (for example ModeExplorer, ReDiverse and
+    Spectrum), by the qualified names of their callables. Their own configuration is not
+    inferred; their logs report it.
+
+A pass without guidance (`installed: false`) records its role and the reason. Its sigma grid
+is marked unavailable: nothing observes a pass that has no guidance installation.
+
+The manifest is built from the values the sampler actually received. Prompt managers that
 substitute text or settings at run time are therefore recorded as executed.
 
-With provenance on, the sampler grid is read once per pass and the sigma once per evaluation (host transfers, never per block). A failed file write is logged as an error and does not abort the generation; the record is still in the log. Status of other
-model patches (ModeExplorer, ReDiverse, Spectrum forecasts) is not inferred here. Their own
-logs report it. The attention dispatch routes in the record show which attention backend
-served each block.
+**Cost.** With provenance on:
+
+- the sampler grid is read once per pass;
+- each forward's sigma comes from the evaluation snapshot;
+- reference fingerprints copy the (small) reference text tensors to the host once per run.
+
+**Not covered.**
+
+- Native `KSampler` runs with the model-patch Apply nodes produce no manifest; their per-pass
+  logs remain.
+- A Prompt Weighting node that passes its input through has no configuration of its own to
+  record. This is the case for a prompt without weighted phrases, or with only gain-1 groups.
 
 Image-metadata extensions commonly take the prompt from the literal `text` widget of the
 node feeding the sampler's `positive` input. They take steps and seed from literal widgets of
 the sampler nodes they recognise. When those values arrive through links (for example from a
 prompt or state manager) or from a sampler they do not recognise, their fields stay empty.
 Some extensions then drop the whole parameter block. That behaviour belongs to the extension
-and is not changed by this package. The provenance record above does not depend on it.
+and is not changed by this package. The provenance manifest does not depend on it.
 
 ## Reference configuration
 
@@ -425,8 +501,8 @@ conditioning is unchanged.
 - `projection = off`, `diagnostics = off`, `partition_chunk_mb = 256`;
 - `mass_policy = coupled`.
 
-`consolidation` is `exact_equal_gain` by default. Set `off` to reproduce the earlier
-per-group execution bitwise.
+`consolidation` is `exact_equal_gain` on Prompt Weighting and `off` on Token Guidance by
+default. `off` reproduces the earlier per-group execution bitwise.
 
 **Resolved rows** (real Krea 2 tokenizer, this prompt):
 
@@ -483,11 +559,18 @@ prompt are listed in `targets_json` and in the provenance record.
     `mass_policy`, `consolidation`, `provenance`.
   - Semantic Text Encode gains the optional `inline_weights` (off).
   - Saved workflows load with the new widgets at their defaults.
-- **Defaults and changes.**
-  - Neutral defaults: `mass_policy = coupled`, `provenance = off`, no overrides.
-  - `consolidation = exact_equal_gain` is the one default that changes execution. Same
-    operator, fewer launches, results equal to rounding. `off` restores the earlier
-    execution bitwise.
+- **Defaults.** Every Token Guidance default is neutral and keeps the established execution:
+  `mass_policy = coupled`, `consolidation = off`, `provenance = off`, no overrides.
+  - Prompt Weighting, a new node, uses `consolidation = exact_equal_gain` by default. It is
+    an advanced optional input; set `off` there for the per-group execution.
+- **Inactive stored values (Token Guidance).** Some stored values have no effect in the
+  selected mode:
+  - `projection = true` outside `independent_residual` with `budget = independent`;
+  - a `mass_policy` other than `coupled` outside `selective_log_odds`.
+
+  These values are inactive rather than rejected. The node keeps them, logs them as inactive,
+  and applies them again when the mode uses them. The frontend greys them out. Configurations
+  built in code still reject these combinations.
 - **Plain prompts.** The unannotated, untargeted path is plain native encoding. With inline
   weighting on, an unannotated prompt encodes as written, after NFC and the inline escapes.
   Parenthesized text without a gain is rejected, not passed through.
@@ -659,8 +742,29 @@ encoder.
     was checked once against the previous revision; within one build, CI checks agreement of
     `exact_equal_gain` with `off` to rounding.
   - Diagnostics and provenance do not change the output.
-- **Counters and records.** Launch and span counters, and the provenance record (contents and
-  atomic file).
+- **Counters and records.** Launch and span counters, the evaluation sigma snapshot (one host
+  transfer per evaluation and tensor), and the generation manifest (contents, pass order,
+  passes without guidance, atomic file).
+- **Through the Scale-Locked sampler** (`trajectory_auto`, `auto_two_passes`):
+  - several independent group windows with the planner as the only guided stage, both
+    token-only and with ASAG restricted to the planner;
+  - the neutral paths (no weighted phrase, all gains 1) bitwise equal to the run without
+    Prompt Weighting;
+  - rejection of foreign conditioning and of overrides without groups;
+  - globally unique generated group names;
+  - inactive stored values on Token Guidance.
+- **With Spectrum** (turbo preset):
+  - a constant configuration forecasts;
+  - two windows reset the forecaster history where a slot weight changes;
+  - a sigma-varying slot is never forecast.
+- **With ModeExplorer and ReDiverse** (ModeExplorer test fixtures, Spectrum, planner-only
+  weighting with three schedule slots):
+  - ModeExplorer feature guidance completes its trace;
+  - the ReDiverse adapter adapts its evaluation;
+  - Spectrum stays qualified without fallback;
+  - token guidance acts in the planner;
+  - guided-call accounting holds with the companions' auxiliary forwards;
+  - the manifest names the companions' wrappers.
 
 **Not verified:**
 
@@ -670,4 +774,6 @@ encoder.
 - Any image-quality effect of the mass policies, per-group stages or consolidation. The
   protocol above defines the tests.
 - Behaviour of the frontend helper that greys out inapplicable Token Guidance controls, in a
-  running ComfyUI frontend. It is display-only; the backend validation is authoritative.
+  running ComfyUI frontend. It is display-only.
+- The real Krea 2 text encoder (the tests use the real tokenizer with a stand-in encoder),
+  real DoRA weights and real identity conditioning.

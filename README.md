@@ -804,9 +804,12 @@ Off by default; existing workflows are unchanged. See
 annotations are removed, the clean prompt is encoded exactly as `CLIPTextEncode`
 encodes it, and each annotated occurrence gets its own attention-odds gain
 (range 0.5 to 4) in the image-query attention. Groups can have their own stage,
-sigma window, schedule and blocks; equal-gain groups execute as one exact union
-partition. Conventional `(word:1.3)` syntax in a plain `CLIPTextEncode` has no
-effect on Krea 2, whose tokenizer runs with weights disabled. See
+sigma window, schedule and blocks; Prompt Weighting executes equal-gain groups
+as one exact union partition by default. A prompt without weighted phrases
+leaves the ASAG input unchanged. An opt-in provenance manifest records every
+pass of a generation. Conventional `(word:1.3)` syntax in a plain
+`CLIPTextEncode` has no effect on Krea 2, whose tokenizer runs with weights
+disabled. See
 [Krea 2 prompt weighting](docs/krea2-prompt-weighting.md) and
 [`workflows/krea2-prompt-weighting.api.json`](workflows/krea2-prompt-weighting.api.json).
 

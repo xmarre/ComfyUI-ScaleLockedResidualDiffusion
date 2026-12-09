@@ -1,0 +1,130 @@
+"""Prompt weighting with ModeExplorer feature guidance, ReDiverse and Spectrum (real ComfyUI, tiny Krea 2, CPU).
+
+Runs the Scale-Locked sampler with Prompt Weighting (several group windows, ASAG restricted to the
+planner) on a model that also carries ModeExplorer feature guidance or a ReDiverse first-step adapter,
+under Spectrum forecasting. It checks that every companion completes its own contract (ModeExplorer
+trace, ReDiverse adaptation, Spectrum qualification, no fallback), that token guidance acts in the
+planner, that the guided-call accounting of every pass holds with the companions' auxiliary forwards,
+and that the generation provenance names the companions' wrappers. These are routing and contract
+checks; they establish nothing about image quality, GPU backends or speed.
+
+It uses ModeExplorer's own test fixtures and is run from ModeExplorer's tests directory (so that
+ComfyUI is configured by ModeExplorer's test modules before anything imports it), with this package's
+checkout in MODEEXPLORER_SCALE_LOCKED as in ModeExplorer's own Scale-Locked tests:
+
+    cp tests/companion_krea2_semantic_modeexplorer.py <ModeExplorer>/tests/
+    cd <ModeExplorer> && PYTHONPATH=<ComfyUI>:<Spectrum>:<ModeExplorer> \\
+        MODEEXPLORER_SCALE_LOCKED=<this checkout> python -m pytest tests/companion_krea2_semantic_modeexplorer.py
+"""
+import asyncio
+import importlib.util
+import logging
+import os
+from pathlib import Path
+import sys
+
+import pytest
+import torch
+
+if not os.environ.get("MODEEXPLORER_SCALE_LOCKED"):
+    pytest.skip("MODEEXPLORER_SCALE_LOCKED (this package's checkout) is not set", allow_module_level=True)
+pytest.importorskip("comfyui_spectrum_krea2")
+
+from test_comfy_integration import model, traces  # noqa: E402,F401 - ModeExplorer fixtures
+from test_rediverse_integration import rediverse, workspace  # noqa: E402,F401
+from test_spectrum_integration import logs, spectrum  # noqa: E402
+from comfyui_spectrum_krea2.runtime import CURRENT  # noqa: E402
+from mode_explorer.nodes import ModeExplorer  # noqa: E402
+
+ROOT = Path(os.environ["MODEEXPLORER_SCALE_LOCKED"]).resolve()
+PROMPT = "photo of (ohwx_person:2@id) woman, (red hair:1.5@hair), (soft light:2@light)"
+OVERRIDES = "hair: sigma_start=0.8 sigma_end=0\nlight: schedule=linear_decay"
+
+
+def _fake_clip_class():
+    spec = importlib.util.spec_from_file_location("companion_semantic_smoke", ROOT / "tests" / "smoke_krea2_semantic.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.FakeKrea2Clip
+
+
+@pytest.fixture
+def scale_locked(model):
+    import nodes
+
+    assert asyncio.run(nodes.load_custom_node(str(ROOT)))
+    mappings = nodes.NODE_CLASS_MAPPINGS
+    package = mappings["Krea2PromptWeighting"].__module__.rpartition(".")[0]
+    inner = model.get_model_object("diffusion_model")
+    clip = _fake_clip_class()(torch, inner.txtlayers * inner.txtdim)
+    clip.package = package
+    cond, _, _ = mappings["Krea2WeightedPromptEncode"]().encode(clip, PROMPT)
+    settings_node = mappings["Krea2ASAGSettings"]()
+    defaults = {name: spec[1]["default"] for name, spec in settings_node.INPUT_TYPES()["required"].items()}
+    asag = settings_node.build(**dict(defaults, preset="advanced", strength=1.5, reference_mode="zero_conditioning",
+                                      execution="partitioned", stage_scope="planner_only"))[0]
+    settings = mappings["Krea2PromptWeighting"]().apply(cond, True, "planner_only", OVERRIDES, "coupled", False,
+                                                         "log", asag=asag)[0]
+    assert settings.asag.token_guidance.slots == 3
+    return mappings, sys.modules[package + ".krea2_nag"], sys.modules[package + ".nodes"], cond, settings
+
+
+def _sample(scale_locked, guided, caplog):
+    mappings, nag, nodes_module, cond, settings = scale_locked
+    requests, manifests = [], []
+    report, provenance = nodes_module._report_krea2_nag, nag.report_generation_provenance
+
+    def capture(request, context=None):
+        requests.append(request)
+        return report(request, context)
+
+    def capture_manifest(request, context=None):
+        manifests.append(provenance(request, context))
+        return manifests[-1]
+
+    nodes_module._report_krea2_nag, nag.report_generation_provenance = capture, capture_manifest
+    caplog.clear()
+    caplog.set_level(logging.INFO)
+    negative = [[torch.zeros_like(cond[0][0][:, :3]), {}]]
+    try:
+        with torch.inference_mode():
+            _, planner, _ = mappings["Krea2TurboFlowAlignedRegenerate"]().sample(
+                spectrum(guided), cond, negative, {"samples": torch.zeros(1, 16, 1, 24, 28)}, 902, .01, 0., 0.,
+                steps=12, sampler_name="er_sde", regeneration_mode="planner_final_upscale_only",
+                latent_upscale_method="interpolate", handoff_diagnostics="off", asag=settings,
+                sa_planner_spectrum_forecasts=True)
+    finally:
+        nodes_module._report_krea2_nag, nag.report_generation_provenance = report, provenance
+    assert torch.isfinite(planner["samples"]).all()
+    (request,) = requests
+    roles = {owner.stage_role: owner.stats.token_guided_calls for owner in request.owners}
+    assert roles.get("planner", 0) > 0 and set(roles) == {"planner"}, roles
+    (manifest,) = manifests
+    spectrum_report = logs(caplog, "Spectrum Krea 2 summary: ")[0]
+    assert spectrum_report["fallback"] is None and spectrum_report["nag"]["qualified"], spectrum_report
+    assert spectrum_report["nag"]["nag_actual"] == spectrum_report["nag"]["nag_actual_expected"], spectrum_report
+    assert CURRENT.get() is None
+    return request, manifest, spectrum_report
+
+
+def test_prompt_weighting_with_modeexplorer_and_spectrum(caplog, model, scale_locked):
+    guided, = ModeExplorer().apply(model, adaptive=False, diagnostics=True, initialization=True)
+    request, manifest, report = _sample(scale_locked, guided, caplog)
+    trace, = logs(caplog, "MODEEXPLORER_TRACE ")
+    assert trace["completed"] and trace["feature_reference_dit_calls"] >= 1, trace
+    planner = manifest["stages"][0]
+    assert planner["stage_role"] == "planner" and planner["installed"]
+    # The token regime changes with sigma (a linear slot): the planner's guided forwards are all actual.
+    assert report["nag"]["nag_forecast"] == 0, report["nag"]
+    wrappers = repr(planner["model_patches"])
+    assert "mode_explorer" in wrappers, wrappers
+
+
+def test_prompt_weighting_with_rediverse_and_spectrum(caplog, model, workspace, scale_locked):
+    request, manifest, report = _sample(scale_locked, rediverse(model, diagnostics=True), caplog)
+    found = traces(caplog)
+    assert len(found) == 1 and found[0]["stage"] == "planner", found
+    assert found[0]["rediverse"]["adapted_evaluations"] == 1, found[0]["rediverse"]
+    planner = manifest["stages"][0]
+    assert planner["counts"]["token_guided_calls"] > 0
+    assert "mode_explorer" in repr(planner["model_patches"]), planner["model_patches"]
