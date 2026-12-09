@@ -91,7 +91,8 @@ name       := letters, digits, "_" or "-"
   `(red hair:2), a woman with red hair, (red hair:0.5)`, the middle `red hair` is not
   weighted. The first gets gain 2 and the last 0.5.
 - **Literal parentheses.** Write them as `\(` and `\)`. They appear as `(` and `)` in the
-  clean prompt, as ComfyUI's tokenizer would produce them.
+  clean prompt, as ComfyUI's tokenizer would produce them. Any other backslash is literal.
+  An emoticon such as `:)` is an unbalanced parenthesis and must be written `:\)`.
 - **Rejected input.** The following are rejected with a precise error, never interpreted
   silently:
   - parenthesized text without a gain, such as `(cat)`;
