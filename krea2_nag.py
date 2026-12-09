@@ -450,10 +450,11 @@ class NAGStats:
     reference_lse_only_calls: int = 0    # image-query reference partitions evaluated as LSE only
     reference_full_output_calls: int = 0  # image-query reference partitions with their value output
     shared_direction_terms: int = 0      # anchored competition terms formed from the baseline's T - I
-    # Token guidance (krea2_semantic): guided blocks, and their group-key partition calls (also
-    # counted in partition_attention_calls).
+    # Token guidance (krea2_semantic): guided blocks; logical group partitions (groups per guided
+    # block); attention invocations computing them (also counted in partition_attention_calls).
     token_guided_calls: int = 0
     token_partition_calls: int = 0
+    token_kernel_calls: int = 0
     # Token guidance diagnostics: {(evaluation index, block): FP64 device tensor (TOKEN_DIAG_FIELDS)}.
     token_diagnostics: dict = field(default_factory=dict)
     weight_min: Optional[float] = None
@@ -927,6 +928,9 @@ class Krea2NAG:
         if plan is not None and plan.compensation and reference_tokens is None:
             raise Krea2NAGUnsupported("ASAG resolution compensation needs its reference image-token count")
         set_(self, "plan", plan)
+        # The plan of an evaluation outside the token window (execution routing, Sol-Krea2 checks).
+        set_(self, "plan_without_token", plan if plan is None or not plan.token_active
+             else replace(plan, token=()))
         set_(self, "references", streams)
         # N_ref of resolution compensation (None: compensation cannot act in this stage).
         set_(self, "reference_tokens", reference_tokens if plan is not None and plan.compensation else None)
@@ -1270,6 +1274,7 @@ class Krea2NAG:
                         if s.compensations else "")
                      + (f" token_guided_calls={s.token_guided_calls}"
                         f" token_partition_calls={s.token_partition_calls}"
+                        f" token_kernel_calls={s.token_kernel_calls}"
                         if self.asag.token_guidance is not None else "")
                      + f" execution={'+'.join(s.executions) or 'none'}"
                      f" routes={' | '.join(s.routes) or 'none'}{weights}"
@@ -1342,6 +1347,20 @@ class Krea2NAG:
                              f"(expansive {rms('expansive_sq', 'correction_elements')}, "
                              f"contractive {rms('contractive_sq', 'correction_elements')}) "
                              f"pre_bound_orthogonal_rms={rms('orthogonal_sq', 'correction_elements')}")
+        if d["independent_elements"] > 0:
+            tokens = d["independent_tokens"]
+            terms = " ".join(
+                f"{kind}(pre_projection_rms={rms(f'independent_{kind}_pre_projection_sq', 'independent_elements')} "
+                f"pre_bound_rms={rms(f'independent_{kind}_pre_bound_sq', 'independent_elements')} "
+                f"bounded_rms={rms(f'independent_{kind}_bounded_sq', 'independent_elements')} "
+                f"clip_fraction={d[f'independent_{kind}_clipped'] / tokens:.4g} "
+                f"mean_bound_factor={d[f'independent_{kind}_factor_sum'] / tokens:.4g})"
+                for kind in ("global", "concept"))
+            parts.append(f"independent_budget[tokens={tokens:.0f}]: "
+                         f"correction_rms={rms('independent_correction_sq', 'independent_elements')} "
+                         f"bounded_rms={rms('independent_bounded_sq', 'independent_elements')} "
+                         f"realization_residual_rms="
+                         f"{rms('independent_displacement_residual_sq', 'independent_elements')} {terms}")
         if d["rebalanced_elements"] > 0:
             parts.append(f"native_attention_rms={rms('native_sq', 'rebalanced_elements')} "
                          f"rebalance_displacement_rms={rms('rebalance_sq', 'rebalanced_elements')}")
@@ -1373,7 +1392,10 @@ class Krea2NAG:
             cosine = f"{dot / denom:.4g}" if denom > 0 else "undefined(zero_norm)"
             total = g + c + 2.0 * dot
             share = f"{(c + dot) / total:.4g}" if total > 0 else "undefined(zero_delivered)"
-            parts.append(f"delivered_attribution(realized_per_token_projection_and_bound)"
+            basis = ("realized_per_token_projection_and_bound" if d["independent_elements"] <= 0
+                     else "separately_bounded_corrections" if d["correction_elements"] <= 0
+                     else "realized_map(shared_rows)+separately_bounded(independent_rows)")
+            parts.append(f"delivered_attribution({basis})"
                          f"[elements={d['delivered_elements']:.0f}]: "
                          f"global_rms={rms('delivered_global_sq', 'delivered_elements')} "
                          f"concept_rms={rms('delivered_concept_sq', 'delivered_elements')} "
@@ -1494,8 +1516,11 @@ class _PostInput:
         if not attention_override_supported(previous):
             raise Krea2NAGUnsupported("Krea 2 ASAG attention override changed to an unverified dispatcher")
         routes = block_routes(owner.inner, previous)
-        _check_sol_plan(owner.asag, owner.plan, routes, owner.references)
-        execution, kernel, image_kernel = _resolve_execution(owner, routes, txt.device, txt.dtype)
+        # Execution follows the operators of this evaluation: outside the token window the plan
+        # without token guidance decides (execution=auto then keeps the route ASAG alone would use).
+        plan_now = plan if token_weight > 0.0 or not plan.token_active else owner.plan_without_token
+        _check_sol_plan(owner.asag, plan_now, routes, owner.references)
+        execution, kernel, image_kernel = _resolve_execution(owner, routes, txt.device, txt.dtype, plan_now)
         lse_only = _resolve_lse_only(owner, execution, kernel, txt.device, txt.dtype)
         stats.note_execution(execution)
         if describe_routes(routes) not in stats.routes:
@@ -1520,8 +1545,13 @@ class _PostInput:
                      streams=tuple(rows), weight=weight, schedule=schedule, execution=execution,
                      kernel=kernel, image_kernel=image_kernel, routes=routes, lse_only_kernel=lse_only,
                      compensation=compensation, ramps=ramps,
-                     unmeasured_execution=_unmeasured_execution(owner, routes, execution),
+                     unmeasured_execution=_unmeasured_execution(owner, routes, execution, plan_now),
                      token_weight=token_weight)
+        if sigma is None and plan.token_active and owner._token.diagnostics:
+            # Token diagnostics are reported per evaluation with its sigma (one read; diagnostics only).
+            sigmas = options.get("sigmas")
+            if torch.is_tensor(sigmas) and sigmas.numel() >= 1:
+                sigma = float(ops.sigma_values(sigmas)[0])
         stats.evaluations.append((sigma, float(weight)) + tuple(float(m) for m in ramps) + (float(compensation),))
         if plan.compensation:
             stats.note_compensation(int(img.shape[1]), compensation)
@@ -1714,7 +1744,7 @@ def _diag_contrast(diag, kind, raw, reference) -> None:
         diag[ops.DIAG["concept_sq"]] += ops.sq_sum(raw)
 
 
-def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
+def _resolve_execution(owner: Krea2NAG, routes, device, dtype, plan=None):
     """(execution, kernel, image_kernel) for an ASAG evaluation.
 
     execution is 'backend', 'partitioned', 'partitioned_int8' or 'key_bias'.
@@ -1725,9 +1755,10 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
     block's route is exact dense PyTorch attention, which partitioned kernels
     reproduce; it never selects the quantized partition. Mixed routes keep
     their backends. Every choice and every change of backend is logged once.
+    ``plan`` is the plan of this evaluation (default: the stage plan).
     """
     cfg = owner.asag
-    plan = owner.plan
+    plan = owner.plan if plan is None else plan
     label = describe_routes(routes)
     if cfg.execution == "backend" or not plan.changes_image_rows:
         # No block of this stage changes image rows (e.g. text residual only):
@@ -1799,7 +1830,7 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype):
     return "backend", None, None
 
 
-def _unmeasured_execution(owner: Krea2NAG, routes, execution: str) -> str:
+def _unmeasured_execution(owner: Krea2NAG, routes, execution: str, plan=None) -> str:
     """The execution this evaluation would use with resolution diagnostics off.
 
     Measurement needs partition statistics, so it can turn ``auto`` (and an
@@ -1807,7 +1838,7 @@ def _unmeasured_execution(owner: Krea2NAG, routes, execution: str) -> str:
     this is the choice ``_resolve_execution`` makes for the same plan without
     the measurement. Kernel availability is unchanged by the measurement.
     """
-    plan = owner.plan
+    plan = owner.plan if plan is None else plan
     if not plan.measures:
         return execution
     cfg = owner.asag
@@ -2317,8 +2348,10 @@ class _AttentionOverride:
         if call.image_kernel is not None and call.image_kernel is not kernel:
             stats.quantized_partition_calls += 1
         # Token guidance: one exact partition per active group over its text keys (image queries only).
-        # The group partitions are computed per query chunk below, so no image-length buffer per group is
-        # held; counted once per block.
+        # Group partitions (image queries over each group's text keys) are computed over spans of
+        # ``token_span`` queries, a multiple of the FP32 correction chunk sized by partition_chunk_mb,
+        # and consumed chunk by chunk below. token_partition_calls counts logical partitions (groups per
+        # guided block), token_kernel_calls the attention invocations.
         token = owner._token if token_w > 0.0 else None
         token_keys = None
         if token is not None:
@@ -2326,7 +2359,6 @@ class _AttentionOverride:
             token_keys = [(kt.index_select(2, rows), vt.index_select(2, rows), token_w * log_gain_k)
                           for rows, log_gain_k in owner.token_rows(q.device)]
             del kt, vt
-            stats.partition_attention_calls += len(token_keys)
             stats.token_partition_calls += len(token_keys)
             stats.token_guided_calls += 1
         selective = token is not None and token.mode == "selective_log_odds"
@@ -2336,7 +2368,8 @@ class _AttentionOverride:
             key = (len(stats.evaluations) - 1, block)
             entry = stats.token_diagnostics.get(key)
             if entry is None:
-                entry = (semantic.new_token_diagnostics(q.device), ops.new_diagnostics(q.device))
+                entry = (semantic.new_token_diagnostics(q.device, len(owner._token_groups)),
+                         ops.new_diagnostics(q.device))
                 stats.token_diagnostics[key] = entry
             token_diag, token_bound = entry
         b, h, _, d = image.shape
@@ -2422,7 +2455,21 @@ class _AttentionOverride:
                 diag.add_(slot - before)
             return result_c
 
+        def bounded_independent(base_c, global_c, concept_c):
+            """correction_budget=independent: each contrast bounded relative to B on its own, then added."""
+            if slot is None:
+                return ops.apply_independent(base_c, global_c, concept_c, spec, diag)
+            before = slot.clone() if diag is not None else None
+            result_c = ops.apply_independent(base_c, global_c, concept_c, spec, slot)
+            if diag is not None:
+                diag.add_(slot - before)
+            return result_c
+
         step = ops.token_step(b * h * d * 4)
+        token_span = token_cache = None
+        if token_keys is not None:
+            per_query = len(token_keys) * b * h * (d * q.element_size() + 4)
+            token_span = token.partition_queries(per_query, step, i)
         for s in range(0, i, step):
             e = min(i, s + step)
             img_c = image[:, :, s:e].float()
@@ -2431,14 +2478,23 @@ class _AttentionOverride:
             text_s, lse_s = text[:, :, s:e], lse_text[:, :, s:e]
             chunk_parts = None
             if token_keys is not None:
-                qc = qi[:, :, s:e]
-                chunk_parts = [ops.attention_lse(kernel, qc, kh, vh, scale) + (g,) for kh, vh, g in token_keys]
-                del qc
+                if token_cache is None or e > token_cache[1]:
+                    span_end = min(i, s + token_span)
+                    qc = qi[:, :, s:span_end]
+                    token_cache = (s, span_end, [ops.attention_lse(kernel, qc, kh, vh, scale) + (g,)
+                                                 for kh, vh, g in token_keys])
+                    del qc
+                    stats.partition_attention_calls += len(token_keys)
+                    stats.token_kernel_calls += len(token_keys)
+                lo, hi = s - token_cache[0], e - token_cache[0]
+                chunk_parts = [(o[:, :, lo:hi], l[:, :, lo:hi], g) for o, l, g in token_cache[2]]
                 if selective:
                     text_s, lse_s = semantic.selective_text(text_s, lse_s, chunk_parts)
             mass = ops.text_mass(lse_s, lse_i, log_gain).unsqueeze(-1)
             if record is not None:
-                record.accumulate(block, lse_s, lse_i, log_gain, slice(s, e),
+                # Resolution records describe the native text partition (log_gain applied by the record);
+                # selective token gains are not part of them.
+                record.accumulate(block, lse_text[:, :, s:e], lse_i, log_gain, slice(s, e),
                                   {kind: lse_ref[:, :, s:e] for kind, _, _, lse_ref in references
                                    if lse_ref is not None})
             direction = None
@@ -2549,11 +2605,11 @@ class _AttentionOverride:
             if token_residual:
                 # C = sum_k (g_k - 1) m_Hk (H_k - I), m_Hk = r_k m (adjusted or native text mass m).
                 basis = mass if token.mass_basis == "adjusted" else ops.text_mass(lse_s, lse_i).unsqueeze(-1)
-                token_term = _heads_last(semantic.residual_term(img_c, basis, lse_s, chunk_parts))
+                token_term = _heads_last(semantic.residual_term(img_c, basis, lse_s, chunk_parts, token_diag))
                 del basis
-                if token_diag is not None:
-                    token_diag[semantic.TOKEN_DIAG["requested_sq"]] += ops.sq_sum(token_term)
                 if token.budget == "shared_with_asag":
+                    if token_diag is not None:
+                        token_diag[semantic.TOKEN_DIAG["shared_requested_sq"]] += ops.sq_sum(token_term)
                     if independent:
                         raise RuntimeError("Krea 2 token guidance: budget=shared_with_asag cannot join a "
                                            "correction_budget=independent ASAG correction")
@@ -2567,8 +2623,7 @@ class _AttentionOverride:
                 slot[ops.DIAG["base_sq"]] += ops.sq_sum(base)
             if independent:
                 # Each contrast bounded relative to B on its own; the bounded corrections are added.
-                result = bounded(base, separate.pop("global"), None)
-                result.sub_(base).add_(bounded(base, separate.pop("concept"), None))
+                result = bounded_independent(base, separate.pop("global"), separate.pop("concept"))
             elif correction is None:
                 result = base
             else:
@@ -2579,7 +2634,10 @@ class _AttentionOverride:
                     result - (base if native_base is None else _heads_last(native_base)))
             if token_diag is not None:
                 token_diag[semantic.TOKEN_DIAG["elements"]] += result.numel()
-                token_diag[semantic.TOKEN_DIAG["asag_sq"]] += ops.sq_sum(result - base)
+                # With budget=shared_with_asag the token residual is inside this correction.
+                shared_token = token_residual and token.budget == "shared_with_asag"
+                token_diag[semantic.TOKEN_DIAG["shared_sq" if shared_token else "asag_sq"]] += \
+                    ops.sq_sum(result - base)
             if token_term is not None:
                 asag_result = result.clone() if token_diag is not None else None
                 result = ops.apply_correction(result, token_term, token.correction_spec, token_bound)
@@ -2696,7 +2754,7 @@ def report_token_guidance(owner: "Krea2NAG", label: str, stats: Optional[NAGStat
     if token is None or not token.diagnostics:
         return None
     s = owner.stats if stats is None else stats
-    summary = semantic.summarize_token_diagnostics(s.token_diagnostics)
+    summary = semantic.summarize_token_diagnostics(s.token_diagnostics, token)
     if not summary:
         return None
     sigmas = {index: entry[0] for index, entry in enumerate(s.evaluations)}
@@ -2704,7 +2762,8 @@ def report_token_guidance(owner: "Krea2NAG", label: str, stats: Optional[NAGStat
     summary["targets"] = token.metadata.describe()
     summary["configuration"] = token.describe()
     summary["counts"] = {"token_guided_calls": s.token_guided_calls,
-                         "token_partition_calls": s.token_partition_calls}
+                         "token_partition_calls": s.token_partition_calls,
+                         "token_kernel_calls": s.token_kernel_calls}
     _LOGGER.info("Krea 2 token guidance diagnostics %s: %s; overall %s; per block %s", label, token.describe(),
                  summary["overall"], summary["per_block"])
     _LOGGER.debug("Krea 2 token guidance diagnostics %s per evaluation: %s", label, summary["per_evaluation"])

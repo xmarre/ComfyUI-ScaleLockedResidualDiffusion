@@ -78,6 +78,12 @@ TOKEN_STAGE_SCOPES = ("inherit", "all", "planner_only", "refinement_only", "inte
 # partition; the subtraction loses relative precision as (1 - g) / g for a
 # group that holds nearly all text mass, so gains stay >= 0.5.
 GAIN_RANGE = (0.5, 4.0)
+# Smallest composed gain g ** (schedule weight x block multiplier) of an attenuating selective_log_odds
+# group: the rewrite's denominator 1 + (g - 1) r is then >= 0.5 for every text share r.
+MIN_SELECTIVE_EFFECTIVE_GAIN = 0.5
+RETENTION_RANGE = (0.0, 4.0)
+PARTITION_CHUNK_MB = 256
+PARTITION_CHUNK_RANGE = (0, 65536)
 COUNTERFACTUAL_POLICIES = ("none", "remove", "replace")
 _NAME = re.compile(r"^[A-Za-z0-9_\-]+$")
 
@@ -540,6 +546,16 @@ class TokenGuidanceConfig:
     budget: str = "independent"
     mass_basis: str = "adjusted"
     diagnostics: bool = False
+    # Projection of the independent residual relative to A_ASAG, per token, before its bound
+    # (ops.CorrectionSpec semantics; neutral by default).
+    projection: bool = False
+    orthogonal_retention: float = 1.0
+    parallel_retention: float = 1.0
+    expansive_retention: float = 1.0
+    contractive_retention: float = 1.0
+    # Memory of the group partition outputs per computation (MiB, all groups): larger values need fewer
+    # attention launches; 0 computes each group over every image query of a block in one call.
+    partition_chunk_mb: int = PARTITION_CHUNK_MB
 
     def __post_init__(self):
         set_ = lambda n, v: object.__setattr__(self, n, v)  # noqa: E731
@@ -557,6 +573,25 @@ class TokenGuidanceConfig:
             raise SemanticUnsupported("token normalization must be correction_l1, correction_l2 or none")
         if type(self.diagnostics) is not bool:
             raise SemanticUnsupported("diagnostics must be a boolean")
+        if type(self.projection) is not bool:
+            raise SemanticUnsupported("projection must be a boolean")
+        for name in ("orthogonal_retention", "parallel_retention", "expansive_retention",
+                     "contractive_retention"):
+            value = getattr(self, name)
+            if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                    or not RETENTION_RANGE[0] <= value <= RETENTION_RANGE[1]):
+                raise SemanticUnsupported(
+                    f"token {name} must be in [{RETENTION_RANGE[0]:g}, {RETENTION_RANGE[1]:g}]")
+            set_(name, float(value))
+        if self.projection and (self.mode != "independent_residual" or self.budget != "independent"):
+            raise SemanticUnsupported(
+                "token projection shapes the independently bounded residual: it needs mode=independent_residual "
+                "and budget=independent (a shared residual is projected by the ASAG correction's own projection)")
+        chunk = self.partition_chunk_mb
+        if (isinstance(chunk, bool) or not isinstance(chunk, int)
+                or not PARTITION_CHUNK_RANGE[0] <= chunk <= PARTITION_CHUNK_RANGE[1]):
+            raise SemanticUnsupported(
+                f"partition_chunk_mb must be an integer in [{PARTITION_CHUNK_RANGE[0]}, {PARTITION_CHUNK_RANGE[1]}]")
         if not isinstance(self.metadata, SemanticMetadata):
             raise SemanticUnsupported("token guidance needs semantic metadata")
         for name in ("sigma_start", "sigma_end", "correction_limit"):
@@ -647,7 +682,17 @@ class TokenGuidanceConfig:
 
     @property
     def correction_spec(self) -> ops.CorrectionSpec:
-        return ops.CorrectionSpec(normalization=self.normalization, limit=self.correction_limit)
+        return ops.CorrectionSpec(normalization=self.normalization, limit=self.correction_limit,
+                                  project=self.projection, orthogonal=self.orthogonal_retention,
+                                  parallel=self.parallel_retention, expansive=self.expansive_retention,
+                                  contractive=self.contractive_retention)
+
+    def partition_queries(self, bytes_per_query: int, step: int, total: int) -> int:
+        """Image queries per group-partition computation: a multiple of ``step`` within the memory budget."""
+        if self.partition_chunk_mb == 0:
+            return total
+        fit = (self.partition_chunk_mb << 20) // max(1, bytes_per_query)
+        return min(total, max(step, fit // step * step))
 
     def describe(self) -> str:
         groups = " ".join(f"{name}(rows={len(rows)},gain={gain:g})" for name, rows, gain in self.groups)
@@ -658,6 +703,11 @@ class TokenGuidanceConfig:
             parts.append(f"mass_basis={self.mass_basis} budget={self.budget}")
             if self.budget == "independent":
                 parts.append(f"normalization={self.normalization} correction_limit={self.correction_limit:g}")
+                if self.projection:
+                    parts.append(f"projection=(orthogonal={self.orthogonal_retention:g} "
+                                 f"parallel={self.parallel_retention:g} expansive={self.expansive_retention:g} "
+                                 f"contractive={self.contractive_retention:g})")
+        parts.append(f"partition_chunk_mb={self.partition_chunk_mb}")
         if self.diagnostics:
             parts.append("diagnostics=on")
         return " ".join(parts)
@@ -683,16 +733,20 @@ def selective_text(text: torch.Tensor, lse_text: torch.Tensor, parts) -> tuple:
     return acc, lse_text + torch.log1p(scale)
 
 
-def residual_term(image: torch.Tensor, mass: torch.Tensor, lse_text: torch.Tensor, parts) -> torch.Tensor:
+def residual_term(image: torch.Tensor, mass: torch.Tensor, lse_text: torch.Tensor, parts,
+                  diag: Optional[torch.Tensor] = None) -> torch.Tensor:
     """``sum_k (g_k - 1) r_k m (H_k - I)`` in FP32 (heads-first layout, one query chunk).
 
     ``mass`` (B, H, L, 1) is the text mass the group masses are taken from;
-    ``image`` FP32 (B, H, L, D).
+    ``image`` FP32 (B, H, L, D). With ``diag`` (token diagnostics) each group's
+    requested term ``||(g_k - 1) m_Hk (H_k - I)||^2`` is accumulated.
     """
     term = None
-    for out, lse, log_gain in parts:
+    for k, (out, lse, log_gain) in enumerate(parts):
         weight = (lse - lse_text).exp_().mul_(math.expm1(log_gain)).unsqueeze(-1).mul_(mass)
         piece = out.float().sub(image).mul_(weight)
+        if diag is not None:
+            diag[token_group_index(k, "requested_sq")] += ops.sq_sum(piece)
         term = piece if term is None else term.add_(piece)
     return term
 
@@ -711,63 +765,113 @@ TOKEN_DIAG_FIELDS = (
     "mass_adjusted",      # ... after text_attention_gain and resolution compensation
     "mass_effective",     # ... after the selective gains (selective_log_odds; = adjusted otherwise)
     "elements",           # image-row elements of guided blocks
-    "asag_sq",            # ||A_ASAG - B||^2: ASAG correction before token reinforcement
-    "requested_sq",       # ||C||^2: requested token residual (independent_residual)
-    "realized_sq",        # ||out - A_ASAG||^2: realized token residual after its bound
+    "asag_sq",            # ||A_ASAG - B||^2: ASAG correction alone (not with budget=shared_with_asag)
+    "shared_sq",          # ||out - B||^2: ASAG and token correction bounded together (shared_with_asag)
+    "shared_requested_sq",  # ||C||^2 of a token residual joining the ASAG correction (shared_with_asag)
+    "realized_sq",        # ||out - A_ASAG||^2: realized token residual (budget=independent)
     "total_sq",           # ||out - A_native||^2: total displacement from native attention
 )
 TOKEN_DIAG = {name: i for i, name in enumerate(TOKEN_DIAG_FIELDS)}
+# Per group k (appended after the fields above, in group order).
+TOKEN_GROUP_FIELDS = ("mass_native", "mass_adjusted", "mass_effective", "requested_sq")
 
 
-def new_token_diagnostics(device) -> torch.Tensor:
-    return torch.zeros(len(TOKEN_DIAG_FIELDS), dtype=torch.float64, device=device)
+def token_group_index(group: int, name: str) -> int:
+    return len(TOKEN_DIAG_FIELDS) + group * len(TOKEN_GROUP_FIELDS) + TOKEN_GROUP_FIELDS.index(name)
+
+
+def new_token_diagnostics(device, groups: int = 1) -> torch.Tensor:
+    return torch.zeros(len(TOKEN_DIAG_FIELDS) + groups * len(TOKEN_GROUP_FIELDS), dtype=torch.float64,
+                       device=device)
 
 
 def diag_masses(diag: torch.Tensor, lse_text: torch.Tensor, lse_selective: Optional[torch.Tensor],
                 lse_image: torch.Tensor, log_gain: float, parts, native: torch.Tensor) -> None:
-    """Accumulate the targets' joint masses (native, adjusted, effective) of one chunk."""
-    share = None
-    for _, lse, _ in parts:
-        r = (lse - lse_text).exp_()
-        share = r if share is None else share.add_(r)
+    """Accumulate the targets' joint masses (native, adjusted, effective) of one chunk, overall and per group.
+
+    ``lse_text`` is the native text partition's LSE; ``lse_selective`` the reweighted one
+    (selective_log_odds) or None.
+    """
     adjusted = ops.text_mass(lse_text, lse_image, log_gain) if log_gain else native
+    selective_mass = None if lse_selective is None else ops.text_mass(lse_selective, lse_image, log_gain)
     diag[TOKEN_DIAG["mass_samples"]] += native.numel()
-    diag[TOKEN_DIAG["mass_native"]] += (share * native).double().sum()
-    diag[TOKEN_DIAG["mass_adjusted"]] += (share * adjusted).double().sum()
-    if lse_selective is None:
-        diag[TOKEN_DIAG["mass_effective"]] += (share * adjusted).double().sum()
-        return
-    effective = None
-    for _, lse, log_g in parts:
-        r = (lse + log_g - lse_selective).exp_()
-        effective = r if effective is None else effective.add_(r)
-    diag[TOKEN_DIAG["mass_effective"]] += (
-        effective.mul_(ops.text_mass(lse_selective, lse_image, log_gain))).double().sum()
+    for k, (_, lse, log_g) in enumerate(parts):
+        r = (lse - lse_text).exp_()
+        values = {"mass_native": (r * native).double().sum(), "mass_adjusted": (r * adjusted).double().sum()}
+        if selective_mass is None:
+            values["mass_effective"] = values["mass_adjusted"]
+        else:
+            values["mass_effective"] = ((lse + log_g - lse_selective).exp_().mul_(selective_mass)).double().sum()
+        for name, value in values.items():
+            diag[TOKEN_DIAG[name]] += value
+            diag[token_group_index(k, name)] += value
 
 
-def summarize_token_diagnostics(entries: dict) -> dict:
-    """Host summary of ``{(evaluation, block): (token vector, bound vector)}`` (one transfer per entry)."""
+def summarize_token_diagnostics(entries: dict, config: Optional["TokenGuidanceConfig"] = None) -> dict:
+    """Host summary of ``{(evaluation, block): (token vector, bound vector)}`` (one transfer per entry).
+
+    Quantities an operator does not produce are reported as ``"not_applicable(...)"`` and
+    quantities it produces but cannot separate as ``"unavailable(...)"``, never as 0.
+    """
     if not entries:
         return {}
     keys = sorted(entries)
     host = {key: (entries[key][0].cpu().tolist(), entries[key][1].cpu().tolist()) for key in keys}
+    width = len(next(iter(host.values()))[0])
+    groups = (width - len(TOKEN_DIAG_FIELDS)) // len(TOKEN_GROUP_FIELDS)
+    names = ([g[0] for g in config.active_groups] if config is not None
+             else [f"group{k + 1}" for k in range(groups)])
+    selective = config is not None and config.mode == "selective_log_odds"
+    shared = config is not None and not selective and config.budget == "shared_with_asag"
 
     def summary(selected):
-        t = [sum(host[k][0][i] for k in selected) for i in range(len(TOKEN_DIAG_FIELDS))]
+        t = [sum(host[k][0][i] for k in selected) for i in range(width)]
         b = [sum(host[k][1][i] for k in selected) for i in range(len(ops.DIAG_FIELDS))]
         samples, elements = t[TOKEN_DIAG["mass_samples"]], t[TOKEN_DIAG["elements"]]
-        tokens = b[ops.DIAG["correction_tokens"]]
         out = {"blocks": len(selected)}
+
+        def rms(value, count=elements):
+            return math.sqrt(max(0.0, value) / count) if count else float("nan")
+
         if samples:
             out.update(mass_native=t[TOKEN_DIAG["mass_native"]] / samples,
                        mass_adjusted=t[TOKEN_DIAG["mass_adjusted"]] / samples,
                        mass_effective=t[TOKEN_DIAG["mass_effective"]] / samples)
         if elements:
-            for name in ("asag_sq", "requested_sq", "realized_sq", "total_sq"):
-                out[name.replace("_sq", "_rms")] = math.sqrt(max(0.0, t[TOKEN_DIAG[name]]) / elements)
-        if tokens:
-            out["bound_factor_mean"] = b[ops.DIAG["factor_sum"]] / tokens
-            out["bound_active_fraction"] = b[ops.DIAG["clipped"]] / tokens
+            out["total_rms"] = rms(t[TOKEN_DIAG["total_sq"]])
+            if shared:
+                out["asag_rms"] = "unavailable(budget=shared_with_asag: one bound for ASAG and token)"
+                out["shared_correction_rms"] = rms(t[TOKEN_DIAG["shared_sq"]])
+                out["requested_rms"] = rms(t[TOKEN_DIAG["shared_requested_sq"]])
+                for name in ("projected_rms", "bounded_rms", "realized_rms", "bound_factor_mean",
+                             "bound_active_fraction"):
+                    out[name] = "unavailable(budget=shared_with_asag: bounded jointly with the ASAG correction)"
+            else:
+                out["asag_rms"] = rms(t[TOKEN_DIAG["asag_sq"]])
+                if selective:
+                    for name in ("requested_rms", "projected_rms", "bounded_rms", "realized_rms",
+                                 "bound_factor_mean", "bound_active_fraction"):
+                        out[name] = "not_applicable(selective_log_odds acts before ASAG; no token residual)"
+                else:
+                    corrected = b[ops.DIAG["correction_elements"]]
+                    tokens = b[ops.DIAG["correction_tokens"]]
+                    out["requested_rms"] = rms(b[ops.DIAG["pre_projection_sq"]], corrected)
+                    out["projected_rms"] = rms(b[ops.DIAG["pre_bound_sq"]], corrected)
+                    out["bounded_rms"] = rms(b[ops.DIAG["bounded_sq"]], corrected)
+                    out["realized_rms"] = rms(t[TOKEN_DIAG["realized_sq"]])
+                    if tokens:
+                        out["bound_factor_mean"] = b[ops.DIAG["factor_sum"]] / tokens
+                        out["bound_active_fraction"] = b[ops.DIAG["clipped"]] / tokens
+        per_group = {}
+        for k in range(groups):
+            entry = {}
+            if samples:
+                for name in ("mass_native", "mass_adjusted", "mass_effective"):
+                    entry[name] = t[token_group_index(k, name)] / samples
+            if elements and not selective:
+                entry["requested_rms"] = rms(t[token_group_index(k, "requested_sq")])
+            per_group[names[k] if k < len(names) else f"group{k + 1}"] = entry
+        out["groups"] = per_group
         return out
 
     evaluations = sorted({k[0] for k in keys})

@@ -177,7 +177,27 @@ class Krea2TokenGuidance:
                     "tooltip": "Per-(evaluation, block) target masses and residual magnitudes, read once after "
                                "each pass (one transfer per entry)."}),
                 "execution": (["partitioned_int8", "partitioned", "auto"], {"default": "partitioned_int8",
-                    "tooltip": "Used only without an asag input (token guidance alone)."}),
+                    "tooltip": "Used only without an asag input (token guidance alone). With an asag input the "
+                               "ASAG configuration's execution applies."}),
+                "projection": ("BOOLEAN", {"default": False,
+                    "tooltip": "independent_residual with budget=independent: project the token residual per "
+                               "token relative to the ASAG output before its bound (parallel / orthogonal parts)."}),
+                "orthogonal_retention": ("FLOAT", {"default": 1.0, "min": semantic.RETENTION_RANGE[0],
+                                                   "max": semantic.RETENTION_RANGE[1], "step": 0.05}),
+                "parallel_retention": ("FLOAT", {"default": 1.0, "min": semantic.RETENTION_RANGE[0],
+                                                 "max": semantic.RETENTION_RANGE[1], "step": 0.05}),
+                "expansive_retention": ("FLOAT", {"default": 1.0, "min": semantic.RETENTION_RANGE[0],
+                                                  "max": semantic.RETENTION_RANGE[1], "step": 0.05,
+                    "tooltip": "Parallel part pointing along the ASAG output (magnitude increase)."}),
+                "contractive_retention": ("FLOAT", {"default": 1.0, "min": semantic.RETENTION_RANGE[0],
+                                                    "max": semantic.RETENTION_RANGE[1], "step": 0.05,
+                    "tooltip": "Parallel part pointing against the ASAG output (magnitude decrease)."}),
+                "partition_chunk_mb": ("INT", {"default": semantic.PARTITION_CHUNK_MB,
+                                               "min": semantic.PARTITION_CHUNK_RANGE[0],
+                                               "max": semantic.PARTITION_CHUNK_RANGE[1], "step": 64,
+                    "tooltip": "Memory (MiB, all groups) of one group-partition computation. Larger values need "
+                               "fewer attention launches per block; 0 computes every image query of a block in "
+                               "one call per group."}),
             },
             "optional": {
                 "asag": (ASAG_TYPE, {"tooltip": "Krea 2 ASAG Settings (optionally with Stage Overrides). "
@@ -187,7 +207,9 @@ class Krea2TokenGuidance:
 
     def apply(self, semantic_conditioning, enabled, mode, gain, group_gains, groups, sigma_start, sigma_end,
               schedule, stage_scope, blocks, normalization, correction_limit, budget, mass_basis, diagnostics,
-              execution, asag=None):
+              execution, projection=False, orthogonal_retention=1.0, parallel_retention=1.0,
+              expansive_retention=1.0, contractive_retention=1.0,
+              partition_chunk_mb=semantic.PARTITION_CHUNK_MB, asag=None):
         if not enabled:
             return (asag,)
         if asag is not None and (not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None):
@@ -201,7 +223,10 @@ class Krea2TokenGuidance:
                 metadata, mode=mode, gain=gain, group_gains=group_gains, groups=groups, sigma_start=sigma_start,
                 sigma_end=sigma_end, schedule=schedule, stage_scope=stage_scope, blocks=blocks,
                 normalization=normalization, correction_limit=correction_limit, budget=budget,
-                mass_basis=mass_basis, diagnostics=diagnostics)
+                mass_basis=mass_basis, diagnostics=diagnostics, projection=projection,
+                orthogonal_retention=orthogonal_retention, parallel_retention=parallel_retention,
+                expansive_retention=expansive_retention, contractive_retention=contractive_retention,
+                partition_chunk_mb=int(partition_chunk_mb))
             if asag is None:
                 cfg = krea2_asag.ASAGConfig(strength=0.0, execution=execution, token_guidance=token)
                 settings = krea2_nag.NAGSettings(scale=0.0, stage_scope="all", asag=cfg)

@@ -1294,6 +1294,19 @@ DIAG_FIELDS = DIAG_FIELDS + (
     # subtraction, zero in exact arithmetic.
     "bounded_sq", "displacement_residual_sq",
 )
+DIAG_FIELDS = DIAG_FIELDS + (
+    # correction_budget=independent population (appended): rows whose global and concept contrasts
+    # were each projected and bounded relative to B and then added (apply_independent). These rows
+    # are not in the pooled correction population above; their delivered global/concept parts are
+    # the separately bounded corrections themselves (exact attribution, delivered_* fields).
+    "independent_tokens", "independent_elements",
+    "independent_correction_sq",           # sum (out - B)^2 before the cast
+    "independent_bounded_sq",              # sum (bounded_global + bounded_concept)^2
+    "independent_displacement_residual_sq",  # sum ((out - B) - (bounded_global + bounded_concept))^2
+) + tuple(
+    f"independent_{kind}_{name}" for kind in ("global", "concept") for name in (
+        "pre_projection_sq", "pre_bound_sq", "bounded_sq", "factor_sum", "clipped")
+)
 DIAG = {name: i for i, name in enumerate(DIAG_FIELDS)}
 _DIAG_MIN = tuple(DIAG[p + f] for p in ("global_ref_", "concept_ref_")
                   for f in ("coefficient_min", "image_coefficient_min", "reference_coefficient_min"))
@@ -1583,6 +1596,43 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
             diag[DIAG["delivered_residual_sq"]] += sq_sum(parts[0].add_(parts[1]).sub_(measured))
             del parts
         del measured
+    return result
+
+
+def apply_independent(base: torch.Tensor, global_c: torch.Tensor, concept_c: torch.Tensor, spec: CorrectionSpec,
+                      diag: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """``B + bound(C_global) + bound(C_concept)``, each projected and bounded relative to ``B`` on its own.
+
+    The result is computed as ``(apply(B, C_g) - B) + apply(B, C_c)`` with or without ``diag``.
+    With ``diag`` the rows join the ``independent_*`` population (one token population; per-term
+    projection and bound statistics) and the delivered attribution (the two bounded corrections as
+    realized: ``apply(B, C) - B``); the pooled correction population is not touched.
+    """
+    if diag is None:
+        return apply_correction(base, global_c, spec).sub_(base).add_(apply_correction(base, concept_c, spec))
+    applied = []
+    for kind, correction in (("global", global_c), ("concept", concept_c)):
+        part = new_diagnostics(base.device)
+        applied.append(apply_correction(base, correction, spec, part))
+        for name in ("pre_projection_sq", "pre_bound_sq", "bounded_sq", "factor_sum", "clipped"):
+            diag[DIAG[f"independent_{kind}_{name}"]] += part[DIAG[name]]
+    delivered_g = applied[0].sub_(base)
+    delivered_c = applied[1] - base
+    # The same operations as without diagnostics: (apply_g - B) + apply_c.
+    result = delivered_g.clone().add_(applied[1])
+    tokens = base.numel() // max(1, base.shape[-1])
+    joint = delivered_g + delivered_c
+    displacement = result - base
+    diag[DIAG["independent_tokens"]] += tokens
+    diag[DIAG["independent_elements"]] += base.numel()
+    diag[DIAG["independent_correction_sq"]] += sq_sum(displacement)
+    diag[DIAG["independent_bounded_sq"]] += sq_sum(joint)
+    diag[DIAG["independent_displacement_residual_sq"]] += sq_sum(displacement.sub_(joint))
+    diag[DIAG["delivered_elements"]] += base.numel()
+    diag[DIAG["delivered_global_sq"]] += sq_sum(delivered_g)
+    diag[DIAG["delivered_concept_sq"]] += sq_sum(delivered_c)
+    diag[DIAG["delivered_dot"]] += (delivered_g * delivered_c).sum(-1).double().sum()
+    diag[DIAG["delivered_residual_sq"]] += sq_sum(joint.sub_(result - base))
     return result
 
 
@@ -2010,6 +2060,21 @@ def summarize_resolution(host: dict) -> dict:
         tokens_c = c[d["correction_tokens"]].item()
         out["bound_active_fraction"] = c[d["clipped"]].item() / tokens_c if tokens_c else float("nan")
         out["bound_factor_mean"] = c[d["factor_sum"]].item() / tokens_c if tokens_c else float("nan")
+    independent = c[d["independent_elements"]].item()
+    if independent > 0:
+        tokens_i = c[d["independent_tokens"]].item()
+        entry = {"correction_rms": math.sqrt(c[d["independent_correction_sq"]].item() / independent),
+                 "bounded_rms": math.sqrt(c[d["independent_bounded_sq"]].item() / independent),
+                 "displacement_residual_rms":
+                     math.sqrt(c[d["independent_displacement_residual_sq"]].item() / independent)}
+        for kind in ("global", "concept"):
+            entry[kind] = {
+                "pre_projection_rms": math.sqrt(c[d[f"independent_{kind}_pre_projection_sq"]].item() / independent),
+                "pre_bound_rms": math.sqrt(c[d[f"independent_{kind}_pre_bound_sq"]].item() / independent),
+                "bounded_rms": math.sqrt(c[d[f"independent_{kind}_bounded_sq"]].item() / independent),
+                "bound_active_fraction": c[d[f"independent_{kind}_clipped"]].item() / tokens_i,
+                "bound_factor_mean": c[d[f"independent_{kind}_factor_sum"]].item() / tokens_i}
+        out["independent_budget"] = entry
     hist = host["hist"].sum(0)
     total = hist.sum().item()
     if total > 0:

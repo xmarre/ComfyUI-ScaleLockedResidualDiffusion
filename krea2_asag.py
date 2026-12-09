@@ -696,6 +696,17 @@ class ASAGConfig:
                         raise ASAGUnsupported(
                             f"token group {name!r} gain {gain:g} x block {index} multiplier {multiplier:g} gives a "
                             f"log-odds offset beyond +/-{MAX_LOG_ODDS_OFFSET:g}")
+                    floor = semantic.MIN_SELECTIVE_EFFECTIVE_GAIN
+                    if (self.token_guidance.mode == "selective_log_odds" and gain < 1.0
+                            and multiplier * math.log(gain) < math.log(floor) - 1e-12):
+                        # T' = (T + (g-1) r H) / (1 + (g-1) r) cancels for a small effective gain
+                        # g ** (schedule weight x block multiplier) and a group holding most of the
+                        # text mass; the composed gain is bounded, not only the widget value.
+                        raise ASAGUnsupported(
+                            f"selective_log_odds: token group {name!r} gain {gain:g} x block {index} multiplier "
+                            f"{multiplier:g} gives an effective gain {gain ** multiplier:.4g} below {floor:g}, "
+                            "where the selective rewrite loses precision by cancellation; raise the gain, lower "
+                            "the block multiplier, or use independent_residual")
             if not any(m > 0.0 for m in token):
                 token = ()
         if stage == "native" and self.compensates and self.resolution_reference == "planner":
