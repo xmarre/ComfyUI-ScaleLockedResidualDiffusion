@@ -105,6 +105,103 @@ def tokenizer_checks(torch, package_name):
     raw_ids = [int(t[0]) for t in tok.tokenize_with_weights(raw)["qwen3vl_4b"][0]]
     assert raw_meta.template_end == 3 and raw_ids[3] == raw_meta.group("id").token_ids[0]
     out["raw_template_end"] = raw_meta.template_end
+    out["inline"] = inline_tokenizer_checks(sem, tok)
+    return out
+
+
+BASELINE_PROMPT = (
+    "frdrk_rntz, short brown hair, green patterned sleeveless dress, long necklace, crossbody bag, by the railing, "
+    "sea and island, overcast light, subdued lighting, soft shadows, winking, three-quarter body, realistic, "
+    "natural skin texture, fine facial details, detailed eyes, intricate fabric texture, sharp focus, "
+    "natural color reproduction, subtle tonal transitions")
+BASELINE_TARGETS = """identity: frdrk_rntz
+lighting: overcast light | subdued lighting | soft shadows
+framing: three-quarter body
+expression: winking
+skin: natural skin texture
+facial_detail: fine facial details | detailed eyes
+texture: intricate fabric texture
+clarity: sharp focus
+color: natural color reproduction | subtle tonal transitions"""
+BASELINE_GAINS = {"identity": 4.0, "lighting": 4.0, "framing": 2.0, "expression": 1.0, "skin": 2.0,
+                  "facial_detail": 2.0, "texture": 2.0, "clarity": 1.5, "color": 2.0}
+
+
+def baseline_annotated() -> str:
+    """The baseline prompt with each target phrase annotated '(phrase:gain@group)'."""
+    text = BASELINE_PROMPT
+    for line in BASELINE_TARGETS.splitlines():
+        name, _, body = line.partition(":")
+        for phrase in (p.strip() for p in body.split("|")):
+            gain = BASELINE_GAINS[name.strip()]
+            assert text.count(phrase) == 1, phrase
+            text = text.replace(phrase, f"({phrase}:{gain:g}@{name.strip()})")
+    return text
+
+
+def inline_tokenizer_checks(sem, tok):
+    """Inline weights against the real Krea 2 tokenizer: clean-prompt equivalence and occurrence spans."""
+    out = {}
+
+    def ids_of(text):
+        return [int(t[0]) for t in tok.tokenize_with_weights(text)["qwen3vl_4b"][0]]
+
+    def inline(text, targets=""):
+        parsed = sem.parse_inline(text)
+        meta = sem.resolve(tok, tok.tokenize_with_weights(parsed.clean), parsed.clean, sem.parse_targets(targets),
+                           inline=parsed)
+        return parsed, meta
+
+    # Frozen baseline: the annotated prompt's clean text is the plain prompt, and every group resolves to the
+    # rows the explicit targets resolve to, with the baseline gains as inline defaults.
+    parsed, meta = inline(baseline_annotated())
+    assert parsed.clean == BASELINE_PROMPT
+    explicit = sem.resolve(tok, tok.tokenize_with_weights(BASELINE_PROMPT), BASELINE_PROMPT,
+                           sem.parse_targets(BASELINE_TARGETS))
+    assert meta.ids == explicit.ids and meta.ids_sha256 == explicit.ids_sha256
+    for group in explicit.groups:
+        mine = meta.group(group.name)
+        assert mine.rows == group.rows and mine.gain == BASELINE_GAINS[group.name], group.name
+        assert mine.source == "inline" and group.source == "explicit"
+    out["baseline_rows"] = {g.name: len(g.rows) for g in meta.groups}
+    # Same rows per gain class as the configuration's documented totals.
+    per_gain = {}
+    for g in meta.groups:
+        per_gain[g.gain] = per_gain.get(g.gain, 0) + len(g.rows)
+    out["baseline_rows_per_gain"] = per_gain
+    # Repeated phrases: each annotation weights its own occurrence only, with its own gain.
+    parsed, meta = inline("(red hair:2), a woman with red hair and (red hair:0.5)")
+    first, second = meta.group("red_hair"), meta.group("red_hair_2")
+    assert first.gain == 2.0 and second.gain == 0.5 and not set(first.rows) & set(second.rows)
+    plain = sem.resolve(tok, tok.tokenize_with_weights(parsed.clean), parsed.clean,
+                        sem.parse_targets("all: red hair"))
+    assert len(plain.group("all").occurrences) == 3
+    middle = plain.group("all").occurrences[1].rows
+    assert not set(middle) & (set(first.rows) | set(second.rows))
+    assert first.rows == plain.group("all").occurrences[0].rows and second.rows == plain.group("all").occurrences[2].rows
+    # Unicode (NFC) and escapes: literal parentheses stay in the clean prompt.
+    parsed, meta = inline("(Café au lait:1.5) tones, \\(film\\) grain, ratio (16\\:9 frame:2)")
+    assert parsed.clean == "Café au lait tones, (film) grain, ratio 16:9 frame"
+    assert ids_of(parsed.clean) == list(ids_of("Café au lait tones, \\(film\\) grain, ratio 16:9 frame"))
+    assert meta.group("cafe_au_lait").pieces and meta.group("16_9_frame").gain == 2.0
+    decomposed = "(Cafe\u0301:2) au lait"   # NFD input is normalized to NFC before parsing
+    assert inline(decomposed)[0].clean == "Café au lait"
+    # Inline and explicit groups coexist; overlap is rejected.
+    _, meta = inline("(ohwx_person:3) with red hair", "hair: red hair")
+    assert meta.group("ohwx_person").gain == 3.0 and meta.group("hair").gain is None
+    for text, targets, match in (("(ohwx_person:3) with red hair", "id: ohwx_person", "share the token"),
+                                 ("(ohw:2)x_person on a beach", "", "shares the token"),
+                                 ("a (cat) on a mat", "", "not an inline weight"),
+                                 ("((cat:2):3)", "", "nested"),
+                                 ("(cat:2@g) and (dog:3@g)", "", "different gains"),
+                                 ("(Cafe:2)\u0301 au lait", "", "combining character")):
+        try:
+            inline(text, targets)
+        except sem.SemanticUnsupported as exc:
+            assert match in str(exc), (text, str(exc))
+        else:
+            raise AssertionError(f"accepted {text!r}")
+    out["inline_rejections"] = "ok"
     return out
 
 
@@ -226,8 +323,9 @@ def checks(torch, model, package, package_name):
     summary["neutral_parity"] = "bitwise"
 
     # -- Independent residual: ASAG unchanged at gain 1, own bound, diagnostics -----------------------
+    # Per-group execution (consolidation=off): one partition and one diagnostics entry per group.
     residual = token_settings(base_asag, mode="independent_residual", gain=1.5, correction_limit=0.05,
-                              diagnostics=True)
+                              diagnostics=True, consolidation="off")
     res_out, (r_owner, r_stats) = run(residual)
     assert not torch.equal(res_out, asag_only)
     diag = nag.report_token_guidance(r_owner, "smoke", r_stats)["overall"]
@@ -276,8 +374,11 @@ def checks(torch, model, package, package_name):
         sem.TokenGuidanceConfig.partition_queries = original_span
     image_rows = 16
     assert whole_stats.token_partition_calls == streamed_stats.token_partition_calls
-    assert whole_stats.token_kernel_calls == whole_stats.token_partition_calls
-    assert streamed_stats.token_kernel_calls == whole_stats.token_partition_calls * (image_rows // 4)
+    # id and hair share gain 1.5: one executed partition per guided block (exact_equal_gain).
+    assert whole_stats.token_execution_partitions * 2 == whole_stats.token_partition_calls
+    assert whole_stats.token_kernel_calls == whole_stats.token_execution_partitions
+    assert streamed_stats.token_kernel_calls == whole_stats.token_execution_partitions * (image_rows // 4)
+    assert streamed_stats.token_query_spans == whole_stats.token_guided_calls * (image_rows // 4)
     assert torch.allclose(whole_out, streamed_out, atol=1e-5, rtol=0), float((whole_out - streamed_out).abs().max())
     assert torch.allclose(whole_out, res_out, atol=1e-5, rtol=0)
     summary["residual"] = {"bounded": diag, "unbounded": big_diag, "selective_masses": sd}
@@ -476,9 +577,10 @@ def sampler_checks(torch, model, package, package_name):
 
 def workflow_checks(package):
     """The example workflow's inputs of this package's nodes match their schemas exactly."""
-    workflow = json.loads((ROOT / "workflows" / "krea2-semantic-guidance.api.json").read_text())
     checked = []
-    for key, node in workflow.items():
+    for path, key, node in ((path, key, node)
+                            for path in ("krea2-semantic-guidance.api.json", "krea2-prompt-weighting.api.json")
+                            for key, node in json.loads((ROOT / "workflows" / path).read_text()).items()):
         cls = package.NODE_CLASS_MAPPINGS.get(node["class_type"])
         if cls is None:
             continue
@@ -501,7 +603,8 @@ def workflow_checks(package):
                 assert isinstance(value, bool), (key, name, value)
         checked.append(node["class_type"])
     assert {"Krea2SemanticTextEncode", "Krea2TokenGuidance", "Krea2ASAGSettings",
-            "Krea2TurboFlowAlignedRegenerate", "Krea2ContextualLocalizationProbe"} <= set(checked), checked
+            "Krea2TurboFlowAlignedRegenerate", "Krea2ContextualLocalizationProbe",
+            "Krea2WeightedPromptEncode", "Krea2PromptWeighting"} <= set(checked), checked
     return sorted(set(checked))
 
 

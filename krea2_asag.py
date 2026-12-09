@@ -694,17 +694,18 @@ class ASAGConfig:
                     f"{MAX_TEXT_RESIDUAL:g}"
                 )
         active = tuple(w > 0.0 for w in correction)
-        token = ()
+        token = token_groups = ()
         if self.token_active:
-            token = self.token_guidance.block_multipliers(blocks)
-            for index, multiplier in enumerate(token):
-                for name, _, gain in self.token_guidance.groups:
+            tg = self.token_guidance
+            token_groups = tg.group_block_multipliers(blocks)
+            floor = semantic.MIN_SELECTIVE_EFFECTIVE_GAIN
+            for index, multipliers in enumerate(token_groups):
+                for (name, _, gain), multiplier in zip(tg.active_groups, multipliers):
                     if abs(math.log(gain)) * multiplier > MAX_LOG_ODDS_OFFSET:
                         raise ASAGUnsupported(
                             f"token group {name!r} gain {gain:g} x block {index} multiplier {multiplier:g} gives a "
                             f"log-odds offset beyond +/-{MAX_LOG_ODDS_OFFSET:g}")
-                    floor = semantic.MIN_SELECTIVE_EFFECTIVE_GAIN
-                    if (self.token_guidance.mode == "selective_log_odds" and gain < 1.0
+                    if (tg.mode == "selective_log_odds" and gain < 1.0
                             and multiplier * math.log(gain) < math.log(floor) - 1e-12):
                         # T' = (T + (g-1) r H) / (1 + (g-1) r) cancels for a small effective gain
                         # g ** (schedule weight x block multiplier) and a group holding most of the
@@ -714,8 +715,10 @@ class ASAGConfig:
                             f"{multiplier:g} gives an effective gain {gain ** multiplier:.4g} below {floor:g}, "
                             "where the selective rewrite loses precision by cancellation; raise the gain, lower "
                             "the block multiplier, or use independent_residual")
+            # Per block: the largest group multiplier (> 0 where some group can act).
+            token = tuple(max(m) if m else 0.0 for m in token_groups)
             if not any(m > 0.0 for m in token):
-                token = ()
+                token = token_groups = ()
         if stage == "native" and self.compensates and self.resolution_reference == "planner":
             raise ASAGUnsupported(
                 "resolution_reference=planner needs the Scale-Locked sampler (native sampling has no planner); "
@@ -733,6 +736,7 @@ class ASAGConfig:
             measures=self.resolution_diagnostics,
             partition_compensation=self.execution != "backend_key_bias",
             token=token,
+            token_groups=token_groups,
             independent_budget=self.independent_budget,
         )
 
@@ -817,8 +821,10 @@ class OperatorPlan:
     # resolution_diagnostics: in-window evaluations run partitioned to measure.
     measures: bool = False
     partition_compensation: bool = True  # compensation through partitions (not a backend key bias)
-    # Token guidance block multipliers (empty: no token guidance in this stage).
+    # Token guidance: per block the largest group block multiplier (empty: no token guidance in this stage)
+    # and, per block, the multiplier of each active group (TokenGuidanceConfig.active_groups order).
     token: tuple = ()
+    token_groups: tuple = ()
     # The global and concept contrasts are bounded separately (correction_budget=independent).
     independent_budget: bool = False
 

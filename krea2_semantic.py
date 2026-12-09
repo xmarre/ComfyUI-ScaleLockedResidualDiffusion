@@ -62,7 +62,7 @@ except ImportError:  # standalone (tests)
 
 METADATA_KEY = "krea2_semantic"
 COUNTERFACTUAL_KEY = "krea2_semantic_counterfactual"
-METADATA_VERSION = 1
+METADATA_VERSION = 2
 TOKENIZER_KEY = "qwen3vl_4b"
 # Qwen2 vocabulary: ids >= 151643 are special / added tokens (<|endoftext|>, <|im_start|>, ...).
 SPECIAL_ID_MIN = 151643
@@ -85,6 +85,16 @@ RETENTION_RANGE = (0.0, 4.0)
 PARTITION_CHUNK_MB = 256
 PARTITION_CHUNK_RANGE = (0, 65536)
 COUNTERFACTUAL_POLICIES = ("none", "remove", "replace")
+# selective_log_odds: which parts of the reweighted text partition (T', L'_T) replace (T, L_T) before ASAG.
+#   coupled             T', L'_T  (the selective log-odds rewrite)
+#   preserve_text_mass  T', L_T   (semantic mixture only; native text log-mass)
+#   mass_only           T,  L'_T  (text log-mass change only; native mixture)
+MASS_POLICIES = ("coupled", "preserve_text_mass", "mass_only")
+# Execution of the group partitions: one partition per group with an effective gain other than 1 (off), or one
+# partition per distinct effective log gain over the union of its groups' keys (exact_equal_gain).
+CONSOLIDATIONS = ("exact_equal_gain", "off")
+PROVENANCE_MODES = ("off", "log", "log_and_file")
+GROUP_OVERRIDE_KEYS = ("gain", "stage", "sigma_start", "sigma_end", "schedule", "blocks")
 _NAME = re.compile(r"^[A-Za-z0-9_\-]+$")
 
 
@@ -129,6 +139,156 @@ def parse_targets(text: str) -> tuple:
         names.add(name)
         groups.append(TargetGroup(name, tuple(dict.fromkeys(phrases))))
     return tuple(groups)
+
+
+# ---------------------------------------------------------------------------
+# Inline weighting syntax
+# ---------------------------------------------------------------------------
+_GAIN = re.compile(r"^(?:\d+(?:\.\d*)?|\.\d+)$")
+_INLINE_ESCAPES = {"(": "(", ")": ")", ":": ":"}
+
+
+@dataclass(frozen=True)
+class Annotation:
+    """One inline-weighted span: ``phrase`` at ``[start, end)`` of the clean prompt."""
+    phrase: str
+    start: int
+    end: int
+    gain: float
+    name: str               # group name: explicit (``@name``) or derived from the phrase
+    explicit_name: bool
+
+
+@dataclass(frozen=True)
+class InlinePrompt:
+    """A prompt with inline attention weights, split into its clean text and its annotations."""
+    annotated: str          # the received text (NFC)
+    clean: str              # the text the tokenizer receives
+    annotations: tuple
+
+    def groups(self) -> tuple:
+        """``(name, phrases, [(phrase, start, end), ...], gain)`` per group, in first-annotation order.
+
+        Annotations naming the same group (``@name``) join it; they must agree on the gain.
+        """
+        order, members = [], {}
+        for a in self.annotations:
+            if a.name not in members:
+                order.append(a.name)
+                members[a.name] = []
+            members[a.name].append(a)
+        out = []
+        for name in order:
+            items = members[name]
+            gains = {a.gain for a in items}
+            if len(gains) != 1:
+                raise SemanticUnsupported(
+                    f"inline group {name!r} is annotated with different gains ({', '.join(f'{g:g}' for g in sorted(gains))}); "
+                    "a group has one gain: use different group names")
+            phrases = tuple(dict.fromkeys(a.phrase for a in items))
+            out.append((name, phrases, [(a.phrase, a.start, a.end) for a in items], items[0].gain))
+        return tuple(out)
+
+
+def _slug(phrase: str) -> str:
+    """Group name of an unnamed annotation: the phrase in ASCII letters and digits joined by '_'."""
+    ascii_text = unicodedata.normalize("NFKD", phrase).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^A-Za-z0-9]+", "_", ascii_text).strip("_").lower()[:40].strip("_")
+
+
+def parse_inline(text: str) -> InlinePrompt:
+    """Parse inline attention weights.
+
+    Grammar (the text is first normalized to Unicode NFC)::
+
+        prompt     := ( literal | escape | annotation )*
+        escape     := "\\(" | "\\)" | "\\:"          -> the literal character
+        annotation := "(" body ":" gain [ "@" name ] ")"
+        gain       := digits [ "." digits ] | "." digits
+        name       := [A-Za-z0-9_-]+
+
+    ``body`` is any text without unescaped parentheses; it may contain ``:``
+    (the gain is the text after the last unescaped ``:``). Leading and
+    trailing whitespace of the body stays in the clean prompt but is not
+    part of the weighted span. Nested annotations, parenthesized text without
+    a gain, unbalanced parentheses, empty bodies and malformed gains are
+    rejected. Every annotation weights only its own occurrence; annotations
+    without ``@name`` get a group of their own, named from the phrase
+    (``_2``, ``_3`` ... for repeats); annotations with the same ``@name`` form
+    one group and must share its gain.
+    """
+    if not isinstance(text, str):
+        raise SemanticUnsupported("the prompt must be a string")
+    text = _nfc(text)
+    clean = []          # clean prompt characters
+    spans = []          # (phrase, start, end, gain, name or None)
+    body = None         # characters of the open annotation: [(char, escaped), ...]
+    opened = 0          # text index of the open '('
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n and text[i + 1] in _INLINE_ESCAPES:
+            char, escaped, i = text[i + 1], True, i + 2
+        elif c == "(":
+            if body is not None:
+                raise SemanticUnsupported(
+                    f"nested parentheses at character {i}: inline weights cannot be nested; write literal "
+                    "parentheses as \\( and \\)")
+            body, opened, i = [], i, i + 1
+            continue
+        elif c == ")":
+            if body is None:
+                raise SemanticUnsupported(f"unbalanced ')' at character {i}; write a literal parenthesis as \\)")
+            source = text[opened:i + 1]
+            # The gain follows the last unescaped ':'.
+            split = max((k for k, (ch, esc) in enumerate(body) if ch == ":" and not esc), default=None)
+            tail = "".join(ch for ch, _ in body[split + 1:]) if split is not None else ""
+            gain_text, at, name = tail.partition("@")
+            if split is None or not _GAIN.match(gain_text.strip()) or (at and not _NAME.match(name)):
+                raise SemanticUnsupported(
+                    f"parenthesized text {source!r} is not an inline weight '(text:gain)' or "
+                    "'(text:gain@name)'; write literal parentheses as \\( and \\)")
+            gain = float(gain_text)
+            if not GAIN_RANGE[0] <= gain <= GAIN_RANGE[1]:
+                raise SemanticUnsupported(
+                    f"inline weight {source!r}: gain {gain:g} is outside [{GAIN_RANGE[0]:g}, {GAIN_RANGE[1]:g}]")
+            phrase_text = "".join(ch for ch, _ in body[:split])
+            stripped = phrase_text.strip()
+            if not stripped:
+                raise SemanticUnsupported(f"inline weight {source!r} has an empty phrase")
+            start = len(clean) + len(phrase_text) - len(phrase_text.lstrip())
+            clean.extend(phrase_text)
+            spans.append((stripped, start, start + len(stripped), gain, name if at else None))
+            body, i = None, i + 1
+            continue
+        else:
+            char, escaped, i = c, False, i + 1
+        if body is not None:
+            body.append((char, escaped))
+        else:
+            clean.append(char)
+    if body is not None:
+        raise SemanticUnsupported(f"unbalanced '(' at character {opened}; write a literal parenthesis as \\(")
+    out = "".join(clean)
+    annotations, used = [], {}
+    explicit = {s[4] for s in spans if s[4] is not None}
+    for phrase, start, end, gain, name in spans:
+        if name is not None:
+            annotations.append(Annotation(phrase, start, end, gain, name, True))
+            continue
+        base = _slug(phrase) or "weight"
+        while True:
+            count = used.get(base, 0) + 1
+            used[base] = count
+            name = base if count == 1 else f"{base}_{count}"
+            if name not in explicit:
+                break
+        annotations.append(Annotation(phrase, start, end, gain, name, False))
+    if _nfc(out) != out:
+        raise SemanticUnsupported(
+            "removing the inline weights joins a combining character to a neighboring character (NFC changes "
+            "the clean prompt); move the annotation boundary")
+    return InlinePrompt(text, out, tuple(annotations))
 
 
 # ---------------------------------------------------------------------------
@@ -216,12 +376,18 @@ class ResolvedGroup:
     token_ids: tuple
     pieces: tuple         # decoded text of each selected token
     occurrences: tuple
+    # Default gain of an inline-weighted group (None: explicit target group without a gain of its own).
+    gain: Optional[float] = None
+    source: str = "explicit"   # "explicit" (targets) or "inline" (annotation in the prompt)
 
     def describe(self) -> dict:
-        return {"name": self.name, "phrases": list(self.phrases), "rows": list(self.rows),
-                "token_ids": list(self.token_ids), "pieces": list(self.pieces),
-                "occurrences": [{"phrase": o.phrase, "start": o.start, "end": o.end, "rows": list(o.rows)}
-                                for o in self.occurrences]}
+        out = {"name": self.name, "source": self.source, "phrases": list(self.phrases), "rows": list(self.rows),
+               "token_ids": list(self.token_ids), "pieces": list(self.pieces),
+               "occurrences": [{"phrase": o.phrase, "start": o.start, "end": o.end, "rows": list(o.rows)}
+                               for o in self.occurrences]}
+        if self.gain is not None:
+            out["gain"] = self.gain
+        return out
 
 
 @dataclass(frozen=True)
@@ -244,6 +410,10 @@ class SemanticMetadata:
     tokenizer: str = ""
     # Token ids of the conditioning rows (the sequence after template_end).
     ids: tuple = ()
+    # The prompt text that was tokenized (after inline-annotation removal) and, for an inline-weighted
+    # prompt, the annotated text it was parsed from.
+    prompt: str = ""
+    annotated_prompt: str = ""
 
     def group(self, name: str) -> ResolvedGroup:
         for g in self.groups:
@@ -258,7 +428,12 @@ class SemanticMetadata:
                 "template_end": self.template_end, "token_count": self.token_count,
                 "conditioning_rows": self.rows, "options": dict(self.options),
                 "fingerprints": list(self.fingerprints), "tokenizer": self.tokenizer,
+                "prompt": self.prompt, "annotated_prompt": self.annotated_prompt or None,
                 "groups": [g.describe() for g in self.groups]}
+
+    def default_gain(self, name: str) -> Optional[float]:
+        """Inline gain of a group (None for an explicit target group)."""
+        return self.group(name).gain
 
 
 def _token_ids(tokens: dict) -> list:
@@ -299,8 +474,98 @@ def _template_parts(tokenizer, text: str):
     return prefix, text, suffix
 
 
+class _Alignment:
+    """Byte-level alignment of a token sequence with the templated prompt it was produced from."""
+
+    def __init__(self, tokenizer, tokens: dict, text: str):
+        ids = _token_ids(tokens)
+        hf = _hf_tokenizer(tokenizer)
+        pieces = token_bytes(hf, ids)
+        prefix, user, suffix = (_nfc(_escape_roundtrip(p)) for p in _template_parts(tokenizer, text))
+        expected = (prefix + user + suffix).encode("utf-8")
+        if b"".join(pieces) != expected:
+            raise SemanticUnsupported(
+                "the token sequence does not reconstruct the templated prompt (tokenizer or template mismatch); "
+                "semantic targets cannot be aligned")
+        end = template_end(ids)
+        if end < 0:
+            raise SemanticUnsupported("the prompt has no chat template prefix; conditioning rows are undefined")
+        starts, position = [], 0
+        for piece in pieces:
+            starts.append(position)
+            position += len(piece)
+        self.ids, self.hf, self.pieces, self.starts, self.end = ids, hf, pieces, starts, end
+        self.user = user
+        self.user_lo = len(prefix.encode("utf-8"))
+        self.user_hi = self.user_lo + len(user.encode("utf-8"))
+
+    def byte_offset(self, char_index: int) -> int:
+        return self.user_lo + len(self.user[:char_index].encode("utf-8"))
+
+    def rows(self, label: str, start: int, stop: int) -> tuple:
+        """Conditioning rows of the tokens covering user-text characters ``[start, stop)``.
+
+        Every covering token must lie in the user turn, be an ordinary
+        (non-special) token, and contribute only whitespace outside the span;
+        otherwise the span is not representable by whole tokens and is rejected.
+        """
+        b0, b1 = self.byte_offset(start), self.byte_offset(stop)
+        selected = []
+        for index, (lo, piece) in enumerate(zip(self.starts, self.pieces)):
+            hi = lo + len(piece)
+            if hi <= b0 or lo >= b1:
+                continue
+            if self.ids[index] >= SPECIAL_ID_MIN:
+                raise SemanticUnsupported(f"target {label!r} covers a special token")
+            if lo < self.user_lo or hi > self.user_hi:
+                raise SemanticUnsupported(f"target {label!r} shares a token with the chat template")
+            outside = piece[:max(0, b0 - lo)] + piece[max(0, b1 - lo):]
+            try:
+                outside_text = outside.decode("utf-8")
+            except UnicodeDecodeError:
+                outside_text = "\0"
+            if outside_text.strip():
+                raise SemanticUnsupported(
+                    f"target {label!r} shares the token {piece.decode('utf-8', 'replace')!r} with "
+                    "neighboring text; extend the phrase to whole tokens")
+            row = index - self.end
+            if row < 0:
+                raise SemanticUnsupported(f"target {label!r} lies in the stripped template prefix")
+            selected.append(row)
+        if not selected:
+            raise SemanticUnsupported(f"target {label!r} maps to no token")
+        return tuple(selected)
+
+    def piece(self, row: int) -> str:
+        return self.pieces[row + self.end].decode("utf-8", "replace")
+
+
+def _phrase_spans(user: str, group, *, case_sensitive: bool, whole_word: bool, occurrences: str) -> list:
+    """(phrase, start, end) of every selected occurrence of the phrases of an explicit target group."""
+    flags = 0 if case_sensitive else re.IGNORECASE
+    spans = []
+    for phrase in group.phrases:
+        target = _nfc(_escape_roundtrip(phrase))
+        pattern = re.escape(target)
+        if whole_word:
+            if re.match(r"\w", target[0]):
+                pattern = r"(?<!\w)" + pattern
+            if re.match(r"\w", target[-1]):
+                pattern = pattern + r"(?!\w)"
+        matches = list(re.finditer(pattern, user, flags))
+        if not matches:
+            raise SemanticUnsupported(f"target {phrase!r} (group {group.name!r}) does not occur in the prompt"
+                                      + ("" if case_sensitive else " (case-insensitive)")
+                                      + (" as a whole word" if whole_word else ""))
+        if occurrences == "first":
+            matches = matches[:1]
+        spans.extend((phrase, m.start(), m.end()) for m in matches)
+    return spans
+
+
 def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool = True,
-            whole_word: bool = True, occurrences: str = "all") -> SemanticMetadata:
+            whole_word: bool = True, occurrences: str = "all", inline: Optional["InlinePrompt"] = None
+            ) -> SemanticMetadata:
     """Resolve target groups of ``text`` to conditioning rows of ``tokens``.
 
     ``tokens`` is the output of ``clip.tokenize(text)``, the token sequence
@@ -308,101 +573,64 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
     the token ids at the byte level and must equal the templated prompt (after
     ComfyUI's escape handling and the tokenizer's NFC normalization); targets
     are matched in the user turn only, and every selected token must lie in
-    it. Raises ``SemanticUnsupported`` on any inconsistency.
+    it. ``groups`` are explicit phrase groups (matched by text, with the
+    occurrence options); ``inline`` is a parsed inline-weighted prompt whose
+    clean text is ``text`` and whose annotations select their own character
+    spans. Explicit and inline groups share one disjointness check. Raises
+    ``SemanticUnsupported`` on any inconsistency.
     """
     if occurrences not in OCCURRENCES:
         raise SemanticUnsupported(f"occurrences must be one of {', '.join(OCCURRENCES)}")
-    if not groups:
+    inline_groups = () if inline is None else inline.groups()
+    if not groups and not inline_groups:
         raise SemanticUnsupported("no target groups")
-    ids = _token_ids(tokens)
-    hf = _hf_tokenizer(tokenizer)
-    pieces = token_bytes(hf, ids)
-    prefix, user, suffix = (_nfc(_escape_roundtrip(p)) for p in _template_parts(tokenizer, text))
-    expected = (prefix + user + suffix).encode("utf-8")
-    actual = b"".join(pieces)
-    if actual != expected or _nfc(prefix + user + suffix) != prefix + user + suffix:
+    if inline is not None and inline.clean != text:
+        raise SemanticUnsupported("the inline annotations were parsed from another prompt than the encoded one")
+    align = _Alignment(tokenizer, tokens, text)
+    if inline is not None and align.user != text:
         raise SemanticUnsupported(
-            "the token sequence does not reconstruct the templated prompt (tokenizer or template mismatch); "
-            "semantic targets cannot be aligned")
-    end = template_end(ids)
-    if end < 0:
-        raise SemanticUnsupported("the prompt has no chat template prefix; conditioning rows are undefined")
-    starts, position = [], 0
-    for piece in pieces:
-        starts.append(position)
-        position += len(piece)
-    user_lo = len(prefix.encode("utf-8"))
-    user_hi = user_lo + len(user.encode("utf-8"))
-    flags = 0 if case_sensitive else re.IGNORECASE
-
-    def byte_offset(char_index):
-        return user_lo + len(user[:char_index].encode("utf-8"))
-
+            "inline weighting needs a prompt that the tokenizer receives unchanged (no \\( \\) sequences left "
+            "after parsing, NFC text, no chat-template text of its own)")
+    # (name, phrases, [(label, start, end)], gain or None, source)
+    plans = [(g.name, g.phrases, _phrase_spans(align.user, g, case_sensitive=case_sensitive,
+                                                whole_word=whole_word, occurrences=occurrences), None, "explicit")
+             for g in groups]
+    names = {g.name for g in groups}
+    for name, phrases, spans, gain in inline_groups:
+        if name in names:
+            raise SemanticUnsupported(f"inline group name {name!r} is also an explicit target group")
+        names.add(name)
+        plans.append((name, phrases, spans, gain, "inline"))
     resolved, owner = [], {}
-    for group in groups:
+    for name, phrases, spans, gain, source in plans:
         rows, found = set(), []
-        for phrase in group.phrases:
-            target = _nfc(_escape_roundtrip(phrase))
-            pattern = re.escape(target)
-            if whole_word:
-                if re.match(r"\w", target[0]):
-                    pattern = r"(?<!\w)" + pattern
-                if re.match(r"\w", target[-1]):
-                    pattern = pattern + r"(?!\w)"
-            matches = list(re.finditer(pattern, user, flags))
-            if not matches:
-                raise SemanticUnsupported(f"target {phrase!r} (group {group.name!r}) does not occur in the prompt"
-                                          + ("" if case_sensitive else " (case-insensitive)")
-                                          + (" as a whole word" if whole_word else ""))
-            if occurrences == "first":
-                matches = matches[:1]
-            for match in matches:
-                b0, b1 = byte_offset(match.start()), byte_offset(match.end())
-                selected = []
-                for index, (lo, piece) in enumerate(zip(starts, pieces)):
-                    hi = lo + len(piece)
-                    if hi <= b0 or lo >= b1:
-                        continue
-                    if ids[index] >= SPECIAL_ID_MIN:
-                        raise SemanticUnsupported(f"target {phrase!r} covers a special token")
-                    if lo < user_lo or hi > user_hi:
-                        raise SemanticUnsupported(f"target {phrase!r} shares a token with the chat template")
-                    outside = piece[:max(0, b0 - lo)] + piece[max(0, b1 - lo):]
-                    try:
-                        outside_text = outside.decode("utf-8")
-                    except UnicodeDecodeError:
-                        outside_text = "\0"
-                    if outside_text.strip():
-                        raise SemanticUnsupported(
-                            f"target {phrase!r} shares the token {piece.decode('utf-8', 'replace')!r} with "
-                            "neighboring text; extend the phrase to whole tokens")
-                    row = index - end
-                    if row < 0:
-                        raise SemanticUnsupported(f"target {phrase!r} lies in the stripped template prefix")
-                    selected.append(row)
-                if not selected:
-                    raise SemanticUnsupported(f"target {phrase!r} maps to no token")
-                found.append(Occurrence(phrase, match.start(), match.end(), tuple(selected)))
-                rows.update(selected)
+        for label, start, stop in spans:
+            selected = align.rows(label, start, stop)
+            found.append(Occurrence(label, start, stop, selected))
+            rows.update(selected)
         for row in rows:
             if row in owner:
                 raise SemanticUnsupported(
-                    f"target groups {owner[row]!r} and {group.name!r} share the token at conditioning row {row} "
-                    f"({pieces[row + end].decode('utf-8', 'replace')!r}); groups must be disjoint")
-            owner[row] = group.name
+                    f"target groups {owner[row]!r} and {name!r} share the token at conditioning row {row} "
+                    f"({align.piece(row)!r}); groups must be disjoint")
+            owner[row] = name
         ordered = tuple(sorted(rows))
         resolved.append(ResolvedGroup(
-            group.name, group.phrases, ordered, tuple(ids[r + end] for r in ordered),
-            tuple(pieces[r + end].decode("utf-8", "replace") for r in ordered),
-            tuple(sorted(found, key=lambda o: (o.start, o.end)))))
+            name, tuple(phrases), ordered, tuple(align.ids[r + align.end] for r in ordered),
+            tuple(align.piece(r) for r in ordered),
+            tuple(sorted(found, key=lambda o: (o.start, o.end))), gain=gain, source=source))
+    ids = align.ids
+    end = align.end
     ids_digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+    options = [("case_sensitive", bool(case_sensitive)), ("whole_word", bool(whole_word)),
+               ("occurrences", occurrences)]
+    if inline is not None:
+        options.append(("inline", True))
     return SemanticMetadata(
         version=METADATA_VERSION, prompt_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
         ids_sha256=ids_digest, template_end=end, token_count=len(ids), rows=len(ids) - end,
-        groups=tuple(resolved),
-        options=(("case_sensitive", bool(case_sensitive)), ("whole_word", bool(whole_word)),
-                 ("occurrences", occurrences)),
-        tokenizer=type(hf).__name__, ids=tuple(ids[end:]))
+        groups=tuple(resolved), options=tuple(options), tokenizer=type(align.hf).__name__, ids=tuple(ids[end:]),
+        prompt=text, annotated_prompt="" if inline is None else inline.annotated)
 
 
 # ---------------------------------------------------------------------------
@@ -557,6 +785,119 @@ def counterfactual_text(text: str, metadata: SemanticMetadata, policy: str, repl
 
 
 # ---------------------------------------------------------------------------
+# Per-group overrides
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class GroupOverride:
+    """Schedule overrides of one group; None inherits the shared token-guidance value."""
+    name: str
+    stage_scope: Optional[str] = None
+    sigma_start: Optional[float] = None
+    sigma_end: Optional[float] = None
+    schedule: Optional[str] = None
+    blocks: Optional[str] = None
+
+    def describe(self) -> str:
+        items = [f"{k}={v:g}" if isinstance(v, float) else f"{k}={v}"
+                 for k, v in (("stage", self.stage_scope), ("sigma_start", self.sigma_start),
+                              ("sigma_end", self.sigma_end), ("schedule", self.schedule), ("blocks", self.blocks))
+                 if v is not None]
+        return f"{self.name}({' '.join(items)})"
+
+
+def parse_group_overrides(text: str) -> tuple:
+    """``(gains {name: gain}, (GroupOverride, ...))`` from one line per group: ``name: key=value ...``.
+
+    Keys: ``gain``, ``stage`` (a token stage scope), ``sigma_start``,
+    ``sigma_end``, ``schedule``, ``blocks`` (block selection syntax, no
+    spaces). Unknown keys, repeated keys or groups, and malformed values are
+    rejected.
+    """
+    if not isinstance(text, str):
+        raise SemanticUnsupported("group_overrides must be a string")
+    gains, overrides, seen = {}, [], set()
+    for number, line in enumerate((l.strip() for l in text.splitlines()), 1):
+        if not line or line.startswith("#"):
+            continue
+        head, sep, body = line.partition(":")
+        name = head.strip()
+        if not sep or not _NAME.match(name):
+            raise SemanticUnsupported(f"group_overrides line {number}: expected 'name: key=value ...'")
+        if name in seen:
+            raise SemanticUnsupported(f"group_overrides: group {name!r} is listed twice")
+        seen.add(name)
+        values = {}
+        for item in body.split():
+            key, eq, value = item.partition("=")
+            if not eq or key not in GROUP_OVERRIDE_KEYS:
+                raise SemanticUnsupported(
+                    f"group_overrides {name!r}: {item!r} is not one of {', '.join(k + '=' for k in GROUP_OVERRIDE_KEYS)}")
+            if key in values:
+                raise SemanticUnsupported(f"group_overrides {name!r}: {key} is given twice")
+            values[key] = value
+        if not values:
+            raise SemanticUnsupported(f"group_overrides {name!r}: no setting")
+        try:
+            for key in ("gain", "sigma_start", "sigma_end"):
+                if key in values:
+                    values[key] = float(values[key])
+        except ValueError:
+            raise SemanticUnsupported(f"group_overrides {name!r}: {key} must be a number") from None
+        if "gain" in values:
+            gains[name] = values.pop("gain")
+        if values:
+            overrides.append(GroupOverride(name, stage_scope=values.get("stage"), sigma_start=values.get("sigma_start"),
+                                           sigma_end=values.get("sigma_end"), schedule=values.get("schedule"),
+                                           blocks=values.get("blocks")))
+    return gains, tuple(overrides)
+
+
+@dataclass(frozen=True)
+class GroupSchedule:
+    """A group's resolved schedule: stage scope, sigma window, schedule shape and block selection."""
+    stage_scope: str
+    sigma_start: float
+    sigma_end: float
+    schedule: str
+    blocks: str
+
+    @property
+    def window(self) -> tuple:
+        return (self.sigma_start, self.sigma_end, self.schedule)
+
+    @property
+    def constant(self) -> bool:
+        return self.sigma_start >= 1.0 and self.sigma_end <= 0.0 and self.schedule == "constant"
+
+    def weight(self, sigma: float) -> float:
+        if self.constant:
+            return 1.0
+        value = ops.f32(sigma)
+        start, end = ops.f32(self.sigma_start), ops.f32(self.sigma_end)
+        if not end <= value <= start:
+            return 0.0
+        return ops.sigma_weight(self.schedule, value, start, end)
+
+
+def _stage_enabled(scope: str, role: str, inherited: bool) -> bool:
+    if scope == "inherit":
+        return inherited
+    if scope == "all":
+        return True
+    if role == "native":
+        return False
+    if scope == "planner_only":
+        return role == "planner"
+    if scope == "refinement_only":
+        return role in ("intermediate", "final", "highres")
+    if scope == "intermediate_only":
+        return role == "intermediate"
+    if scope == "planner_and_intermediate":
+        return role in ("planner", "intermediate")
+    return role in ("final", "highres")  # final_only
+
+
+# ---------------------------------------------------------------------------
 # Token guidance configuration
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True, eq=False)
@@ -591,6 +932,14 @@ class TokenGuidanceConfig:
     # Memory of the group partition outputs per computation (MiB, all groups): larger values need fewer
     # attention launches; 0 computes each group over every image query of a block in one call.
     partition_chunk_mb: int = PARTITION_CHUNK_MB
+    # Per-group schedule overrides (GroupOverride); groups without one use the shared fields above.
+    group_overrides: tuple = ()
+    # selective_log_odds: which of T' and L'_T replace the native text partition (MASS_POLICIES).
+    mass_policy: str = "coupled"
+    # Group-partition execution (CONSOLIDATIONS): exact unions of groups with equal effective log gain.
+    consolidation: str = "exact_equal_gain"
+    # Experimental provenance record of each guided pass (PROVENANCE_MODES).
+    provenance: str = "off"
 
     def __post_init__(self):
         set_ = lambda n, v: object.__setattr__(self, n, v)  # noqa: E731
@@ -661,6 +1010,64 @@ class TokenGuidanceConfig:
         set_("groups", tuple(groups))
         set_("_start32", ops.f32(self.sigma_start))
         set_("_end32", ops.f32(self.sigma_end))
+        if self.mass_policy not in MASS_POLICIES:
+            raise SemanticUnsupported(f"mass_policy must be one of {', '.join(MASS_POLICIES)}")
+        if self.mass_policy != "coupled" and self.mode != "selective_log_odds":
+            raise SemanticUnsupported(
+                "mass_policy separates the selective rewrite's mixture and text log-mass: it needs "
+                "mode=selective_log_odds (independent_residual leaves the text partition unchanged)")
+        if self.consolidation not in CONSOLIDATIONS:
+            raise SemanticUnsupported(f"consolidation must be one of {', '.join(CONSOLIDATIONS)}")
+        if self.provenance not in PROVENANCE_MODES:
+            raise SemanticUnsupported(f"provenance must be one of {', '.join(PROVENANCE_MODES)}")
+        # Per-group schedules: overrides validated and merged with the shared fields.
+        overrides = {}
+        for item in self.group_overrides:
+            if not isinstance(item, GroupOverride):
+                raise SemanticUnsupported("group_overrides must hold GroupOverride entries")
+            if item.name not in names:
+                raise SemanticUnsupported(f"group override names group {item.name!r}, which is not guided "
+                                          f"(guided: {', '.join(n for n, _, _ in groups)})")
+            if item.name in overrides:
+                raise SemanticUnsupported(f"group {item.name!r} has two overrides")
+            overrides[item.name] = item
+        schedules = []
+        for name, _, _ in groups:
+            item = overrides.get(name)
+            get = lambda field: (getattr(item, field) if item is not None  # noqa: E731
+                                 and getattr(item, field) is not None else None)
+            scope = get("stage_scope") or self.stage_scope
+            start = self.sigma_start if get("sigma_start") is None else get("sigma_start")
+            end = self.sigma_end if get("sigma_end") is None else get("sigma_end")
+            shape = get("schedule") or self.schedule
+            blocks = get("blocks") or self.blocks
+            if scope not in TOKEN_STAGE_SCOPES:
+                raise SemanticUnsupported(f"group {name!r}: stage must be one of {', '.join(TOKEN_STAGE_SCOPES)}")
+            if shape not in ops.SIGMA_SCHEDULES:
+                raise SemanticUnsupported(f"group {name!r}: schedule must be one of {', '.join(ops.SIGMA_SCHEDULES)}")
+            for label, value in (("sigma_start", start), ("sigma_end", end)):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise SemanticUnsupported(f"group {name!r}: {label} must be a finite number")
+            if not 0.0 <= end < start <= 1.0:
+                raise SemanticUnsupported(f"group {name!r}: the sigma window needs 0 <= sigma_end < sigma_start <= 1")
+            try:
+                ops.parse_block_spec(blocks)
+            except ValueError as exc:
+                raise SemanticUnsupported(f"group {name!r}: {exc}") from None
+            schedules.append(GroupSchedule(scope, float(start), float(end), shape, blocks))
+        set_("_schedules", tuple(schedules))
+        set_("_overrides", overrides)
+        # Distinct sigma windows of the active groups ("slots"): one weight per slot and evaluation.
+        slots, slot_of = [], []
+        for (name, _, gain), sched in zip(groups, schedules):
+            if gain == 1.0:
+                continue
+            if sched.window not in slots:
+                slots.append(sched.window)
+            slot_of.append(slots.index(sched.window))
+        active_schedules = [sc for (_, _, g), sc in zip(groups, schedules) if g != 1.0]
+        set_("_slot_schedules", tuple(next(sc for sc in active_schedules if sc.window == w) for w in slots))
+        set_("_slot_of", tuple(slot_of))
 
     # -- derived -------------------------------------------------------------
     @property
@@ -668,52 +1075,103 @@ class TokenGuidanceConfig:
         return tuple(g for g in self.groups if g[2] != 1.0)
 
     @property
+    def active_schedules(self) -> tuple:
+        """GroupSchedule of each active group (same order as ``active_groups``)."""
+        return tuple(sc for g, sc in zip(self.groups, self._schedules) if g[2] != 1.0)
+
+    def schedule_of(self, name: str) -> GroupSchedule:
+        for g, sc in zip(self.groups, self._schedules):
+            if g[0] == name:
+                return sc
+        raise SemanticUnsupported(f"group {name!r} is not guided")
+
+    @property
     def identity(self) -> bool:
         return not self.active_groups
 
     @property
+    def overridden(self) -> bool:
+        """Some group has a schedule other than the shared one."""
+        return bool(self.group_overrides)
+
+    @property
     def full_window(self) -> bool:
-        return self.sigma_start >= 1.0 and self.sigma_end <= 0.0
+        return all(sc.sigma_start >= 1.0 and sc.sigma_end <= 0.0 for sc in self.active_schedules) \
+            if self.active_groups else (self.sigma_start >= 1.0 and self.sigma_end <= 0.0)
 
     @property
     def constant(self) -> bool:
-        return self.full_window and self.schedule == "constant"
+        """Every active group has the full window and a constant schedule (no sigma read)."""
+        if not self.active_groups:
+            return self.sigma_start >= 1.0 and self.sigma_end <= 0.0 and self.schedule == "constant"
+        return all(sc.constant for sc in self._slot_schedules)
 
-    def weight(self, sigma: Optional[float]) -> float:
-        """Sigma-schedule weight of an evaluation (0 outside the window)."""
+    @property
+    def slots(self) -> int:
+        """Distinct sigma windows (window, schedule) among the active groups."""
+        return len(self._slot_schedules)
+
+    @property
+    def slot_of(self) -> tuple:
+        """Slot index of each active group."""
+        return self._slot_of
+
+    def weights(self, sigma: Optional[float]) -> tuple:
+        """Sigma-schedule weight of each slot at one evaluation (0 outside a slot's window)."""
         if self.constant:
-            return 1.0
+            return (1.0,) * self.slots
         if sigma is None:
             raise RuntimeError("Krea 2 token guidance needs the evaluation's sigma for its window")
-        value = ops.f32(sigma)
-        if not self._end32 <= value <= self._start32:
-            return 0.0
-        return ops.sigma_weight(self.schedule, value, self._start32, self._end32)
+        return tuple(sc.weight(sigma) for sc in self._slot_schedules)
+
+    def weight(self, sigma: Optional[float]) -> float:
+        """Sigma-schedule weight of the shared schedule (one-slot configurations)."""
+        if self.slots > 1:
+            raise RuntimeError("Krea 2 token guidance groups have different schedules; use weights()")
+        values = self.weights(sigma)
+        return values[0] if values else 0.0
 
     def block_multipliers(self, blocks: int) -> tuple:
+        """Per-block multiplier of the shared block selection."""
         try:
             return tuple(ops.parse_block_spec(self.blocks, blocks))
         except ValueError as exc:
             raise SemanticUnsupported(str(exc)) from None
 
+    def group_block_multipliers(self, blocks: int) -> tuple:
+        """Per block, the block multiplier of each active group (its own or the shared selection)."""
+        cache = {}
+        per_group = []
+        for sc in self.active_schedules:
+            if sc.blocks not in cache:
+                try:
+                    cache[sc.blocks] = tuple(ops.parse_block_spec(sc.blocks, blocks))
+                except ValueError as exc:
+                    raise SemanticUnsupported(str(exc)) from None
+            per_group.append(cache[sc.blocks])
+        return tuple(tuple(m[b] for m in per_group) for b in range(blocks))
+
     def stage_enabled(self, role: str, inherited: bool) -> bool:
-        """Whether token guidance acts in a pass of resolution ``role``."""
-        scope = self.stage_scope
-        if scope == "inherit":
-            return inherited
-        if scope == "all":
-            return True
-        if role == "native":
-            return False
-        if scope == "planner_only":
-            return role == "planner"
-        if scope == "refinement_only":
-            return role in ("intermediate", "final", "highres")
-        if scope == "intermediate_only":
-            return role == "intermediate"
-        if scope == "planner_and_intermediate":
-            return role in ("planner", "intermediate")
-        return role in ("final", "highres")  # final_only
+        """Whether some active group acts in a pass of resolution ``role``."""
+        if not self.active_groups:
+            return _stage_enabled(self.stage_scope, role, inherited)
+        return any(_stage_enabled(sc.stage_scope, role, inherited) for sc in self.active_schedules)
+
+    def for_stage(self, role: str, inherited: bool) -> Optional["TokenGuidanceConfig"]:
+        """This configuration restricted to the active groups that act in ``role`` (None: none acts).
+
+        A new configuration; ``self`` is unchanged. Neutral groups are dropped.
+        """
+        keep = [g for g, sc in zip(self.groups, self._schedules)
+                if g[2] != 1.0 and _stage_enabled(sc.stage_scope, role, inherited)]
+        if not keep:
+            return None
+        if len(keep) == len(self.groups):
+            return self
+        names = {g[0] for g in keep}
+        from dataclasses import replace as _replace
+        return _replace(self, groups=tuple(keep),
+                        group_overrides=tuple(o for o in self.group_overrides if o.name in names))
 
     @property
     def correction_spec(self) -> ops.CorrectionSpec:
@@ -742,7 +1200,13 @@ class TokenGuidanceConfig:
                     parts.append(f"projection=(orthogonal={self.orthogonal_retention:g} "
                                  f"parallel={self.parallel_retention:g} expansive={self.expansive_retention:g} "
                                  f"contractive={self.contractive_retention:g})")
-        parts.append(f"partition_chunk_mb={self.partition_chunk_mb}")
+        if self.group_overrides:
+            parts.append("overrides=[" + " ".join(o.describe() for o in self.group_overrides) + "]")
+        if self.mode == "selective_log_odds" and self.mass_policy != "coupled":
+            parts.append(f"mass_policy={self.mass_policy}")
+        parts.append(f"partition_chunk_mb={self.partition_chunk_mb} consolidation={self.consolidation}")
+        if self.provenance != "off":
+            parts.append(f"provenance={self.provenance}")
         if self.diagnostics:
             parts.append("diagnostics=on")
         return " ".join(parts)
@@ -751,21 +1215,40 @@ class TokenGuidanceConfig:
 # ---------------------------------------------------------------------------
 # Partition arithmetic (chunked FP32; used by the ASAG runtime and tests)
 # ---------------------------------------------------------------------------
-def selective_text(text: torch.Tensor, lse_text: torch.Tensor, parts) -> tuple:
-    """``(T', L'_T)`` for groups ``parts = [(H_k, L_Hk, log g_k), ...]`` (one query chunk).
+def selective_partition(text: torch.Tensor, lse_text: torch.Tensor, parts, policy: str = "coupled") -> tuple:
+    """``(text_out, lse_out, log_shift)`` for partitions ``parts = [(H_u, L_Hu, log g_u), ...]`` (one query chunk).
 
-    ``text`` (B, H, L, D) any float dtype; ``lse_text`` (B, H, L) FP32.
-    Returns FP32 ``T'`` and ``L'_T``. Exact rewrite of
-    ``logsumexp(L_Hk + log g_k ..., L_O)`` without the complement partition O.
+    ``text`` (B, H, L, D) any float dtype; ``lse_text`` (B, H, L) FP32. With
+    ``S = 1 + sum_u (g_u - 1) r_u`` and ``log_shift = log S``:
+
+    * ``coupled``: ``(T', L_T + log S)``, ``T' = (T + sum_u (g_u - 1) r_u H_u) / S`` (FP32);
+    * ``preserve_text_mass``: ``(T', L_T)``;
+    * ``mass_only``: ``(T, L_T + log S)`` (``text`` itself; the group outputs are not read).
+
+    Exact rewrite of ``logsumexp(L_Hu + log g_u ..., L_O)`` without the complement partition O.
     """
-    acc = text.to(torch.float32, copy=True)
+    if policy not in MASS_POLICIES:
+        raise SemanticUnsupported(f"mass_policy must be one of {', '.join(MASS_POLICIES)}")
+    acc = None if policy == "mass_only" else text.to(torch.float32, copy=True)
     scale = None
     for out, lse, log_gain in parts:
         weight = (lse - lse_text).exp_().mul_(math.expm1(log_gain))   # (g - 1) r
-        acc.addcmul_(out.float(), weight.unsqueeze(-1))
+        if acc is not None:
+            acc.addcmul_(out.float(), weight.unsqueeze(-1))
         scale = weight if scale is None else scale.add_(weight)
+    shift = torch.log1p(scale)
+    if acc is None:
+        return text, lse_text + shift, shift
     acc.div_(scale.add(1.0).unsqueeze(-1))
-    return acc, lse_text + torch.log1p(scale)
+    if policy == "preserve_text_mass":
+        return acc, lse_text, shift
+    return acc, lse_text + shift, shift
+
+
+def selective_text(text: torch.Tensor, lse_text: torch.Tensor, parts) -> tuple:
+    """``(T', L'_T)`` of the coupled selective rewrite (``selective_partition`` with ``policy="coupled"``)."""
+    out, lse, _ = selective_partition(text, lse_text, parts, "coupled")
+    return out, lse
 
 
 def residual_term(image: torch.Tensor, mass: torch.Tensor, lse_text: torch.Tensor, parts,
@@ -805,6 +1288,13 @@ TOKEN_DIAG_FIELDS = (
     "shared_requested_sq",  # ||C||^2 of a token residual joining the ASAG correction (shared_with_asag)
     "realized_sq",        # ||out - A_ASAG||^2: realized token residual (budget=independent)
     "total_sq",           # ||out - A_native||^2: total displacement from native attention
+    # Text partition of guided blocks (sums over the mass samples; selective_log_odds only):
+    "log_mass_shift",     # log S = L'_T - L_T of the selective rewrite (requested, before the mass policy)
+    "text_mass_native",   # native text mass m (no text-key offset)
+    "text_mass_adjusted",  # after text_attention_gain and resolution compensation
+    "text_mass_applied",  # after the mass policy: the text mass ASAG receives
+    "mixture_sq",         # ||T_out - T||^2: mixture displacement delivered to ASAG (FP32 sums)
+    "mixture_elements",   # elements of mixture_sq
 )
 TOKEN_DIAG = {name: i for i, name in enumerate(TOKEN_DIAG_FIELDS)}
 # Per group k (appended after the fields above, in group order).
@@ -821,32 +1311,61 @@ def new_token_diagnostics(device, groups: int = 1) -> torch.Tensor:
 
 
 def diag_masses(diag: torch.Tensor, lse_text: torch.Tensor, lse_selective: Optional[torch.Tensor],
-                lse_image: torch.Tensor, log_gain: float, parts, native: torch.Tensor) -> None:
-    """Accumulate the targets' joint masses (native, adjusted, effective) of one chunk, overall and per group.
+                lse_image: torch.Tensor, log_gain: float, parts, native: torch.Tensor,
+                policy: str = "coupled") -> None:
+    """Accumulate the targets' joint masses (native, adjusted, effective) of one chunk, overall and per partition.
 
     ``lse_text`` is the native text partition's LSE; ``lse_selective`` the reweighted one
-    (selective_log_odds) or None.
+    (``L_T + log S``, selective_log_odds) or None. ``parts`` are the execution partitions of the block
+    (slot k of the per-partition fields is ``parts[k]``). The effective mass is the partition's share of
+    the text mixture ASAG receives times the text mass ASAG receives, per ``policy``.
     """
     adjusted = ops.text_mass(lse_text, lse_image, log_gain) if log_gain else native
-    selective_mass = None if lse_selective is None else ops.text_mass(lse_selective, lse_image, log_gain)
+    applied = None
+    if lse_selective is not None:
+        applied = (adjusted if policy == "preserve_text_mass"
+                   else ops.text_mass(lse_selective, lse_image, log_gain))
     diag[TOKEN_DIAG["mass_samples"]] += native.numel()
     for k, (_, lse, log_g) in enumerate(parts):
         r = (lse - lse_text).exp_()
         values = {"mass_native": (r * native).double().sum(), "mass_adjusted": (r * adjusted).double().sum()}
-        if selective_mass is None:
+        if applied is None:
             values["mass_effective"] = values["mass_adjusted"]
+        elif policy == "mass_only":
+            values["mass_effective"] = (r * applied).double().sum()
         else:
-            values["mass_effective"] = ((lse + log_g - lse_selective).exp_().mul_(selective_mass)).double().sum()
+            values["mass_effective"] = ((lse + log_g - lse_selective).exp_().mul_(applied)).double().sum()
         for name, value in values.items():
             diag[TOKEN_DIAG[name]] += value
             diag[token_group_index(k, name)] += value
 
 
-def summarize_token_diagnostics(entries: dict, config: Optional["TokenGuidanceConfig"] = None) -> dict:
-    """Host summary of ``{(evaluation, block): (token vector, bound vector)}`` (one transfer per entry).
+def diag_text_partition(diag: torch.Tensor, lse_text: torch.Tensor, lse_used: torch.Tensor,
+                        lse_image: torch.Tensor, log_gain: float, native: torch.Tensor,
+                        shift: Optional[torch.Tensor], text_native: torch.Tensor,
+                        text_used: torch.Tensor) -> None:
+    """Accumulate the text-partition decomposition of one chunk (native -> adjusted -> applied, mixture shift)."""
+    diag[TOKEN_DIAG["text_mass_native"]] += native.double().sum()
+    adjusted = ops.text_mass(lse_text, lse_image, log_gain) if log_gain else native
+    diag[TOKEN_DIAG["text_mass_adjusted"]] += adjusted.double().sum()
+    applied = adjusted if lse_used is lse_text else ops.text_mass(lse_used, lse_image, log_gain)
+    diag[TOKEN_DIAG["text_mass_applied"]] += applied.double().sum()
+    if shift is not None:
+        diag[TOKEN_DIAG["log_mass_shift"]] += shift.double().sum()
+    if text_used is not text_native:
+        diag[TOKEN_DIAG["mixture_sq"]] += ops.sq_sum(text_used.float() - text_native.float())
+    diag[TOKEN_DIAG["mixture_elements"]] += text_native.numel()
 
-    Quantities an operator does not produce are reported as ``"not_applicable(...)"`` and
-    quantities it produces but cannot separate as ``"unavailable(...)"``, never as 0.
+
+def summarize_token_diagnostics(entries: dict, config: Optional["TokenGuidanceConfig"] = None) -> dict:
+    """Host summary of ``{(evaluation, block): (token vector, bound vector[, partition labels])}``.
+
+    One transfer per entry. Per-partition values are reported under their
+    partition label: the group name, or ``a+b`` for an exact equal-gain
+    partition of several groups (consolidation=exact_equal_gain), whose
+    masses cannot be split by group. Quantities an operator does not produce
+    are reported as ``"not_applicable(...)"`` and quantities it produces but
+    cannot separate as ``"unavailable(...)"``, never as 0.
     """
     if not entries:
         return {}
@@ -856,8 +1375,11 @@ def summarize_token_diagnostics(entries: dict, config: Optional["TokenGuidanceCo
     groups = (width - len(TOKEN_DIAG_FIELDS)) // len(TOKEN_GROUP_FIELDS)
     names = ([g[0] for g in config.active_groups] if config is not None
              else [f"group{k + 1}" for k in range(groups)])
+    default_labels = tuple(names[k] if k < len(names) else f"group{k + 1}" for k in range(groups))
+    labels = {key: (tuple(entries[key][2]) if len(entries[key]) > 2 else default_labels) for key in keys}
     selective = config is not None and config.mode == "selective_log_odds"
     shared = config is not None and not selective and config.budget == "shared_with_asag"
+    policy = config.mass_policy if config is not None else "coupled"
 
     def summary(selected):
         t = [sum(host[k][0][i] for k in selected) for i in range(width)]
@@ -871,7 +1393,20 @@ def summarize_token_diagnostics(entries: dict, config: Optional["TokenGuidanceCo
         if samples:
             out.update(mass_native=t[TOKEN_DIAG["mass_native"]] / samples,
                        mass_adjusted=t[TOKEN_DIAG["mass_adjusted"]] / samples,
-                       mass_effective=t[TOKEN_DIAG["mass_effective"]] / samples)
+                       mass_effective=t[TOKEN_DIAG["mass_effective"]] / samples,
+                       text_mass_native=t[TOKEN_DIAG["text_mass_native"]] / samples,
+                       text_mass_adjusted=t[TOKEN_DIAG["text_mass_adjusted"]] / samples,
+                       text_mass_applied=t[TOKEN_DIAG["text_mass_applied"]] / samples)
+            if selective:
+                out["log_mass_shift_requested"] = t[TOKEN_DIAG["log_mass_shift"]] / samples
+                out["log_mass_shift_applied"] = (
+                    0.0 if policy == "preserve_text_mass" else out["log_mass_shift_requested"])
+                mixture = t[TOKEN_DIAG["mixture_elements"]]
+                out["mixture_shift_rms"] = (
+                    0.0 if policy == "mass_only" else rms(t[TOKEN_DIAG["mixture_sq"]], mixture))
+            else:
+                for name in ("log_mass_shift_requested", "log_mass_shift_applied", "mixture_shift_rms"):
+                    out[name] = "not_applicable(independent_residual leaves the text partition unchanged)"
         if elements:
             out["total_rms"] = rms(t[TOKEN_DIAG["total_sq"]])
             if shared:
@@ -897,16 +1432,27 @@ def summarize_token_diagnostics(entries: dict, config: Optional["TokenGuidanceCo
                     if tokens:
                         out["bound_factor_mean"] = b[ops.DIAG["factor_sum"]] / tokens
                         out["bound_active_fraction"] = b[ops.DIAG["clipped"]] / tokens
-        per_group = {}
-        for k in range(groups):
+        # Per partition label (group, or equal-gain union of groups), over the selected entries.
+        per_label, order = {}, []
+        for key in selected:
+            for k, label in enumerate(labels[key]):
+                if label not in per_label:
+                    per_label[label] = [0.0] * len(TOKEN_GROUP_FIELDS)
+                    order.append(label)
+                acc = per_label[label]
+                for f, name in enumerate(TOKEN_GROUP_FIELDS):
+                    acc[f] += host[key][0][token_group_index(k, name)]
+        partitions = {}
+        for label in order:
+            acc = dict(zip(TOKEN_GROUP_FIELDS, per_label[label]))
             entry = {}
             if samples:
                 for name in ("mass_native", "mass_adjusted", "mass_effective"):
-                    entry[name] = t[token_group_index(k, name)] / samples
+                    entry[name] = acc[name] / samples
             if elements and not selective:
-                entry["requested_rms"] = rms(t[token_group_index(k, "requested_sq")])
-            per_group[names[k] if k < len(names) else f"group{k + 1}"] = entry
-        out["groups"] = per_group
+                entry["requested_rms"] = rms(acc["requested_sq"])
+            partitions[label] = entry
+        out["groups"] = partitions
         return out
 
     evaluations = sorted({k[0] for k in keys})

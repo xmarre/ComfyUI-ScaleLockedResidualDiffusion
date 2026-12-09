@@ -450,11 +450,16 @@ class NAGStats:
     reference_lse_only_calls: int = 0    # image-query reference partitions evaluated as LSE only
     reference_full_output_calls: int = 0  # image-query reference partitions with their value output
     shared_direction_terms: int = 0      # anchored competition terms formed from the baseline's T - I
-    # Token guidance (krea2_semantic): guided blocks; logical group partitions (groups per guided
-    # block); attention invocations computing them (also counted in partition_attention_calls).
+    # Token guidance (krea2_semantic): guided blocks; logical group partitions (active groups per guided
+    # block); executed partitions (equal-gain unions count once); query spans; attention invocations
+    # computing them (also counted in partition_attention_calls); the largest partition-output span (bytes,
+    # outputs and LSEs of every execution partition of one span; excludes kernel workspace).
     token_guided_calls: int = 0
     token_partition_calls: int = 0
     token_kernel_calls: int = 0
+    token_execution_partitions: int = 0
+    token_query_spans: int = 0
+    token_span_bytes_max: int = 0
     # Token guidance diagnostics: {(evaluation index, block): FP64 device tensor (TOKEN_DIAG_FIELDS)}.
     token_diagnostics: dict = field(default_factory=dict)
     weight_min: Optional[float] = None
@@ -930,7 +935,9 @@ class Krea2NAG:
         set_(self, "plan", plan)
         # The plan of an evaluation outside the token window (execution routing, Sol-Krea2 checks).
         set_(self, "plan_without_token", plan if plan is None or not plan.token_active
-             else replace(plan, token=()))
+             else replace(plan, token=(), token_groups=()))
+        # Execution partitions of token guidance per (slot weights, group block multipliers, device).
+        set_(self, "_token_plans", {})
         set_(self, "references", streams)
         # N_ref of resolution compensation (None: compensation cannot act in this stage).
         set_(self, "reference_tokens", reference_tokens if plan is not None and plan.compensation else None)
@@ -1045,28 +1052,33 @@ class Krea2NAG:
                 )
         return True, sigma, weights.pop()
 
-    def token_weight(self, options: dict, sigma: Optional[float]) -> float:
-        """Token guidance sigma-schedule weight of one evaluation (0 without token guidance).
+    def token_weights(self, options: dict, sigma: Optional[float]) -> tuple:
+        """Token guidance sigma-schedule weight of each schedule slot at one evaluation (() without token guidance).
 
-        Reads the denoiser sigma only for a partial token window or a
-        non-constant token schedule; batch rows must share one weight.
+        Reads the denoiser sigma only when some slot has a partial window or a
+        non-constant schedule; batch rows must share one weight per slot.
         """
         token = getattr(self, "_token", None)
         if token is None:
-            return 0.0
+            return ()
         if token.constant:
-            return 1.0
+            return (1.0,) * token.slots
         sigmas = options.get("sigmas")
         if sigma is not None and torch.is_tensor(sigmas) and sigmas.numel() == 1:
-            return token.weight(sigma)
+            return token.weights(sigma)
         if not torch.is_tensor(sigmas) or sigmas.numel() < 1:
             raise RuntimeError("Krea 2 token guidance needs the denoiser sigma of each evaluation for its window")
-        weights = {token.weight(v) for v in ops.sigma_values(sigmas)}
+        weights = {token.weights(v) for v in ops.sigma_values(sigmas)}
         if len(weights) != 1:
             raise RuntimeError(
                 "Krea 2 token guidance: batch rows have different token-schedule weights in one evaluation; "
                 "batched rows must share one sigma")
         return weights.pop()
+
+    def token_weight(self, options: dict, sigma: Optional[float]) -> float:
+        """Largest slot weight of one evaluation (0 without token guidance): > 0 when some group can act."""
+        weights = self.token_weights(options, sigma)
+        return max(weights) if weights else 0.0
 
     def token_rows(self, device) -> tuple:
         """((row indices on ``device``, log gain), ...) of the active token groups (cached per device)."""
@@ -1076,6 +1088,53 @@ class Krea2NAG:
             cached = tuple((rows.to(device), log_gain) for _, rows, log_gain in self._token_groups)
             self._device_context[key] = cached
         return cached
+
+    def token_partitions(self, weights: tuple, multipliers: tuple, device) -> tuple:
+        """Execution partitions of one block: ``((rows on device, effective log gain, members), ...)``.
+
+        The effective log gain of active group k is ``(w_slot(k) x m_k) x log g_k`` (schedule weight of
+        its slot, its block multiplier); a group with weight 0 is neutral and gets no partition. With
+        consolidation=exact_equal_gain, groups whose effective log gains are equal as floats share one
+        partition over the union of their keys (rows sorted); otherwise each group is its own partition
+        (the per-group execution). Cached per (weights, multipliers, device): no per-block tensor work
+        after the first block with the same plan.
+        """
+        key = (weights, multipliers, str(device))
+        plans = self._token_plans
+        cached = plans.get(key)
+        if cached is not None:
+            return cached
+        token = self._token
+        rows = self.token_rows(device)
+        slot_of = token.slot_of
+        effective = []
+        for k, multiplier in enumerate(multipliers):
+            w = weights[slot_of[k]] * multiplier
+            if w > 0.0:
+                effective.append((k, w * rows[k][1]))
+        if token.consolidation == "off":
+            classes = [((k,), log_gain) for k, log_gain in effective]
+        else:
+            members = {}
+            for k, log_gain in effective:
+                members.setdefault(log_gain, []).append(k)
+            classes = [(tuple(ks), log_gain) for log_gain, ks in members.items()]
+        out = []
+        for ks, log_gain in classes:
+            if len(ks) == 1:
+                union = rows[ks[0]][0]
+            else:
+                union_key = ("token_union", ks, str(device))
+                union = self._device_context.get(union_key)
+                if union is None:
+                    union = torch.sort(torch.cat([rows[k][0] for k in ks])).values
+                    self._device_context[union_key] = union
+            out.append((union, log_gain, ks))
+        out = tuple(out)
+        if len(plans) >= 512:
+            plans.clear()
+        plans[key] = out
+        return out
 
     def _evaluation(self, options: dict):
         """(active, sigma or None, weight) of one model evaluation.
@@ -1158,7 +1217,7 @@ class Krea2NAG:
             return False
         if settings.constant_operator:
             return True
-        token = () if getattr(self, "_token", None) is None else (("token", self.token_weight(options, sigma)),)
+        token = () if getattr(self, "_token", None) is None else (("token",) + self.token_weights(options, sigma),)
         if self.asag.ramped:
             return ("asag", weight) + self.asag.ramp_multipliers(self.progress(options, sigma)) + token
         return ("asag", weight) + token
@@ -1274,7 +1333,10 @@ class Krea2NAG:
                         if s.compensations else "")
                      + (f" token_guided_calls={s.token_guided_calls}"
                         f" token_partition_calls={s.token_partition_calls}"
+                        f" token_execution_partitions={s.token_execution_partitions}"
+                        f" token_query_spans={s.token_query_spans}"
                         f" token_kernel_calls={s.token_kernel_calls}"
+                        f" token_span_bytes_max={s.token_span_bytes_max}"
                         if self.asag.token_guidance is not None else "")
                      + f" execution={'+'.join(s.executions) or 'none'}"
                      f" routes={' | '.join(s.routes) or 'none'}{weights}"
@@ -1470,7 +1532,8 @@ class _PostInput:
         plan = owner.plan
         # Token guidance has its own window: outside the ASAG window it can act alone
         # (every ASAG operator then has weight 0 at this evaluation).
-        token_weight = owner.token_weight(options, sigma) if plan.token_active else 0.0
+        token_weights = owner.token_weights(options, sigma) if plan.token_active else ()
+        token_weight = max(token_weights) if token_weights else 0.0
         if not inside and token_weight <= 0.0:
             return data
         if not inside:
@@ -1546,7 +1609,7 @@ class _PostInput:
                      kernel=kernel, image_kernel=image_kernel, routes=routes, lse_only_kernel=lse_only,
                      compensation=compensation, ramps=ramps,
                      unmeasured_execution=_unmeasured_execution(owner, routes, execution, plan_now),
-                     token_weight=token_weight)
+                     token_weight=token_weight, token_weights=token_weights)
         if sigma is None and plan.token_active and owner._token.diagnostics:
             # Token diagnostics are reported per evaluation with its sigma (one read; diagnostics only).
             sigmas = options.get("sigmas")
@@ -1917,7 +1980,15 @@ class _Call:
     measurement: Any = None    # resolution diagnostics record of this evaluation
     unmeasured_execution: Optional[str] = None  # execution with resolution diagnostics off
     ramps: tuple = (1.0, 1.0, 1.0, 1.0)  # global, concept, gain, compensation ramp multipliers
-    token_weight: float = 0.0  # token guidance sigma-schedule weight of this evaluation
+    token_weight: float = 0.0  # largest token guidance slot weight of this evaluation
+    token_weights: tuple = ()  # token guidance sigma-schedule weight of each schedule slot
+
+    def token_parts(self, block: int, device) -> tuple:
+        """Token guidance execution partitions of ``block`` at this evaluation (() when none acts)."""
+        plan = self.owner.plan
+        if self.token_weight <= 0.0 or not plan.token_active or plan.token[block] <= 0.0:
+            return ()
+        return self.owner.token_partitions(self.token_weights, plan.token_groups[block], device)
 
     @property
     def total(self) -> int:
@@ -2075,25 +2146,25 @@ class _AttentionOverride:
         # the positive and every reference text partition get the same offset.
         log_gain += call.compensation
         corrects = global_coef > 0.0 or concept_coef > 0.0
-        token_w = call.token_weight * plan.token[block] if plan.token_active else 0.0
+        token_parts = call.token_parts(block, q.device)
         residual = call.schedule * plan.residual[block]
         if call.measurement is not None:
             # Whether this block runs the path it would run with diagnostics off:
             # without an operator it would run its native route; with one, the
             # partitioned path only if the unmeasured evaluation is partitioned.
-            if not (corrects or log_gain or token_w > 0.0):
+            if not (corrects or log_gain or token_parts):
                 measured_route = "measurement_only"
             elif call.unmeasured_execution in ("partitioned", "partitioned_int8"):
                 measured_route = "operator"
             else:
                 measured_route = "rerouted_operator"
             call.measurement.note_route(block, measured_route)
-        if call.execution in ("partitioned", "partitioned_int8") and (corrects or log_gain or token_w > 0.0
+        if call.execution in ("partitioned", "partitioned_int8") and (corrects or log_gain or token_parts
                                                                       or call.measurement is not None):
             out = self._asag_partitioned(func, q, k, v, heads, options, common, block, route,
-                                         global_coef, concept_coef, log_gain, token_w)
+                                         global_coef, concept_coef, log_gain, token_parts)
         else:
-            if token_w > 0.0:
+            if token_parts:
                 raise RuntimeError("Krea 2 token guidance reached a non-partitioned execution")
             if log_gain and call.execution != "key_bias":
                 raise RuntimeError("Krea 2 ASAG: text-odds rebalancing reached a backend without a key bias")
@@ -2320,7 +2391,7 @@ class _AttentionOverride:
         return stats.diagnostics
 
     def _asag_partitioned(self, func, q, k, v, heads, options, common, block, route,
-                          global_coef, concept_coef, log_gain, token_w=0.0):
+                          global_coef, concept_coef, log_gain, token_parts=()):
         """Image rows from exact key partitions with log-sum-exp statistics.
 
         One image-key attention (I, lse_I) per block replaces the native joint
@@ -2347,31 +2418,36 @@ class _AttentionOverride:
         stats.partition_attention_calls += 2
         if call.image_kernel is not None and call.image_kernel is not kernel:
             stats.quantized_partition_calls += 1
-        # Token guidance: one exact partition per active group over its text keys (image queries only).
-        # Group partitions (image queries over each group's text keys) are computed over spans of
-        # ``token_span`` queries, a multiple of the FP32 correction chunk sized by partition_chunk_mb,
-        # and consumed chunk by chunk below. token_partition_calls counts logical partitions (groups per
-        # guided block), token_kernel_calls the attention invocations.
-        token = owner._token if token_w > 0.0 else None
+        # Token guidance: one exact partition per execution partition (a group, or the union of groups
+        # with equal effective log gain) over its text keys (image queries only). Partitions are computed
+        # over spans of ``token_span`` queries, a multiple of the FP32 correction chunk sized by
+        # partition_chunk_mb over the execution partitions, and consumed chunk by chunk below.
+        # token_partition_calls counts logical group partitions (active groups per guided block),
+        # token_execution_partitions the executed partitions, token_kernel_calls the attention invocations.
+        token = owner._token if token_parts else None
         token_keys = None
         if token is not None:
             kt, vt = k[:, :, :p], v[:, :, :p]
-            token_keys = [(kt.index_select(2, rows), vt.index_select(2, rows), token_w * log_gain_k)
-                          for rows, log_gain_k in owner.token_rows(q.device)]
+            token_keys = [(kt.index_select(2, rows), vt.index_select(2, rows), log_gain_u)
+                          for rows, log_gain_u, _ in token_parts]
             del kt, vt
-            stats.token_partition_calls += len(token_keys)
+            stats.token_partition_calls += sum(len(members) for _, _, members in token_parts)
+            stats.token_execution_partitions += len(token_parts)
             stats.token_guided_calls += 1
         selective = token is not None and token.mode == "selective_log_odds"
+        policy = token.mass_policy if selective else "coupled"
         token_residual = token is not None and not selective
         token_diag = token_bound = None
         if token is not None and token.diagnostics:
             key = (len(stats.evaluations) - 1, block)
             entry = stats.token_diagnostics.get(key)
             if entry is None:
+                names = [name for name, _, _ in owner._token_groups]
+                labels = tuple("+".join(names[m] for m in members) for _, _, members in token_parts)
                 entry = (semantic.new_token_diagnostics(q.device, len(owner._token_groups)),
-                         ops.new_diagnostics(q.device))
+                         ops.new_diagnostics(q.device), labels)
                 stats.token_diagnostics[key] = entry
-            token_diag, token_bound = entry
+            token_diag, token_bound = entry[0], entry[1]
         b, h, _, d = image.shape
         if route.rectangular:
             # Positive text rows keep the block's own route (text queries only).
@@ -2476,7 +2552,7 @@ class _AttentionOverride:
             lse_i = lse_image[:, :, s:e]
             # Positive text partition of this chunk: native, or reweighted by the selective token gains.
             text_s, lse_s = text[:, :, s:e], lse_text[:, :, s:e]
-            chunk_parts = None
+            chunk_parts = shift = None
             if token_keys is not None:
                 if token_cache is None or e > token_cache[1]:
                     # Release the previous span's outputs before allocating the next (the chunk slices of the
@@ -2489,10 +2565,12 @@ class _AttentionOverride:
                     del qc
                     stats.partition_attention_calls += len(token_keys)
                     stats.token_kernel_calls += len(token_keys)
+                    stats.token_query_spans += 1
+                    stats.token_span_bytes_max = max(stats.token_span_bytes_max, (span_end - s) * per_query)
                 lo, hi = s - token_cache[0], e - token_cache[0]
                 chunk_parts = [(o[:, :, lo:hi], l[:, :, lo:hi], g) for o, l, g in token_cache[2]]
                 if selective:
-                    text_s, lse_s = semantic.selective_text(text_s, lse_s, chunk_parts)
+                    text_s, lse_s, shift = semantic.selective_partition(text_s, lse_s, chunk_parts, policy)
             mass = ops.text_mass(lse_s, lse_i, log_gain).unsqueeze(-1)
             if record is not None:
                 # Resolution records describe the native text partition (log_gain applied by the record);
@@ -2529,8 +2607,12 @@ class _AttentionOverride:
                         diag[ops.DIAG["rebalance_sq"]] += ops.sq_sum(base - native_base)
                         diag[ops.DIAG["native_sq"]] += ops.sq_sum(native_base)
                 if token_diag is not None:
-                    semantic.diag_masses(token_diag, lse_text[:, :, s:e], lse_s if selective else None,
-                                         lse_i, log_gain, chunk_parts, native)
+                    lse_sel = None if not selective else lse_text[:, :, s:e] + shift
+                    semantic.diag_masses(token_diag, lse_text[:, :, s:e], lse_sel, lse_i, log_gain, chunk_parts,
+                                         native, policy)
+                    semantic.diag_text_partition(token_diag, lse_text[:, :, s:e], lse_s, lse_i, log_gain, native,
+                                                 shift, text[:, :, s:e], text_s)
+                    del lse_sel
                 del native
             correction = None
             previous = None
@@ -2650,7 +2732,7 @@ class _AttentionOverride:
             if token_diag is not None:
                 token_diag[semantic.TOKEN_DIAG["total_sq"]] += ops.sq_sum(result - _heads_last(native_base))
             out[:, p + s:p + e] = result.to(out.dtype)
-            del base, correction, result, native_base, components, token_term, text_s, lse_s, chunk_parts
+            del base, correction, result, native_base, components, token_term, text_s, lse_s, chunk_parts, shift
         return out
 
 
@@ -2768,7 +2850,10 @@ def report_token_guidance(owner: "Krea2NAG", label: str, stats: Optional[NAGStat
     summary["configuration"] = token.describe()
     summary["counts"] = {"token_guided_calls": s.token_guided_calls,
                          "token_partition_calls": s.token_partition_calls,
-                         "token_kernel_calls": s.token_kernel_calls}
+                         "token_execution_partitions": s.token_execution_partitions,
+                         "token_query_spans": s.token_query_spans,
+                         "token_kernel_calls": s.token_kernel_calls,
+                         "token_span_bytes_max": s.token_span_bytes_max}
     _LOGGER.info("Krea 2 token guidance diagnostics %s: %s; overall %s; per block %s", label, token.describe(),
                  summary["overall"], summary["per_block"])
     _LOGGER.debug("Krea 2 token guidance diagnostics %s per evaluation: %s", label, summary["per_evaluation"])
@@ -2869,9 +2954,10 @@ def role_settings(settings: NAGSettings, stage: str) -> Optional[NAGSettings]:
     cfg = role.asag
     if cfg is None or cfg.token_guidance is None:
         return role
-    token = cfg.token_guidance
-    if token.identity or not token.stage_enabled(stage, asag_on):
-        cfg = replace(cfg, token_guidance=None)
+    # Only the groups that act in this role (each group's stage scope; inherit: the ASAG scope).
+    token = None if cfg.token_guidance.identity else cfg.token_guidance.for_stage(stage, asag_on)
+    if token is not cfg.token_guidance:
+        cfg = replace(cfg, token_guidance=token)
     if not asag_on:
         cfg = cfg.without_operators()
     return replace(role, asag=cfg)
