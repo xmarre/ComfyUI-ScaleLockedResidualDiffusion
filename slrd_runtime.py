@@ -2450,6 +2450,7 @@ class Krea2HandoffDiagnostics:
         self.seed = int(seed)
         self.reference = None
         self.first_stage = {}
+        self.first_stage_record: Optional[dict] = None
         self.directory = None
         self.records: list[dict] = []
         self.saved: list[str] = []
@@ -2593,7 +2594,8 @@ class Krea2HandoffDiagnostics:
                 source_beyond_planner_band_power_fraction=(float(power[beyond].sum()) / total if total > 0
                                                             else float("nan")))
             self.log_patch_lattice("stage0_clean_start", internal)
-        self.records.append({"first_stage": record})
+        # Kept apart from ``records`` (per-step stage records).
+        self.first_stage_record = record
         _LOGGER.info("Krea 2 first-stage diagnostics: %s", record)
         if self.save:
             self._save("stage0_clean_start", start_latent)
