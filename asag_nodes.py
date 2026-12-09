@@ -13,7 +13,7 @@ import logging
 
 import comfy.patcher_extension
 
-from . import krea2_asag, krea2_nag, krea2_resolution_probe
+from . import krea2_asag, krea2_nag, krea2_resolution_probe, semantic_nodes
 from . import krea2_guidance_ops as ops
 
 logger = logging.getLogger(__name__)
@@ -227,6 +227,12 @@ class Krea2ASAGSettings:
                 "resolution_diagnostics_path": ("STRING", {"default": "",
                     "tooltip": "Directory for the per-evaluation records (torch.save, one uniquely named file "
                                "per pass); empty logs summaries only."}),
+                "correction_budget": (list(krea2_asag.CORRECTION_BUDGETS), {"default": "shared",
+                    "tooltip": "With both a global and a concept contrast: shared projects and bounds their sum "
+                               "once (the concept term consumes part of the global term's budget). independent "
+                               "projects and bounds each relative to the baseline on its own and adds the bounded "
+                               "corrections (their sum can reach twice correction_limit). Needs partitioned, "
+                               "partitioned_int8 or auto execution. Experimental."}),
             },
         }
 
@@ -241,7 +247,7 @@ class Krea2ASAGSettings:
               concept_content_strength=1.0, concept_competition_strength=1.0, competition_anchor=0.75,
               concept_competition_anchor=0.75, anchored_fast_path="off", resolution_compensation=0.0,
               resolution_reference="planner", resolution_reference_tokens=4096, resolution_diagnostics=False,
-              resolution_diagnostics_path=""):
+              resolution_diagnostics_path="", correction_budget="shared"):
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         if not enabled:
@@ -262,7 +268,7 @@ class Krea2ASAGSettings:
             anchored_fast_path=anchored_fast_path, resolution_compensation=resolution_compensation,
             resolution_reference=resolution_reference, resolution_reference_tokens=resolution_reference_tokens,
             resolution_diagnostics=resolution_diagnostics, resolution_diagnostics_path=resolution_diagnostics_path,
-            text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
+            correction_budget=correction_budget, text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
             text_residual_blocks=text_residual_blocks, sigma_schedule=sigma_schedule,
             refinement_strength_scale=refinement_strength_scale, block_selection=block_selection,
             diagnostics=diagnostics, reference_conditioning=reference_conditioning,
@@ -436,6 +442,7 @@ class _NativeRun:
             # carry exactly this installation with qualified companions only;
             # anything added after Apply is rejected before any evaluation.
             krea2_nag.check_runtime_composition(patcher, getattr(guider, "model_options", None), owner)
+            krea2_nag.check_token_positive(owner, guider)
         with owner.run_scope() as stats:
             result = executor(*args, **kwargs)
             owner.verify()
@@ -444,6 +451,7 @@ class _NativeRun:
             if diagnostics is not None:
                 logger.info("Krea 2 ASAG diagnostics (native sampling): %s", diagnostics)
             krea2_nag.report_resolution(owner, "native", stats)
+            krea2_nag.report_token_guidance(owner, "native", stats)
         return result
 
 
@@ -491,6 +499,7 @@ NODE_CLASS_MAPPINGS = {
     "Krea2ASAGApply": Krea2ASAGApply,
     "Krea2ASAGStageOverride": Krea2ASAGStageOverride,
     **krea2_resolution_probe.NODE_CLASS_MAPPINGS,
+    **semantic_nodes.NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -498,4 +507,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Krea2ASAGApply": "Krea 2 ASAG Apply (Native Sampling)",
     "Krea2ASAGStageOverride": "Krea 2 ASAG Stage Override (Scale-Locked)",
     **krea2_resolution_probe.NODE_DISPLAY_NAME_MAPPINGS,
+    **semantic_nodes.NODE_DISPLAY_NAME_MAPPINGS,
 }

@@ -50,6 +50,19 @@ except ImportError:  # loaded as a standalone module (tests)
         ops = _util.module_from_spec(_spec)
         _sys.modules[_name] = ops
         _spec.loader.exec_module(ops)
+try:
+    from . import krea2_semantic as semantic
+except ImportError:  # standalone (tests)
+    from importlib import util as _util2
+    from pathlib import Path as _Path2
+    import sys as _sys2
+    _name2 = (__name__.rpartition(".")[0] + ".krea2_semantic") if "." in __name__ else "krea2_semantic"
+    semantic = _sys2.modules.get(_name2)
+    if semantic is None:
+        _spec2 = _util2.spec_from_file_location(_name2, _Path2(__file__).with_name("krea2_semantic.py"))
+        semantic = _util2.module_from_spec(_spec2)
+        _sys2.modules[_name2] = semantic
+        _spec2.loader.exec_module(semantic)
 
 REFERENCE_MODES = ("zero_conditioning", "image_only", "provided_conditioning")
 # backend_key_bias: rebalancing through the block's own attention backend with
@@ -95,6 +108,12 @@ RANGES = {
     "resolution_compensation": (0.0, 2.0),
 }
 RESOLUTION_REFERENCE_TOKENS = (1, 1 << 24)
+# How the global and concept contrasts share the correction bound. shared: the
+# sum C_g + C_c is projected and bounded once (the original operator).
+# independent: each contrast is projected and bounded relative to B on its own
+# and the two bounded corrections are added, so the concept contrast does not
+# consume the global contrast's budget (the sum can reach twice the limit).
+CORRECTION_BUDGETS = ("shared", "independent")
 
 # Operator ramps: per-operator multipliers linear in a progress u in [0, 1],
 # m(u) = end + (start - end) * u, applied on top of the sigma schedule, block
@@ -271,6 +290,10 @@ class ASAGConfig:
     # Private snapshots of the optional CONDITIONING tensors (installation copies them again).
     reference: Optional[torch.Tensor] = field(default=None, repr=False)
     concept: Optional[torch.Tensor] = field(default=None, repr=False)
+    # Bound of the global and concept contrasts (CORRECTION_BUDGETS).
+    correction_budget: str = "shared"
+    # Selective token guidance (krea2_semantic.TokenGuidanceConfig) or None.
+    token_guidance: Optional[object] = field(default=None, repr=False)
 
     def __post_init__(self):
         set_ = lambda n, v: object.__setattr__(self, n, v)  # noqa: E731
@@ -306,6 +329,19 @@ class ASAGConfig:
                 raise ASAGUnsupported(f"{name} must be a boolean")
         for name, (lo, hi) in RANGES.items():
             set_(name, _finite(getattr(self, name), name, lo, hi))
+        if self.correction_budget not in CORRECTION_BUDGETS:
+            raise ASAGUnsupported(f"correction_budget must be one of {', '.join(CORRECTION_BUDGETS)}")
+        token = self.token_guidance
+        if token is not None and not isinstance(token, semantic.TokenGuidanceConfig):
+            raise ASAGUnsupported("token_guidance must be a krea2_semantic.TokenGuidanceConfig")
+        if token is not None and not token.identity and self.execution in ("backend", "backend_key_bias"):
+            raise ASAGUnsupported(
+                "token guidance needs partition statistics of the positive text keys: use execution=partitioned, "
+                "partitioned_int8 or auto")
+        if self.independent_budget and self.execution in ("backend", "backend_key_bias"):
+            raise ASAGUnsupported(
+                "correction_budget=independent bounds the global and concept contrasts separately in the "
+                "partitioned path: use execution=partitioned, partitioned_int8 or auto")
         if self.ramp_domain not in RAMP_DOMAINS:
             raise ASAGUnsupported(f"ramp_domain must be one of {', '.join(RAMP_DOMAINS)}")
         for kind in RAMP_OPERATORS:
@@ -529,10 +565,32 @@ class ASAGConfig:
         return self.global_contrast or self.concept_contrast
 
     @property
+    def token_active(self) -> bool:
+        """Token guidance with some group gain other than 1."""
+        return self.token_guidance is not None and not self.token_guidance.identity
+
+    @property
+    def independent_budget(self) -> bool:
+        """Both contrasts can act and are bounded separately."""
+        return self.correction_budget == "independent" and self.global_contrast and self.concept_contrast
+
+    @property
     def identity(self) -> bool:
         """True when ASAG cannot change any model output (for any block plan)."""
         return (not self.corrects and not self.rebalances and self.text_residual_strength == 0.0
-                and not self.compensates and not self.resolution_diagnostics)
+                and not self.compensates and not self.resolution_diagnostics and not self.token_active)
+
+    def without_operators(self) -> "ASAGConfig":
+        """This configuration with every ASAG operator neutral and token guidance kept.
+
+        Used for a pass where token guidance acts outside the ASAG stage scope:
+        no contrast, rebalancing, text residual, compensation or measurement.
+        """
+        return dataclasses.replace(
+            self, strength=0.0, concept_strength=0.0, text_attention_gain=1.0, text_residual_strength=0.0,
+            resolution_compensation=0.0, resolution_diagnostics=False, anchored_fast_path="off",
+            reference=None, concept=None, refinement_strength_scale=1.0, correction_budget="shared",
+            **{f"{kind}_ramp": NEUTRAL_RAMP for kind in RAMP_OPERATORS})
 
     @property
     def text_global_contrast(self) -> bool:
@@ -560,7 +618,8 @@ class ASAGConfig:
     @property
     def needs_partitions(self) -> bool:
         """Whether some block of a full-strength plan needs partition statistics."""
-        return self.decomposition_active or self.rebalance_needs_partitions
+        return (self.decomposition_active or self.rebalance_needs_partitions or self.token_active
+                or self.independent_budget)
 
     @property
     def correction_spec(self) -> ops.CorrectionSpec:
@@ -622,6 +681,17 @@ class ASAGConfig:
                     f"{MAX_TEXT_RESIDUAL:g}"
                 )
         active = tuple(w > 0.0 for w in correction)
+        token = ()
+        if self.token_active:
+            token = self.token_guidance.block_multipliers(blocks)
+            for index, multiplier in enumerate(token):
+                for name, _, gain in self.token_guidance.groups:
+                    if abs(math.log(gain)) * multiplier > MAX_LOG_ODDS_OFFSET:
+                        raise ASAGUnsupported(
+                            f"token group {name!r} gain {gain:g} x block {index} multiplier {multiplier:g} gives a "
+                            f"log-odds offset beyond +/-{MAX_LOG_ODDS_OFFSET:g}")
+            if not any(m > 0.0 for m in token):
+                token = ()
         if stage == "native" and self.compensates and self.resolution_reference == "planner":
             raise ASAGUnsupported(
                 "resolution_reference=planner needs the Scale-Locked sampler (native sampling has no planner); "
@@ -638,6 +708,8 @@ class ASAGConfig:
             compensation=self.compensation_active(stage),
             measures=self.resolution_diagnostics,
             partition_compensation=self.execution != "backend_key_bias",
+            token=token,
+            independent_budget=self.independent_budget,
         )
 
     def stage_scale(self, stage: str) -> float:
@@ -682,6 +754,10 @@ class ASAGConfig:
                          f"resolution_reference={reference}")
         if self.resolution_diagnostics:
             parts.append("resolution_diagnostics=on")
+        if self.correction_budget != "shared":
+            parts.append(f"correction_budget={self.correction_budget}")
+        if self.token_guidance is not None:
+            parts.append(self.token_guidance.describe())
         ramps = [f"{kind}={self.ramp(kind)[0]:g}->{self.ramp(kind)[1]:g}" for kind in RAMP_OPERATORS
                  if self.ramp(kind) != NEUTRAL_RAMP]
         if ramps:
@@ -717,6 +793,14 @@ class OperatorPlan:
     # resolution_diagnostics: in-window evaluations run partitioned to measure.
     measures: bool = False
     partition_compensation: bool = True  # compensation through partitions (not a backend key bias)
+    # Token guidance block multipliers (empty: no token guidance in this stage).
+    token: tuple = ()
+    # The global and concept contrasts are bounded separately (correction_budget=independent).
+    independent_budget: bool = False
+
+    @property
+    def token_active(self) -> bool:
+        return any(m > 0.0 for m in self.token)
 
     @property
     def blocks(self) -> int:
@@ -725,7 +809,7 @@ class OperatorPlan:
     @property
     def identity(self) -> bool:
         """No block of this stage can change any model output."""
-        return not (self.operates or self.compensation or self.measures)
+        return not (self.operates or self.compensation or self.measures or self.token_active)
 
     @property
     def operates(self) -> bool:
@@ -765,7 +849,9 @@ class OperatorPlan:
         """
         if self.partition_rebalance and any(self.rebalance):
             return True
-        if self.measures or (self.compensation and self.partition_compensation):
+        if self.measures or (self.compensation and self.partition_compensation) or self.token_active:
+            return True
+        if self.independent_budget and any(self.global_contrast) and any(self.concept_contrast):
             return True
         if self.global_operator is not None and self.text_reference and any(self.global_contrast):
             return True
@@ -775,7 +861,7 @@ class OperatorPlan:
     def changes_image_rows(self) -> bool:
         """Some block of this stage corrects or rebalances image rows."""
         return (any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
-                or self.compensation or self.measures)
+                or self.compensation or self.measures or self.token_active)
 
     def corrects(self, block: int) -> bool:
         return self.global_contrast[block] or self.concept_contrast[block]
@@ -791,7 +877,9 @@ def conditioning_tensor(conditioning, name: str) -> Optional[torch.Tensor]:
     if not isinstance(entry, (list, tuple)) or len(entry) != 2 or not isinstance(entry[1], dict):
         raise ASAGUnsupported(f"{name} entry is malformed")
     tensor, options = entry
-    unknown = sorted(str(k) for k in options if k not in ("pooled_output", "attention_mask"))
+    # Semantic provenance of a Krea 2 Semantic Text Encode output is metadata only.
+    unknown = sorted(str(k) for k in options if k not in ("pooled_output", "attention_mask",
+                                                          semantic.METADATA_KEY, semantic.COUNTERFACTUAL_KEY))
     if unknown:
         raise ASAGUnsupported(f"{name} cannot carry {', '.join(unknown)}; connect a plain text-encoded prompt")
     if not torch.is_tensor(tensor) or tensor.ndim != 3 or tensor.shape[1] < 1 or not tensor.is_floating_point():

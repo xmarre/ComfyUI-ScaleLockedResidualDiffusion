@@ -523,7 +523,8 @@ def test_node_widget_slots_are_unchanged_and_new_widgets_are_appended():
                                         + ["competition_anchor", "concept_competition_anchor", "anchored_fast_path"]
                                         + ["resolution_compensation", "resolution_reference",
                                            "resolution_reference_tokens", "resolution_diagnostics",
-                                           "resolution_diagnostics_path"])
+                                           "resolution_diagnostics_path"]
+                                        + ["correction_budget"])
     optional = schema["optional"]
     assert optional["competition_basis"][0] == list(BASES) + ["continuous"] and optional["competition_basis"][1]["default"] == "symmetric"
     assert optional["concept_decomposition"][0] == ["inherit", "independent"]

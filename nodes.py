@@ -291,10 +291,17 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
     if stages == ("planner",):
         # The planner pass runs with its role settings (a planner Stage Override replaces the shared ones).
         shared = settings
-        settings = settings.for_role("planner")
+        settings = krea2_nag.role_settings(settings, "planner")
         knots = set(raw[:-1].tolist()) | set(effective[:-1].tolist())
         inside = [float(s) for s in knots if settings.contains(float(s))]
-        if not inside:
+        token = settings.asag.token_guidance if settings.asag is not None else None
+        token_acts = token is not None and not token.identity and any(token.weight(float(s)) > 0.0 for s in knots)
+        if token is not None and not token.identity and not token_acts and settings.asag.identity:
+            raise ValueError(
+                "the token guidance sigma window [%g, %g] (schedule %s) gives weight 0 at every sigma the planner "
+                "evaluates on the %d-step schedule, so it has no effect (the planner is its only active stage); "
+                "widen its window" % (token.sigma_end, token.sigma_start, token.schedule, len(schedule) - 1))
+        if not inside and not token_acts:
             raise ValueError(
                 "the NAG sigma window [%g, %g] contains no sigma the planner evaluates on the %d-step "
                 "schedule, so nag_stage_scope=%s has no effect (the planner is its only active stage); "
@@ -305,7 +312,7 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
         # in-window evaluation whatever its schedule weight.
         independent = settings.asag is not None and (
             settings.asag.resolution_diagnostics or settings.asag.compensation_active("planner"))
-        if not independent and not any(settings.schedule_weight(s) > 0.0 for s in inside):
+        if not independent and not token_acts and not any(settings.schedule_weight(s) > 0.0 for s in inside):
             # A ramp schedule weighs its zero edge with 0 (a native evaluation).
             raise ValueError(
                 "every planner sigma inside the ASAG sigma window [%g, %g] has sigma_schedule=%s weight 0, so "
@@ -336,7 +343,7 @@ def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name
                 label, settings.describe(), krea2_nag.describe_backend(model))
     if settings.asag is not None:
         for stage in stages:
-            role = settings.for_role(stage)
+            role = krea2_nag.role_settings(settings, stage)
             logger.info("Krea 2 ASAG resolved %s configuration: %s sigma_window=[%g, %g] stage_multiplier=%g",
                         stage, role.asag.describe(), role.sigma_end, role.sigma_start,
                         role.asag.stage_scale("planner" if stage == "planner" else "highres"))
@@ -374,6 +381,7 @@ def _report_krea2_nag(request) -> None:
         if diagnostics is not None:
             logger.info("Krea 2 ASAG diagnostics pass %d (%s): %s", index, owner.stage_role, diagnostics)
         krea2_nag.report_resolution(owner, "pass%d-%s" % (index, owner.stage_role))
+        krea2_nag.report_token_guidance(owner, "pass%d-%s" % (index, owner.stage_role))
         if stats.active_forwards == 0:
             if stats.inert_forwards:
                 logger.warning(
