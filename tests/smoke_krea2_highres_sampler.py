@@ -738,8 +738,16 @@ def main():
             assert "below the model's minimum sigma" in str(exc)
         else:
             raise AssertionError("knot below sigma_min accepted")
-    # One interval has no positive interior knot to check.
-    assert original_restart_sigmas(model, sigma_min * 0.5, 1).tolist()[-1] == 0.0
+    # One interval: its start is the only evaluated knot and is checked too
+    # (an explicit first-stage start sigma need not lie on a valid schedule).
+    assert original_restart_sigmas(model, sigma_min, 1).tolist() == [
+        float(torch.tensor(sigma_min, dtype=torch.float32)), 0.0]
+    try:
+        original_restart_sigmas(model, sigma_min * 0.5, 1)
+    except ValueError as exc:
+        assert "below the model's minimum sigma" in str(exc), exc
+    else:
+        raise AssertionError("one-interval grid below sigma_min accepted")
 
     # 11d. Independent grids with stochastic increments enabled.
     noise_requests = []
