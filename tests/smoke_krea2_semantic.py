@@ -1,0 +1,404 @@
+"""Semantic targets and token guidance with real ComfyUI (real Qwen tokenizer, tiny random Krea 2, CPU).
+
+Checks: target resolution on the real Krea 2 tokenizer (subword spans, underscores, repeats, case,
+escapes, template and special tokens, overlaps, neighbor tokens), that the Semantic Text Encode
+node encodes exactly as CLIPTextEncode does, end-to-end equality of selective token guidance with a
+dense FP64 attention whose target-key logits carry log(gain), neutral parity, the token window, call
+counts, the independent residual and its bound, stale-metadata rejection, token stage scope through
+the Scale-Locked sampler (trajectory_auto, auto_two_passes), the independent correction budget and
+the forecaster regime. These are execution and numerical checks; they establish nothing about image
+quality, GPU backends or speed.
+"""
+import argparse
+import importlib.util
+import json
+import math
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+
+
+def _shared():
+    spec = importlib.util.spec_from_file_location("smoke_krea2_nag_shared_semantic", HERE / "smoke_krea2_nag.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class FakeKrea2Clip:
+    """The real Krea 2 tokenizer with a deterministic stand-in encoder of the tiny model's text width.
+
+    Rows are a function of the token ids (like a text encoder), so equal prompts give equal tensors.
+    """
+
+    def __init__(self, torch, features):
+        from comfy.text_encoders.krea2 import Krea2Tokenizer
+        self.torch = torch
+        self.tokenizer = Krea2Tokenizer()
+        self.features = features
+        self.calls = []
+
+    def tokenize(self, text):
+        return self.tokenizer.tokenize_with_weights(text)
+
+    def encode_from_tokens_scheduled(self, tokens):
+        torch = self.torch
+        sem = sys.modules[self.package + ".krea2_semantic"]
+        ids = [int(t[0]) for t in tokens["qwen3vl_4b"][0]]
+        end = sem.template_end(ids)
+        self.calls.append(ids)
+        rows = []
+        for token in ids[end:]:
+            g = torch.Generator().manual_seed(token)
+            rows.append(torch.randn(self.features, generator=g))
+        return [[torch.stack(rows).unsqueeze(0), {"pooled_output": None}]]
+
+
+def tokenizer_checks(torch, package_name):
+    sem = sys.modules[package_name + ".krea2_semantic"]
+    from comfy.text_encoders.krea2 import Krea2Tokenizer
+    tok = Krea2Tokenizer()
+
+    def resolve(text, targets, **kw):
+        return sem.resolve(tok, tok.tokenize_with_weights(text), text, sem.parse_targets(targets), **kw)
+
+    def rejects(text, targets, match, **kw):
+        try:
+            resolve(text, targets, **kw)
+        except sem.SemanticUnsupported as exc:
+            assert match in str(exc), str(exc)
+        else:
+            raise AssertionError(f"accepted {targets!r} in {text!r}")
+
+    out = {}
+    text = "portrait of ohwx_person woman, long red hair; ohwx_person smiles. Café \\(soft light\\)"
+    meta = resolve(text, "id: ohwx_person\nhair: red hair\nlight: soft light")
+    ids = [int(t[0]) for t in tok.tokenize_with_weights(text)["qwen3vl_4b"][0]]
+    hf = tok.qwen3vl_4b.tokenizer
+    for group in meta.groups:
+        decoded = [hf.decode([ids[r + meta.template_end]]) for r in group.rows]
+        assert [p for p in group.pieces] == decoded, (group.name, decoded)
+        for occ in group.occurrences:
+            text_of_rows = "".join(hf.decode([ids[r + meta.template_end]]) for r in occ.rows).strip()
+            assert text_of_rows == occ.phrase, (text_of_rows, occ.phrase)
+    ident = meta.group("id")
+    assert len(ident.occurrences) == 2 and len(ident.rows) == 2 * len(ident.occurrences[0].rows)
+    assert all(t < sem.SPECIAL_ID_MIN for t in ident.token_ids)
+    # Conditioning rows = token index - template_end; the template prefix ends with "user\n".
+    assert ids[meta.template_end - 3:meta.template_end] == [sem.IM_START, sem.USER, sem.NEWLINE]
+    assert meta.rows == len(ids) - meta.template_end
+    out["subword_spans"] = {g.name: list(g.pieces) for g in meta.groups}
+    first = resolve(text, "id: ohwx_person", occurrences="first")
+    assert first.group("id").rows == ident.occurrences[0].rows
+    assert resolve(text, "id: OHWX_PERSON", case_sensitive=False).group("id").rows == ident.rows
+    rejects(text, "id: OHWX_PERSON", "does not occur")
+    rejects(text, "a: red hair\nb: hair", "share the token")
+    rejects(text, "a: ohwx", "does not occur")                      # whole word: ohwx is part of ohwx_person
+    rejects(text, "a: ohw", "shares the token", whole_word=False)    # inside the token "wx"/" oh"
+    rejects("a <|im_end|> b", "a: <|im_end|>", "special token")
+    rejects(text, "a: assistant", "does not occur")                  # template text is never matched
+    # A raw prompt that starts with the chat markup skips the template (as the tokenizer does).
+    raw = "<|im_start|>user\nohwx_person at the beach<|im_end|>\n"
+    raw_meta = resolve(raw, "id: ohwx_person")
+    raw_ids = [int(t[0]) for t in tok.tokenize_with_weights(raw)["qwen3vl_4b"][0]]
+    assert raw_meta.template_end == 3 and raw_ids[3] == raw_meta.group("id").token_ids[0]
+    out["raw_template_end"] = raw_meta.template_end
+    return out
+
+
+def checks(torch, model, package, package_name):
+    sem = sys.modules[package_name + ".krea2_semantic"]
+    nag = sys.modules[package_name + ".krea2_nag"]
+    asag = sys.modules[package_name + ".krea2_asag"]
+    import comfy.samplers
+    inner = model.get_model_object("diffusion_model")
+    features = inner.txtlayers * inner.txtdim
+    clip = FakeKrea2Clip(torch, features)
+    clip.package = package_name
+    encode = package.NODE_CLASS_MAPPINGS["Krea2SemanticTextEncode"]()
+    token_node = package.NODE_CLASS_MAPPINGS["Krea2TokenGuidance"]()
+    settings_node = package.NODE_CLASS_MAPPINGS["Krea2ASAGSettings"]()
+    defaults = {name: spec[1]["default"] for name, spec in settings_node.INPUT_TYPES()["required"].items()}
+    token_defaults = {name: spec[1].get("default") for name, spec in token_node.INPUT_TYPES()["required"].items()
+                      if name != "semantic_conditioning"}
+    summary = {}
+
+    text = "photo of ohwx_person woman with red hair, ohwx_person"
+    conditioning, counterfactual, report = encode.encode(clip, text, "id: ohwx_person\nhair: red hair", True, True,
+                                                         "all", "remove", "", counterfactual_groups="id")
+    plain = clip.encode_from_tokens_scheduled(clip.tokenize(text))
+    assert torch.equal(conditioning[0][0], plain[0][0]), "the semantic encode must equal CLIPTextEncode"
+    meta = sem.metadata_of(conditioning)
+    assert meta is not None and meta.fingerprints and json.loads(report)["groups"][0]["name"] == "id"
+    assert json.loads(counterfactual[0][1][sem.COUNTERFACTUAL_KEY])["text"] == "photo of woman with red hair,"
+    # The counterfactual is a plain conditioning for ASAG reference/concept inputs.
+    assert asag.conditioning_tensor(counterfactual, "reference_conditioning").shape[1] < meta.rows
+    summary["targets"] = {g.name: list(g.rows) for g in meta.groups}
+
+    def token_settings(asag_settings=None, **changes):
+        return token_node.apply(conditioning, **dict(token_defaults, **changes), asag=asag_settings)[0]
+
+    def asag_settings(**changes):
+        return settings_node.build(**dict(defaults, **dict(dict(stage_scope="all"), **changes)))[0]
+
+    def run(settings, sigma=0.6, positive=None, seed=5, override=None, stage="native"):
+        positive = conditioning if positive is None else positive
+        patched = model.clone()
+        owner = None
+        if settings is not None:
+            owner = nag.install(patched.model_options, patched, settings, None, stage, positive=positive)
+            assert owner is not None
+        if override is not None:
+            trans = patched.model_options.setdefault("transformer_options", {})
+            trans["optimized_attention_override"] = override
+        guider = comfy.samplers.CFGGuider(patched)
+        guider.set_conds(positive, positive)
+        guider.set_cfg(1.0)
+        latent = torch.zeros(1, 16, 1, 8, 8)
+        noise = torch.randn(latent.shape, generator=torch.Generator().manual_seed(seed))
+        with torch.inference_mode():
+            if owner is None:
+                x = guider.sample(noise, latent, comfy.samplers.sampler_object("euler"), torch.tensor([sigma, 0.0]),
+                                  seed=seed)
+                return x, None
+            with owner.run_scope() as stats:
+                x = guider.sample(noise, latent, comfy.samplers.sampler_object("euler"),
+                                  torch.tensor([sigma, 0.0]), seed=seed)
+                owner.verify()
+        return x, (owner, stats)
+
+    # -- Selective token guidance == dense attention with log(gain) on the target keys ----------------
+    groups = {"id": 1.3, "hair": 0.7}
+    rows = {name: torch.tensor(meta.group(name).rows) for name in groups}
+
+    def dense_override(func, q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False,
+                       skip_output_reshape=False, transformer_options=None, **kwargs):
+        options = transformer_options or {}
+        p = meta.rows
+        main = (options.get("block_type") == "single" and skip_reshape and q.ndim == 4 and mask is None
+                and q.shape[2] > p)
+        if not main:
+            return func(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape,
+                        skip_output_reshape=skip_output_reshape, transformer_options=transformer_options, **kwargs)
+        scale = kwargs.get("scale") or q.shape[-1] ** -0.5
+        logits = (q.double() @ k.double().transpose(-1, -2)) * scale
+        for name, gain in groups.items():
+            logits[:, :, p:, rows[name]] += math.log(gain)  # image queries only
+        out = torch.softmax(logits, -1) @ v.double()
+        b, h, l, d = out.shape
+        return out.permute(0, 2, 1, 3).reshape(b, l, h * d).to(q.dtype)
+
+    selective = token_settings(mode="selective_log_odds", gain=1.0, group_gains="id=1.3, hair=0.7",
+                               execution="partitioned")
+    got, (owner, stats) = run(selective)
+    ref, _ = run(None, override=dense_override)
+    native, _ = run(None)
+    error = float((got - ref).abs().max())
+    effect = float((ref - native).abs().max())
+    assert effect > 1e-3 and error < 1e-4 * max(1.0, float(ref.abs().max())), (error, effect)
+    assert stats.token_guided_calls == inner.blocks.__len__() * stats.active_forwards
+    assert stats.token_partition_calls == 2 * stats.token_guided_calls
+    summary["selective_vs_dense"] = {"max_error": error, "effect": effect,
+                                     "token_partition_calls": stats.token_partition_calls}
+
+    # -- Neutral parity: gain 1 installs nothing beyond ASAG; out-of-window token gain is ASAG alone ----
+    base_asag = asag_settings(preset="advanced", strength=1.5, reference_mode="zero_conditioning",
+                              execution="partitioned", text_attention_gain=1.25)
+    asag_only, _ = run(base_asag)
+    neutral, (n_owner, _) = run(token_settings(base_asag, gain=1.0))
+    assert torch.equal(neutral, asag_only) and n_owner._token is None
+    windowed = token_settings(base_asag, gain=1.2, sigma_start=0.9, sigma_end=0.7)
+    outside, (w_owner, w_stats) = run(windowed, sigma=0.6)
+    assert torch.equal(outside, asag_only) and w_stats.token_guided_calls == 0
+    inside, (_, i_stats) = run(windowed, sigma=0.8)
+    assert i_stats.token_guided_calls > 0
+    assert w_owner.regime({"sigmas": torch.tensor([0.8])})[-1] == ("token", 1.0)
+    assert w_owner.regime({"sigmas": torch.tensor([0.6])})[-1] == ("token", 0.0)
+    # Token window beyond the ASAG window: token guidance alone, ASAG weight 0.
+    narrow_asag = asag_settings(preset="advanced", strength=1.5, reference_mode="zero_conditioning",
+                                execution="partitioned", sigma_start=0.5, sigma_end=0.0)
+    alone = token_settings(narrow_asag, gain=1.2)
+    _, (_, a_stats) = run(alone, sigma=0.6)
+    assert a_stats.token_guided_calls > 0 and a_stats.image_correction_calls == 0
+    assert a_stats.reference_propagations == 0
+    summary["neutral_parity"] = "bitwise"
+
+    # -- Independent residual: ASAG unchanged at gain 1, own bound, diagnostics -----------------------
+    residual = token_settings(base_asag, mode="independent_residual", gain=1.5, correction_limit=0.05,
+                              diagnostics=True)
+    res_out, (r_owner, r_stats) = run(residual)
+    assert not torch.equal(res_out, asag_only)
+    diag = nag.report_token_guidance(r_owner, "smoke", r_stats)["overall"]
+    assert diag["realized_rms"] <= diag["requested_rms"] + 1e-12 and diag["bound_active_fraction"] > 0.0
+    assert diag["mass_adjusted"] > diag["mass_native"] > 0.0  # text_attention_gain 1.25 raises target mass
+    assert diag["mass_effective"] == diag["mass_adjusted"]
+    big = token_settings(base_asag, mode="independent_residual", gain=1.5, correction_limit=10.0, diagnostics=True)
+    small_blocks = nag.report_token_guidance(r_owner, "smoke", r_stats)["per_block"]
+    _, (b_owner, b_stats) = run(big)
+    big_report = nag.report_token_guidance(b_owner, "smoke", b_stats)
+    big_diag = big_report["overall"]
+    assert big_diag["realized_rms"] > diag["realized_rms"]
+    # The ASAG correction of the first block is computed before any token residual (later blocks see
+    # hidden states the residual of earlier blocks changed).
+    assert big_report["per_block"][0]["asag_rms"] == small_blocks[0]["asag_rms"]
+    sel_diag = token_settings(base_asag, mode="selective_log_odds", gain=1.5, diagnostics=True)
+    _, (s_owner, s_stats) = run(sel_diag)
+    sd = nag.report_token_guidance(s_owner, "smoke", s_stats)["overall"]
+    assert sd["mass_effective"] > sd["mass_adjusted"] > sd["mass_native"]
+    shared = token_settings(base_asag, mode="independent_residual", gain=1.5, budget="shared_with_asag")
+    shared_out, _ = run(shared)
+    assert not torch.equal(shared_out, res_out)
+    summary["residual"] = {"bounded": diag, "unbounded": big_diag, "selective_masses": sd}
+
+    # -- ASAG competition disabled: token guidance alone (no asag input) -------------------------------
+    solo = token_settings(None, gain=1.2, execution="partitioned")
+    solo_out, (solo_owner, solo_stats) = run(solo)
+    assert solo_stats.image_correction_calls == 0 and solo_stats.token_guided_calls > 0
+    assert not torch.equal(solo_out, native)
+
+    # -- Stale metadata -------------------------------------------------------------------------------
+    other_text = "photo of ohwx_person woman with blue hair, ohwx_person"
+    other, _, _ = encode.encode(clip, other_text, "id: ohwx_person", True, True, "all", "none", "")
+    for positive, label in ((other, "different prompt"),
+                            ([[conditioning[0][0] * 1.01, dict(conditioning[0][1])]], "modified tensor"),
+                            ([[conditioning[0][0][:, :-1], dict(conditioning[0][1])]], "shorter")):
+        try:
+            run(selective, positive=positive)
+        except nag.Krea2NAGUnsupported as exc:
+            assert "token guidance" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"stale semantic metadata accepted ({label})")
+    # Native ASAG Apply verifies the sampler's positive before the first evaluation.
+    apply_node = package.NODE_CLASS_MAPPINGS["Krea2ASAGApply"]()
+    (applied,) = apply_node.apply(model, selective)
+    guider = comfy.samplers.CFGGuider(applied)
+    guider.set_conds(other, other)
+    guider.set_cfg(1.0)
+    try:
+        with torch.inference_mode():
+            guider.sample(torch.randn(1, 16, 1, 8, 8), torch.zeros(1, 16, 1, 8, 8),
+                          comfy.samplers.sampler_object("euler"), torch.tensor([0.6, 0.0]), seed=1)
+    except nag.Krea2NAGUnsupported as exc:
+        assert "token guidance" in str(exc)
+    else:
+        raise AssertionError("native apply accepted another positive")
+    summary["stale_rejection"] = "ok"
+
+    # -- Independent correction budget ----------------------------------------------------------------
+    concept = [[conditioning[0][0][:, :4].clone(), {}]]
+    shared_budget = asag_settings(preset="advanced", strength=2.0, reference_mode="zero_conditioning",
+                                  concept_strength=2.0, concept_conditioning=concept, execution="partitioned",
+                                  correction_limit=0.05)
+    independent_budget = asag_settings(preset="advanced", strength=2.0, reference_mode="zero_conditioning",
+                                       concept_strength=2.0, concept_conditioning=concept, execution="partitioned",
+                                       correction_limit=0.05, correction_budget="independent")
+    sb, _ = run(shared_budget)
+    ib, _ = run(independent_budget)
+    assert not torch.equal(sb, ib)
+    summary["independent_budget_difference"] = float((sb - ib).abs().max())
+
+    # -- LoRA response probe (a weight patch stands in for the LoRA) -----------------------------------
+    lora = model.clone()
+    key = "diffusion_model.blocks.1.attn.wo.weight"
+    weight = inner.blocks[1].attn.wo.weight
+    lora.add_patches({key: (torch.randn(weight.shape, generator=torch.Generator().manual_seed(3)) * 0.05,)}, 1.0)
+    probe = package.NODE_CLASS_MAPPINGS["Krea2LoRAResponseProbe"]()
+    source = {"samples": torch.randn(1, 16, 1, 8, 8, generator=torch.Generator().manual_seed(4))}
+    report = json.loads(probe.probe(lora, model, conditioning, source, base_asag, "planner", "0.8,0.5", 2, 7, "",
+                                    guidance_b=residual)["result"][0])
+    for arm in ("A", "B"):
+        stats_ = report["summary"][arm]
+        assert all(math.isfinite(stats_[k]["mean"]) for k in ("R", "P", "cosine", "interaction_ratio")), stats_
+    assert report["model_evaluations"] == 4 * (2 + 4)
+    assert all(r["B"]["token_guided_calls"] > 0 and r["A"]["token_guided_calls"] == 0 for r in report["states"])
+    # A no-op LoRA has no response: no ratio is reported.
+    empty = json.loads(probe.probe(model, model, conditioning, source, base_asag, "planner", "0.5", 1, 7,
+                                   "")["result"][0])
+    assert "R" not in empty["states"][0]["A"] and empty["states"][0]["A"]["rms_native"] == 0.0
+    summary["lora_response"] = {arm: {k: v["mean"] for k, v in report["summary"][arm].items()} for arm in ("A", "B")}
+
+    # -- Contextual localization probe ---------------------------------------------------------------
+    localization = package.NODE_CLASS_MAPPINGS["Krea2ContextualLocalizationProbe"]()
+    loc = json.loads(localization.probe(model, conditioning, counterfactual)["result"][0])
+    align = loc["alignment"]
+    assert align["prefix_rows"] == meta.group("id").rows[0] and align["unaligned_rows"] > 0
+    # The stand-in encoder is per token: aligned rows are identical before the adapter.
+    assert all(r["encoder_rel_diff"] == 0.0 for r in loc["rows"] if r["encoder_rel_diff"] is not None)
+    assert any((r["adapter_rel_diff"] or 0.0) > 0.0 for r in loc["rows"]), "txtfusion is bidirectional"
+    summary["localization"] = loc["summary"]
+    return summary
+
+
+def sampler_checks(torch, model, package, package_name):
+    """Token stage scope through the Scale-Locked sampler (trajectory_auto, auto_two_passes)."""
+    node = package.NODE_CLASS_MAPPINGS["Krea2TurboFlowAlignedRegenerate"]()
+    token_node = package.NODE_CLASS_MAPPINGS["Krea2TokenGuidance"]()
+    encode = package.NODE_CLASS_MAPPINGS["Krea2SemanticTextEncode"]()
+    nodes_module = sys.modules[package_name + ".nodes"]
+    inner = model.get_model_object("diffusion_model")
+    clip = FakeKrea2Clip(torch, inner.txtlayers * inner.txtdim)
+    clip.package = package_name
+    conditioning, _, _ = encode.encode(clip, "photo of ohwx_person woman, red hair", "id: ohwx_person", True, True,
+                                       "all", "none", "")
+    negative = [[torch.zeros_like(conditioning[0][0]), {}]]
+    token_defaults = {name: spec[1].get("default") for name, spec in token_node.INPUT_TYPES()["required"].items()
+                      if name != "semantic_conditioning"}
+    requests = []
+    original = nodes_module._report_krea2_nag
+
+    def capture(request):
+        requests.append(request)
+        return original(request)
+
+    nodes_module._report_krea2_nag = capture
+    out = {}
+    try:
+        for scope in ("planner_only", "refinement_only", "all"):
+            settings = token_node.apply(conditioning, **dict(token_defaults, gain=1.2, stage_scope=scope, execution="partitioned"))[0]
+            requests.clear()
+            with torch.inference_mode():
+                node.sample(model, conditioning, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01, 0.0,
+                            0.0, steps=6, regeneration_mode="trajectory_auto", stage_planning="auto_two_passes",
+                            composition_lock_sigma=0.4, asag=settings)
+            roles = {o.stage_role: o.stats.token_guided_calls for o in requests[-1].owners}
+            if scope == "planner_only":
+                assert set(roles) == {"planner"} and roles["planner"] > 0, roles
+            elif scope == "refinement_only":
+                assert "planner" not in roles and roles and all(v > 0 or r == "intermediate" for r, v in roles.items()), roles
+            else:
+                assert "planner" in roles and len(roles) >= 2, roles
+            out[scope] = roles
+        # A different positive is rejected before sampling.
+        other, _, _ = encode.encode(clip, "photo of ohwx_person woman, blue hair", "id: ohwx_person", True, True,
+                                    "all", "none", "")
+        settings = token_node.apply(conditioning, **dict(token_defaults, gain=1.2, execution="partitioned"))[0]
+        try:
+            with torch.inference_mode():
+                node.sample(model, other, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01, 0.0, 0.0,
+                            steps=6, regeneration_mode="trajectory_auto", stage_planning="auto_two_passes",
+                            asag=settings)
+        except Exception as exc:  # noqa: BLE001 - the sampler wraps configuration errors
+            assert "token guidance" in str(exc), str(exc)
+        else:
+            raise AssertionError("the sampler accepted a positive other than the semantic conditioning")
+    finally:
+        nodes_module._report_krea2_nag = original
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--comfy-root", type=Path, required=True)
+    parser.add_argument("--spectrum-root", type=Path)
+    args = parser.parse_args()
+    torch, comfy, base, model, package, package_name, _ = _shared().setup(args)
+    result = {"tokenizer": tokenizer_checks(torch, package_name),
+              "runtime": checks(torch, model, package, package_name),
+              "sampler": sampler_checks(torch, model, package, package_name)}
+    print(json.dumps({"case": "semantic", "summary": result}, default=str))
+    print("krea2 semantic token guidance smoke: ok")
+
+
+if __name__ == "__main__":
+    main()

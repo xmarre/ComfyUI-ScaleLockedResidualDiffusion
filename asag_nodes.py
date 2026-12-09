@@ -13,7 +13,7 @@ import logging
 
 import comfy.patcher_extension
 
-from . import krea2_asag, krea2_nag, krea2_resolution_probe, semantic_nodes
+from . import krea2_asag, krea2_nag, krea2_resolution_probe, krea2_response_probe, semantic_nodes
 from . import krea2_guidance_ops as ops
 
 logger = logging.getLogger(__name__)
@@ -500,6 +500,7 @@ NODE_CLASS_MAPPINGS = {
     "Krea2ASAGStageOverride": Krea2ASAGStageOverride,
     **krea2_resolution_probe.NODE_CLASS_MAPPINGS,
     **semantic_nodes.NODE_CLASS_MAPPINGS,
+    **krea2_response_probe.NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -508,4 +509,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Krea2ASAGStageOverride": "Krea 2 ASAG Stage Override (Scale-Locked)",
     **krea2_resolution_probe.NODE_DISPLAY_NAME_MAPPINGS,
     **semantic_nodes.NODE_DISPLAY_NAME_MAPPINGS,
+    **krea2_response_probe.NODE_DISPLAY_NAME_MAPPINGS,
 }

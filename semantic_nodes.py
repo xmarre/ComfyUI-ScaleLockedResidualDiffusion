@@ -50,9 +50,13 @@ class Krea2SemanticTextEncode:
                            "concept_conditioning. none: the counterfactual output is None."}),
             "replacement": ("STRING", {"default": "",
                 "tooltip": "Replacement text for counterfactual=replace."}),
+        }, "optional": {
+            "counterfactual_groups": ("STRING", {"default": "",
+                "tooltip": "Comma-separated group names edited in the counterfactual; empty: every group."}),
         }}
 
-    def encode(self, clip, text, targets, case_sensitive, whole_word, occurrences, counterfactual, replacement):
+    def encode(self, clip, text, targets, case_sensitive, whole_word, occurrences, counterfactual, replacement,
+               counterfactual_groups=""):
         if clip is None:
             raise RuntimeError("Krea 2 Semantic Text Encode: the CLIP input is invalid (no text encoder loaded)")
         tokens = clip.tokenize(text)
@@ -72,13 +76,19 @@ class Krea2SemanticTextEncode:
         other = None
         if counterfactual != "none":
             try:
-                edited, edits = semantic.counterfactual_text(text, metadata, counterfactual, replacement)
+                names = [n.strip() for n in str(counterfactual_groups).split(",") if n.strip()]
+                for name in names:
+                    metadata.group(name)
+                edited, edits = semantic.counterfactual_text(text, metadata, counterfactual, replacement,
+                                                             groups=names or None)
             except semantic.SemanticUnsupported as exc:
                 raise ValueError(f"Krea 2 Semantic Text Encode: {exc}") from None
             other_tokens = clip.tokenize(edited)
             other = clip.encode_from_tokens_scheduled(other_tokens)
+            other_ids = [int(t[0]) for t in other_tokens[semantic.TOKENIZER_KEY][0]]
             provenance = {"source_prompt_sha256": metadata.prompt_sha256, "policy": counterfactual,
-                          "edits": edits, "text": edited}
+                          "edits": edits, "text": edited,
+                          "ids": other_ids[semantic.template_end(other_ids):]}
             other = [[t, {**o, semantic.COUNTERFACTUAL_KEY: json.dumps(provenance, sort_keys=True)}]
                      for t, o in other]
             report["counterfactual"] = provenance

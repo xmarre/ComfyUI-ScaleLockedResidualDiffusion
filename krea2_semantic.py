@@ -236,6 +236,8 @@ class SemanticMetadata:
     options: tuple
     fingerprints: tuple = ()
     tokenizer: str = ""
+    # Token ids of the conditioning rows (the sequence after template_end).
+    ids: tuple = ()
 
     def group(self, name: str) -> ResolvedGroup:
         for g in self.groups:
@@ -394,7 +396,7 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
         groups=tuple(resolved),
         options=(("case_sensitive", bool(case_sensitive)), ("whole_word", bool(whole_word)),
                  ("occurrences", occurrences)),
-        tokenizer=type(hf).__name__)
+        tokenizer=type(hf).__name__, ids=tuple(ids[end:]))
 
 
 # ---------------------------------------------------------------------------

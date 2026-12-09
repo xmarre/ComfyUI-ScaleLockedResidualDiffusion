@@ -1279,7 +1279,8 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
                                         "competition_anchor", "concept_competition_anchor",
                                         "anchored_fast_path", "resolution_compensation",
                                         "resolution_reference", "resolution_reference_tokens",
-                                        "resolution_diagnostics", "resolution_diagnostics_path"]
+                                        "resolution_diagnostics", "resolution_diagnostics_path",
+                                        "correction_budget"]
     operator_kwargs = dict(preset="advanced", reference_mode="zero_conditioning", content_strength=0.0,
                            competition_strength=1.0, strength=1.0, stage_scope="all", sigma_end=0.0,
                            execution="partitioned")
