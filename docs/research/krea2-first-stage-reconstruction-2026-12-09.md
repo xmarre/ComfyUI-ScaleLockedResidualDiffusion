@@ -91,7 +91,8 @@ interval count at a fixed start sigma. Neither default was changed.
 
 **Diagnostics.** With diagnostics on, an Euler first stage logs a
 `Krea 2 first-stage diagnostics` record (source, blend, enlargement and its
-host time, release and start sigma, grid, requested and executed counts,
+host time, release and start sigma, grid, requested count and solver,
+planner-substituted and native interval counts,
 planner suffix, noise provenance, clean-start RMS and its spectral power
 fraction above the planner grid's Nyquist frequency) and, with saving on,
 writes `stage0_clean_start.latent`, the clean latent the first stage noises.
@@ -108,6 +109,22 @@ completed_planner_independent_noise`, `first_stage_blend = 1`,
 else.
 
 **Experiment 1 — 2×2 (H1 × H2).**
+
+This configuration is a controlled regime for the adaptive mode. With
+10 `simple` steps and a 0.40 lock only one planner interval remains after
+the release (0.259758), so the later adaptive restart necessarily keeps the
+release knot (`no_shorter_two_step_suffix`) whatever the first stage
+produces, and `restart_stage_steps = 2` fixes its grid at
+`0.259758, 0.142529, 0`. With independent restart noise the final stage's
+noise is drawn from its own root. All four arms therefore share the
+planner, the stage sizes, the first-stage noise and start sigma, and the
+final grid and noise; they differ only in the first stage's enlargement and
+interval count (and, through them, in the completed intermediate the final
+stage restarts from). `trajectory_auto` itself is unchanged; another step
+count or lock can leave more intervals after the release and let the
+adaptive restart differ between arms, and then the comparison is end to
+end. Check the `trajectory_auto restart` lines (`no_shorter_two_step_suffix`
+in every arm) before reading the result as controlled.
 
 | Arm | `first_stage_upscale` | `first_stage_steps` | First stage | Final stage |
 |---|---|---|---|---|

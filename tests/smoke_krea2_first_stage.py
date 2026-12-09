@@ -55,10 +55,14 @@ def main():
     def run(**kwargs):
         """Run the node; record stage noises, enlargements, decisions and sampler calls."""
         record.clear()
-        record.update(noise=[], enlargements=[], learned=[], decisions=[], samples=[])
+        record.update(noise=[], enlargements=[], learned=[], decisions=[], samples=[], reconstructions=0)
         saved = {name: getattr(runtime, name) for name in
                  ("_build_highres_noise", "_enlarge_stage_source", "apply_refinement_step_budget",
-                  "create_cfg_guider")}
+                  "create_cfg_guider", "flow_euler_locked_clean_state")}
+
+        def reconstruct(*a, **k):
+            record["reconstructions"] += 1
+            return saved["flow_euler_locked_clean_state"](*a, **k)
         saved_learned = upscale_module.enlarge_completed_latent
 
         def build_noise(*a, **k):
@@ -102,6 +106,7 @@ def main():
         runtime._enlarge_stage_source = enlarge
         runtime.apply_refinement_step_budget = budget
         runtime.create_cfg_guider = guider_factory
+        runtime.flow_euler_locked_clean_state = reconstruct
         upscale_module.enlarge_completed_latent = learned
         forwards[0] = 0
         try:
@@ -258,14 +263,66 @@ def main():
                  first_stage_source="completed_planner_independent_noise", first_stage_blend=0.5)
         rejected("first_stage_steps > 0", first_stage_start_sigma=0.5,
                  first_stage_source="completed_planner_independent_noise")
+        # One interval from an explicit start below the model minimum (an explicit start need not lie on a
+        # valid schedule).
+        rejected("below the model's minimum sigma", first_stage_steps=1, first_stage_start_sigma=0.0002,
+                 first_stage_source="completed_planner_independent_noise")
         rejected("first_stage_steps", first_stage_steps=64, first_stage_start_sigma=0.001,
                  first_stage_source="completed_planner_independent_noise")
         rejected("compare_first_handoff", first_stage_steps=2, handoff_diagnostics="compare_first_handoff")
         summary["rejections"] = "before any model evaluation"
 
         # -- Diagnostics: the first stage's actual clean source is recorded --------------------------
-        _, diag_rec = run(handoff_diagnostics="log", first_stage_upscale="configured", **completed)
+        diag_out, diag_rec = run(handoff_diagnostics="log", first_stage_upscale="configured", **completed)
         summary["diagnostics_run_stages"] = len(diag_rec["samples"])
+
+        # -- Trajectory reconstruction only where it is used ------------------------------------------
+        # Blend 1 without diagnostics: no locked-prefix reconstruction (the source is the completed
+        # planner alone); a blend, the trajectory source and diagnostics still reconstruct it. Outputs,
+        # enlargement and noise construction counts are unchanged by skipping it.
+        assert learned_rec["reconstructions"] == 0 and bil_rec["reconstructions"] == 0
+        assert half_rec["reconstructions"] == 1 and zero_rec["reconstructions"] == 1
+        assert base_rec["reconstructions"] == 1 and diag_rec["reconstructions"] == 1
+        assert same(diag_out, learned_out), "the diagnostics comparison must not change the output"
+        assert diag_rec["learned"] == learned_rec["learned"]
+        for rec in (bil_rec, learned_rec, half_rec, zero_rec, diag_rec, base_rec):
+            assert len(rec["noise"]) == 2, len(rec["noise"])  # first stage and final restart
+        summary["reconstructions"] = {"blend1": 0, "blend0.5": 1, "blend0": 1, "trajectory": 1, "diagnostics": 1}
+
+        # -- trajectory_auto + auto_two_passes: the controlled 2x2 regime -----------------------------
+        # One planner interval after the release: the later adaptive restart keeps the release knot
+        # (no_shorter_two_step_suffix) in every arm, so with restart_stage_steps=2 and independent
+        # restart noise the final grid and final noise are the same in all four arms.
+        auto = dict(stage_megapixels="", stage_planning="auto_two_passes", restart_stage_steps=2,
+                    latent_upscale_method="sesqui_wan21",
+                    first_stage_source="completed_planner_independent_noise")
+        arms = {}
+        for name, extra in (("A0", {}), ("A1", dict(first_stage_steps=4)),
+                            ("A2", dict(first_stage_upscale="configured")),
+                            ("A3", dict(first_stage_upscale="configured", first_stage_steps=4))):
+            out, rec = run(**auto, **extra)
+            assert len(rec["samples"]) == 3, len(rec["samples"])  # planner, intermediate, final
+            assert [d["reason"] for d in rec["decisions"]] == ["no_shorter_two_step_suffix"], rec["decisions"]
+            assert rec["samples"][1]["forwards"] == extra.get("first_stage_steps", 1)
+            assert rec["samples"][1]["sigmas"][0].item() == torch.tensor(release_sigma).item()
+            assert len(rec["learned"]) == (2 if "first_stage_upscale" in extra else 1), rec["learned"]
+            assert len(rec["noise"]) == 2 and rec["reconstructions"] == 0
+            arms[name] = (out, rec)
+        ref_out, ref_rec = arms["A0"]
+        expected_final = runtime.restart_stage_sigmas(model, release_sigma, 2, dtype=torch.float32)
+        for name, (out, rec) in arms.items():
+            assert torch.equal(out[1]["samples"], ref_out[1]["samples"]), name  # planner
+            assert torch.equal(rec["samples"][1]["noise"], ref_rec["samples"][1]["noise"]), name
+            assert torch.equal(rec["samples"][2]["sigmas"], expected_final.to(rec["samples"][2]["sigmas"])), name
+            assert torch.equal(rec["samples"][2]["noise"], ref_rec["samples"][2]["noise"]), name
+            assert rec["samples"][2]["forwards"] == 2, name
+        assert len({tuple(a[1]["samples"][1]["latent"].shape) for a in arms.values()}) == 1
+        summary["auto_two_passes_2x2"] = {
+            name: {"intermediate_hw": list(rec["samples"][1]["latent"].shape[-2:]),
+                   "first_stage_sigmas": [round(float(v), 6) for v in rec["samples"][1]["sigmas"].tolist()],
+                   "final_sigmas": [round(float(v), 6) for v in rec["samples"][2]["sigmas"].tolist()],
+                   "learned_upscaler_calls": len(rec["learned"])}
+            for name, (out, rec) in arms.items()}
     finally:
         hook.remove()
     print(json.dumps({"case": "first_stage", "release_sigma": release_sigma, "summary": summary}, default=str))

@@ -1486,3 +1486,93 @@ def test_completed_planner_interpolate_source_is_the_bilinear_blend():
         clean = torch.lerp(model.process_latent_in(trajectory_out.float()),
                            model.process_latent_in(resize(planner.float(), (12, 14))), blend)
         assert torch.equal(out, model.process_latent_out(clean).half())
+
+
+class _FlowSampling:
+    """Shifted flow sampling (CONST stand-in): sigma(t) = s t / (1 + (s - 1) t)."""
+    shift = 1.15
+    sigma_min = 0.00031575115281157196
+
+    def percent_to_sigma(self, percent):
+        t = 1.0 - percent
+        return self.shift * t / (1.0 + (self.shift - 1.0) * t)
+
+
+def _restart_stage_sigmas():
+    source = ast.parse((ROOT / "slrd_runtime.py").read_text())
+    nodes = [n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == "restart_stage_sigmas"]
+    env = {"torch": torch, "_model_sampling_obj": lambda model: model,
+           "comfy": SimpleNamespace(model_sampling=SimpleNamespace(CONST=_FlowSampling))}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / "slrd_runtime.py"), "exec"), env)
+    return env["restart_stage_sigmas"]
+
+
+@pytest.mark.parametrize("start, steps", [
+    (0.259758, 1), (0.259758, 2), (0.259758, 4), (0.346275, 3), (0.9, 12),
+    (_FlowSampling.sigma_min, 1),  # one interval exactly at the minimum
+])
+def test_restart_stage_sigmas_keeps_valid_grids(start, steps):
+    grid = _restart_stage_sigmas()(_FlowSampling(), start, steps)
+    knots = grid.tolist()
+    assert len(knots) == steps + 1 and knots[-1] == 0.0
+    assert knots[0] == torch.tensor(start, dtype=torch.float32).item()
+    assert all(a > b for a, b in zip(knots, knots[1:]))
+    # Uniform in flow time: invert the stand-in's shift.
+    s = _FlowSampling.shift
+    times = [k / (s - (s - 1.0) * k) for k in knots]
+    assert [times[0] * (1 - i / steps) for i in range(steps + 1)] == pytest.approx(times, abs=1e-6)
+
+
+@pytest.mark.parametrize("start, steps, dtype", [
+    (0.0002, 1, torch.float32),   # one interval starting below the model minimum
+    (1e-5, 1, torch.float32),
+    (0.0005, 2, torch.float32),   # the second knot falls below the minimum
+    (0.001, 64, torch.float32),
+    (1e-8, 1, torch.float16),     # the start knot rounds to zero in the stage dtype
+])
+def test_restart_stage_sigmas_rejects_knots_below_the_model_minimum(start, steps, dtype):
+    with pytest.raises(ValueError, match="below the model's minimum sigma"):
+        _restart_stage_sigmas()(_FlowSampling(), start, steps, dtype=dtype)
+
+
+def test_restart_stage_sigmas_rejects_collapsed_knots():
+    with pytest.raises(ValueError, match="knots collapse|minimum sigma"):
+        _restart_stage_sigmas()(_FlowSampling(), 0.01, 64, dtype=torch.float16)
+
+
+class _CountingLatent(_AffineLatent):
+    def __init__(self):
+        self.calls = 0
+
+    def process_latent_in(self, x):
+        self.calls += 1
+        return super().process_latent_in(x)
+
+
+@pytest.mark.parametrize("method", ["interpolate", "sesqui_wan21"])
+def test_full_transfer_without_comparison_matches_and_skips_trajectory_work(method):
+    def enlarge(model, source, hw, stage_samples, method_, *, dtype=None):
+        return torch.nn.functional.interpolate(source.float(), size=hw, mode="nearest") + 1.0
+
+    def resize(x, hw):
+        return torch.nn.functional.interpolate(x, size=hw, mode="bilinear", align_corners=False)
+
+    env = _first_stage_helpers(_enlarge_stage_source=enlarge, resize_4d_tensor=resize)
+    helper = env["_completed_planner_first_source"]
+    g = torch.Generator().manual_seed(5)
+    planner = torch.randn(1, 4, 6, 7, generator=g)
+    trajectory_out = torch.randn(1, 4, 12, 14, generator=g)
+    stage_samples = torch.zeros(1, 4, 12, 14)
+    compared_model = SimpleNamespace(model=_CountingLatent())
+    compared = helper(trajectory_out, compared_model.model.process_latent_in(trajectory_out), planner, (12, 14),
+                      1.0, compared_model, torch.float16, 0.26, "completed_planner_independent_noise",
+                      method=method, stage_samples=stage_samples)
+    skipped_model = SimpleNamespace(model=_CountingLatent())
+    skipped = helper(None, None, planner, (12, 14), 1.0, skipped_model, torch.float16, 0.26,
+                     "completed_planner_independent_noise", method=method, stage_samples=stage_samples)
+    assert torch.equal(compared, skipped)
+    # Learned: the enlargement is returned without a latent-transform pass; interpolate: one pass, as before.
+    assert skipped_model.model.calls == (0 if method != "interpolate" else 1)
+    with pytest.raises(ValueError, match="partial first-stage blend"):
+        helper(None, None, planner, (12, 14), 0.5, skipped_model, torch.float16, 0.26,
+               "completed_planner_independent_noise", method=method, stage_samples=stage_samples)

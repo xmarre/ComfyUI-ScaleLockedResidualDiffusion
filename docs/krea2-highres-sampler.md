@@ -282,8 +282,9 @@ intervals from the same start sigma to 0, uniform in flow time, built like
 - Works with every `first_stage_source`. Requires a trajectory mode with an
   intermediate stage, the Euler first-stage sampler and zero coarse and mid
   lock strengths; `compare_first_handoff` is rejected with it. An infeasible
-  grid (a knot below the model's minimum sigma) is rejected before any model
-  evaluation.
+  grid is rejected before any model evaluation: every evaluated knot,
+  including the start of a one-interval grid and knots the stage dtype
+  rounds to zero, must be at or above the model's minimum sigma.
 
 Example, release sigma 0.259758: 2 intervals `0.259758, 0.142529, 0`;
 4 intervals `0.259758, 0.203866, 0.142529, 0.074913, 0`.
@@ -307,7 +308,11 @@ loaded or run when inactive. It is inactive (logged, then treated as
 `interpolate`) with the `trajectory` source, at blend 0 and with
 `latent_upscale_method = interpolate`. The log reports the method, planner
 and stage sizes, the host-side enlargement time (not device-synchronized)
-and the RMS of the source change.
+and, when the trajectory clean state is computed, the RMS of the source
+change. At blend 1 with diagnostics off the trajectory clean state
+contributes nothing and is not reconstructed (no locked-prefix
+reconstruction, no comparison transfer); the log says the RMS was not
+computed. A blend or any diagnostics mode computes it.
 
 ### First-stage start sigma (`first_stage_start_sigma`, experimental)
 
@@ -426,7 +431,8 @@ the resolution of the discretized sigma table (about 1e-4).
   its off-grid knots. Band locks (`coarse_lock_strength`, `mid_lock_strength`)
   read planner predictions and are rejected with this option before sampling.
 - **Validation before sampling.** The grid needs strictly decreasing knots and
-  a last positive knot at or above the model's minimum sigma. In `trajectory`
+  every positive knot (in the stage dtype, one-interval grids included) at or
+  above the model's minimum sigma. In `trajectory`
   the restart sigma is known before sampling and the grid is checked before
   any model evaluation. In the adaptive modes the restart sigma is at or below
   the release sigma and a lower restart lowers every knot, so a grid that is
@@ -488,10 +494,21 @@ decision (selected sigma, retimed grid, spectral crossings) is logged as
 | `stageN_stepNNN_signal_normalized.latent` | at step 0 and at the lock release: the state's exact signal part divided by `1 - sigma` (see below) |
 | `stage0_handoff_*.latent` | `compare_first_handoff` only: the matched first-handoff experiment ([investigation](krea2-highres-handoff-investigation.md#matched-first-stage-handoff-experiment)) |
 
+The `Krea 2 first stage` log line separates the solver's intervals
+(`solver_intervals`), those answered by planner predictions without a model
+evaluation (`planner_substituted_intervals`: the locked prefix that native
+non-Euler solvers replay on the full schedule; 0 on the Euler path, which
+reaches the release in closed form) and the released ones
+(`native_intervals`). On the Euler path each native interval is one model
+evaluation; for other solvers the evaluation count depends on the solver
+(for example PECE corrector evaluations) and is reported by the pass's
+`native_forwards`.
+
 With any diagnostics mode, an Euler first stage logs one `Krea 2 first-stage
 diagnostics` record: source, blend, enlargement method and host-side time,
-release sigma, start sigma and its origin, the executed grid, requested and
-executed interval counts, the planner suffix length, the noise provenance,
+release sigma, start sigma and its origin, the executed grid, the requested
+count and the solver, substituted and native interval counts, the planner
+suffix length, the noise provenance,
 the RMS of the clean start and the share of its spectral power above the
 planner grid's Nyquist frequency (`source_beyond_planner_band_power_fraction`,
 what the enlargement adds beyond the planner's resolution).

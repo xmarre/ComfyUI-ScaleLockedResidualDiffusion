@@ -1469,13 +1469,18 @@ def restart_stage_sigmas(model, start_sigma: float, steps: int, *, dtype: torch.
         raise ValueError(f"restart_stage_steps={steps} is too many for restart sigma {start_sigma:.9g} "
                          "(knots collapse)")
     sigma_min = float(getattr(model_sampling, "sigma_min", 0.0))
-    # Relative tolerance only for float rounding of a knot placed exactly at
-    # the minimum (the knots are computed in float64 and cast to ``dtype``).
-    if steps > 1 and float(positive[-1]) < sigma_min * (1.0 - 1e-6):
+    # Every evaluated knot must be a positive sigma the model supports: the
+    # knots strictly decrease, so the last positive knot is the smallest. This
+    # holds for one interval too (an explicit start sigma need not come from a
+    # valid schedule) and catches knots ``dtype`` rounds to zero. The relative
+    # tolerance covers only the float rounding of a knot placed exactly at the
+    # minimum (the knots are computed in float64 and cast to ``dtype``).
+    last = float(positive[-1])
+    if not last > 0.0 or last < sigma_min * (1.0 - 1e-6):
         raise ValueError(
-            f"restart_stage_steps={steps} from restart sigma {start_sigma:.9g} places its last positive "
-            f"knot at {float(positive[-1]):.9g}, below the model's minimum sigma {sigma_min:.9g}; "
-            "use fewer restart stage steps or a higher composition_lock_sigma"
+            f"{steps} interval{'s' if steps > 1 else ''} from sigma {start_sigma:.9g}: the last positive knot is "
+            f"{last:.9g} (in {dtype}), below the model's minimum sigma {sigma_min:.9g}; "
+            "use fewer steps or a higher start sigma (or composition_lock_sigma)"
         )
     return sigmas
 
@@ -1566,6 +1571,13 @@ def _completed_planner_first_source(trajectory_out, trajectory_clean, planner_ou
     and high-frequency content).
     """
     learned = method != "interpolate"
+    # ``trajectory_clean`` None (blend 1 with diagnostics off): the trajectory
+    # state contributes nothing to the source, so it is neither reconstructed
+    # by the caller nor compared here.
+    compare = trajectory_clean is not None
+    if not compare and blend != 1.0:
+        raise ValueError("a partial first-stage blend needs the trajectory clean state")
+    device = trajectory_clean.device if compare else stage_samples.device
     started = time.perf_counter()
     if learned and blend == 0.0:
         _LOGGER.info(
@@ -1574,31 +1586,37 @@ def _completed_planner_first_source(trajectory_out, trajectory_clean, planner_ou
         return trajectory_out
     if learned:
         enlarged = _enlarge_stage_source(model, planner_out, hw, stage_samples, method, dtype=torch.float32)
-        planner = model.model.process_latent_in(enlarged.to(device=trajectory_clean.device))
+        # At blend 1 without comparison the sampler receives ``enlarged`` itself.
+        planner = model.model.process_latent_in(enlarged.to(device=device)) if compare else None
     else:
         enlarged = None
         planner = model.model.process_latent_in(
-            resize_4d_tensor(planner_out.to(device=trajectory_clean.device, dtype=torch.float32, non_blocking=True),
-                             hw))
+            resize_4d_tensor(planner_out.to(device=device, dtype=torch.float32, non_blocking=True), hw))
     seconds = time.perf_counter() - started
     if blend == 1.0:
         clean = planner
     else:
         clean = torch.lerp(trajectory_clean, planner, float(blend))
-    with torch.no_grad():
-        delta = (planner - trajectory_clean).float()
-        rms_delta = float(delta.pow(2).mean().sqrt())
-        rms_traj = float(trajectory_clean.float().pow(2).mean().sqrt())
+    rms_delta = None
+    if compare:
+        with torch.no_grad():
+            delta = (planner - trajectory_clean).float()
+            rms_delta = float(delta.pow(2).mean().sqrt())
+            rms_traj = float(trajectory_clean.float().pow(2).mean().sqrt())
+            del delta
+        comparison = "completed_planner_minus_trajectory_rms=%.6g (relative %.6g, internal latent space at the " \
+                     "stage grid)" % (rms_delta, rms_delta / rms_traj if rms_traj > 0 else float("nan"))
+    else:
+        comparison = ("completed_planner_minus_trajectory_rms not computed (blend 1 uses no trajectory state; "
+                      "enable handoff_diagnostics to measure it)")
     _LOGGER.info(
         "Krea 2 first-stage source: %s blend=%g enlargement=%s planner_hw=%s stage_hw=%s "
-        "(output-space completed planner, enlargement host seconds %.3f, not synchronized) release_sigma=%.6f "
-        "completed_planner_minus_trajectory_rms=%.6g (relative %.6g, internal latent space at the stage grid)",
+        "(output-space completed planner, enlargement host seconds %.3f, not synchronized) release_sigma=%.6f %s",
         source, blend, method, tuple(int(v) for v in planner_out.shape[-2:]), tuple(int(v) for v in hw), seconds,
-        release_sigma, rms_delta, rms_delta / rms_traj if rms_traj > 0 else float("nan"))
+        release_sigma, comparison)
     if diagnostics is not None:
         diagnostics.note_first_stage(enlargement=method, enlargement_host_seconds=seconds,
                                      completed_planner_minus_trajectory_rms=rms_delta)
-    del delta
     if learned and blend == 1.0:
         # The learned enlargement is the clean source itself.
         del planner, clean
@@ -1870,17 +1888,23 @@ def _run_resolution_ladder(
                 # planner prediction and cost no model evaluation.
                 stage_sigmas = sigmas
             elif release > 0:
-                initial = stage_samples
-                if torch.count_nonzero(initial) > 0:
-                    initial = model.model.process_latent_in(initial)
-                predictions = (
-                    resize_4d_tensor(
-                        anchors_x0[k].to(device=stage_samples.device, dtype=torch.float32, non_blocking=True), hw
+                # A full completed-planner transfer (blend 1) uses no trajectory
+                # state; reconstruct it only for a blend or a diagnostics comparison.
+                if first_stage_source == "trajectory" or first_stage_blend != 1.0 or diagnostics is not None:
+                    initial = stage_samples
+                    if torch.count_nonzero(initial) > 0:
+                        initial = model.model.process_latent_in(initial)
+                    predictions = (
+                        resize_4d_tensor(
+                            anchors_x0[k].to(device=stage_samples.device, dtype=torch.float32, non_blocking=True),
+                            hw,
+                        )
+                        for k in range(release)
                     )
-                    for k in range(release)
-                )
-                clean = flow_euler_locked_clean_state(initial, predictions, sigma_values[: release + 1])
-                start_latent = model.model.process_latent_out(clean).to(dtype=stage_samples.dtype)
+                    clean = flow_euler_locked_clean_state(initial, predictions, sigma_values[: release + 1])
+                    start_latent = model.model.process_latent_out(clean).to(dtype=stage_samples.dtype)
+                else:
+                    clean = start_latent = None
                 if first_stage_source != "trajectory":
                     start_latent = _completed_planner_first_source(
                         start_latent, clean, lowres_out["samples"], hw, first_stage_blend, model,
@@ -1894,23 +1918,45 @@ def _run_resolution_ladder(
                 stage_sigmas = sigmas.new_tensor(grid.tolist())
                 retimed = stage_sigmas.tolist()  # off the planner grid: no planner-anchor wrapper
             planned = len(sigma_values) - 1 - release
+            # Solver intervals: the grid the native sampler runs. The native
+            # solvers run the full schedule and the first ``release`` intervals
+            # are answered by planner predictions (no model evaluation); the
+            # Euler path starts at the release in closed form.
+            solver_intervals = len(stage_sigmas) - 1
+            substituted = release if not euler else 0
+            native_intervals = solver_intervals - substituted
+            if euler:
+                evaluations = f"model_evaluations={native_intervals}"
+                start_text = "start_sigma=%.6f (%s)" % (
+                    float(stage_sigmas[0]),
+                    "explicit first_stage_start_sigma" if first_stage_start_sigma else "release knot")
+            else:
+                evaluations = ("model_evaluations=solver-dependent (one or more per native interval; see the "
+                               "pass's native_forwards)")
+                start_text = "solver_start_sigma=%.6f (full schedule; native from the release knot)" % (
+                    float(stage_sigmas[0]))
             _LOGGER.info(
-                "Krea 2 first stage: source=%s blend=%g enlargement=%s release_sigma=%.6f start_sigma=%.6f (%s) "
-                "grid=%s steps=%d (%s; planner suffix after the release: %d) noise=%s",
+                "Krea 2 first stage: source=%s blend=%g enlargement=%s sampler=%s release_sigma=%.6f %s grid=%s "
+                "solver_intervals=%d planner_substituted_intervals=%d native_intervals=%d %s "
+                "(budget: %s; planner suffix after the release: %d) noise=%s",
                 first_stage_source, first_stage_blend if first_stage_source != "trajectory" else 0.0,
                 first_stage_method if first_stage_source != "trajectory" else "none (trajectory clean state)",
-                sigma_values[release], float(stage_sigmas[0]),
-                "explicit first_stage_start_sigma" if first_stage_start_sigma else "release knot",
-                [round(float(v), 6) for v in stage_sigmas.tolist()], len(stage_sigmas) - 1,
+                stage_sampler_name, sigma_values[release], start_text,
+                [round(float(v), 6) for v in stage_sigmas.tolist()], solver_intervals, substituted, native_intervals,
+                evaluations,
                 "explicit first_stage_steps" if first_stage_steps else "planner schedule suffix", planned,
                 "independent (img2img_root[0])" if independent_first else "planner-coupled")
             if diagnostics is not None:
                 diagnostics.note_first_stage(
-                    source=first_stage_source, blend=float(first_stage_blend), release_sigma=sigma_values[release],
-                    start_sigma=float(stage_sigmas[0]), start_sigma_origin=(
-                        "first_stage_start_sigma" if first_stage_start_sigma else "release_knot"),
+                    source=first_stage_source, blend=float(first_stage_blend), sampler=stage_sampler_name,
+                    release_sigma=sigma_values[release],
+                    start_sigma=float(stage_sigmas[0]) if euler else sigma_values[release],
+                    solver_start_sigma=float(stage_sigmas[0]),
+                    start_sigma_origin=("first_stage_start_sigma" if first_stage_start_sigma else "release_knot"),
                     grid=[float(v) for v in stage_sigmas.tolist()], requested_steps=int(first_stage_steps),
-                    executed_steps=len(stage_sigmas) - 1, planner_suffix_steps=planned,
+                    solver_intervals=solver_intervals, planner_substituted_intervals=substituted,
+                    native_intervals=native_intervals,
+                    model_evaluations=native_intervals if euler else None, planner_suffix_steps=planned,
                     budget="first_stage_steps" if first_stage_steps else "planner_schedule_suffix",
                     enlargement=(first_stage_method if first_stage_source != "trajectory" else None),
                     noise="independent img2img_root[0]" if independent_first else "planner_coupled")
