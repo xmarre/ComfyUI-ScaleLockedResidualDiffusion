@@ -297,7 +297,8 @@ For each guided block and group, one extra partition attention runs: image queri
 group's keys, with an output and LSE. Its arithmetic is linear in the number of image tokens
 times the group size. It is computed over spans of image queries whose outputs for all groups
 fit in `partition_chunk_mb` (default 256 MiB), and the FP32 correction then consumes it chunk
-by chunk.
+by chunk. One span's outputs are held at a time; kernel workspace and the correction's FP32
+temporaries come on top of this budget.
 
 `partition_chunk_mb` is a memory-versus-dispatch trade-off. Each span is one attention launch
 per group, so a smaller value means more launches, and `0` means one launch per group and
@@ -360,7 +361,7 @@ are on. All of them come from FP64 device sums, read once after the pass.
 | `realized_rms` | RMS of `out − A_ASAG` as evaluated in FP32. |
 | `bound_factor_mean`, `bound_active_fraction` | The token bound's mean scale factor, and the fraction of tokens it clipped. |
 | `total_rms` | RMS displacement of the final output from native attention. |
-| `groups` | Per group: `mass_native`, `mass_adjusted`, `mass_effective` and the group's own `requested_rms`. |
+| `groups` | Per group: `mass_native`, `mass_adjusted`, `mass_effective` and the group's own `requested_rms`. Projected, bounded and realized values are reported for the combined residual of all groups only: the bound acts on their sum. |
 
 A value an operator does not produce is reported as `not_applicable(...)`. A value it
 produces but cannot separate is reported as `unavailable(...)`. Neither is ever reported as 0:
@@ -376,7 +377,9 @@ that ASAG redistributes mass away from the targets.
 
 ASAG resolution records describe the native text partition with `text_attention_gain` and
 compensation applied. Selective token gains are not part of them; the token diagnostics
-report those.
+report those. With `selective_log_odds`, the records' derived competition and mixture
+coefficients are therefore native-partition counterfactuals: the operator itself acts on
+the reweighted partition.
 
 ## Probes
 
@@ -434,7 +437,9 @@ measured.
 The probe compares the semantic conditioning with its counterfactual. Rows are aligned by a
 longest-matching-subsequence alignment of the two token sequences (`difflib`, without its
 junk heuristic). Unchanged text between several edits stays aligned, and edited rows have no
-counterpart. Each row is labelled `before_first_edit`, `between_edits`, `after_last_edit` or
+counterpart. The alignment uses the token sequences only, not the recorded edit offsets, so
+with repeated identical phrases it can pair an occurrence with a different but identical
+one. Each row is labelled `before_first_edit`, `between_edits`, `after_last_edit` or
 `edited`, and the summary averages per label. For each aligned row it reports the relative
 difference in two places:
 
@@ -487,7 +492,8 @@ Run the protocol in this order:
    - A `stage_scope` (ASAG or token) selects where an operator acts. It does not stop the
      sampler: the refinement passes still run.
    - Compare the completed planner through the sampler's `lowres_planner` output.
-   - With diagnostics on, read `mass_native` / `mass_effective` / `bounded_rms` per group.
+   - With diagnostics on, read the per-group `mass_native` / `mass_effective` / `requested_rms`, and
+     `bounded_rms` of the combined residual (one target group: the group's own).
    - Run the LoRA response probe with `role = planner` for A against C, D and E. It costs
      `states × (2 + 2·arms)` single evaluations and runs no refinement.
    - A cheaper planner-only sampling run would have to stop after the planner while keeping

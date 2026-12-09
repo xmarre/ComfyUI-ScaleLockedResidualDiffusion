@@ -2479,6 +2479,9 @@ class _AttentionOverride:
             chunk_parts = None
             if token_keys is not None:
                 if token_cache is None or e > token_cache[1]:
+                    # Release the previous span's outputs before allocating the next (the chunk slices of the
+                    # previous iteration were deleted at its end), so at most one span is held.
+                    token_cache = None
                     span_end = min(i, s + token_span)
                     qc = qi[:, :, s:span_end]
                     token_cache = (s, span_end, [ops.attention_lse(kernel, qc, kh, vh, scale) + (g,)
