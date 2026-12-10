@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import types
 
@@ -251,6 +252,75 @@ def test_expansion_sharing_a_token_with_neighboring_text_is_rejected():
     rec = record(text, [("__positions__", *span(text, "sitting"), None)])
     with pytest.raises(sem.SemanticUnsupported, match="shares the token"):
         encode(text, "a: __positions__", rec)
+
+
+@pytest.fixture
+def merged_punctuation(monkeypatch):
+    # Force exactly the punctuation merge observed in byte-level BPE. Do not
+    # modify the common fake tokenizer for unrelated tests.
+    import _krea2_fake_tokenizer as fake
+    monkeypatch.setattr(fake, "_PIECE", re.compile(
+        r"\\.,|,\\.|。！|\\._|\\.€|" + fake._PIECE.pattern))
+
+
+@pytest.mark.parametrize("value, text", [
+    ("quiet garden.", "quiet garden., morning light"),
+    (",quiet garden", ".,quiet garden"),
+    ("quiet garden。", "quiet garden。！ morning light"),
+])
+def test_shared_punctuation_is_omitted_without_changing_text(merged_punctuation, value, text):
+    meta = encode(text, "scene: __scene__", record(text, [("__scene__", *span(text, value), None)]))
+    group = meta.group("scene")
+    occurrence, = group.occurrences
+    assert meta.prompt == text
+    assert spans_of(meta, "scene") == [span(text, value)]
+    assert "".join(group.pieces).strip() == "quiet garden"
+    omitted, = occurrence.omitted_shared_punctuation_rows
+    assert omitted not in group.rows
+    assert occurrence.describe()["omitted_shared_punctuation_rows"] == [omitted]
+
+
+def test_shared_punctuation_between_groups_has_no_owner(merged_punctuation):
+    text = "quiet garden.,morning light"
+    rec = record(text, [("__scene__", *span(text, "quiet garden."), None),
+                        ("__light__", *span(text, ",morning light"), None)])
+    meta = encode(text, "scene: __scene__\\nlight: __light__", rec)
+    scene, light = meta.group("scene"), meta.group("light")
+    assert set(scene.rows).isdisjoint(light.rows)
+    assert scene.occurrences[0].omitted_shared_punctuation_rows == light.occurrences[0].omitted_shared_punctuation_rows
+    assert set(scene.occurrences[0].omitted_shared_punctuation_rows).isdisjoint(scene.rows + light.rows)
+
+
+def test_fully_owned_punctuation_still_guided(merged_punctuation):
+    text = "quiet garden., morning light"
+    value = "quiet garden.,"
+    meta = encode(text, "scene: __scene__", record(text, [("__scene__", *span(text, value), None)]))
+    group = meta.group("scene")
+    assert "".join(group.pieces).strip() == value
+    assert not group.occurrences[0].omitted_shared_punctuation_rows
+
+
+def test_inline_and_literal_boundary_policy(merged_punctuation):
+    text = "(quiet garden.:2@scene), morning light"
+    value = "quiet garden."
+    rec = record(text, [("__scene__", *span(text, value), None)])
+    weighted = encode(text, "", rec, inline=True)
+    literal = encode(weighted.prompt, "scene: quiet garden.", None)
+    assert weighted.group("scene").rows == literal.group("scene").rows
+    assert weighted.group("scene").occurrences[0].omitted_shared_punctuation_rows
+    assert weighted.prompt == "quiet garden., morning light"
+
+
+@pytest.mark.parametrize("text", ["quiet garden._", "quiet garden.€"])
+def test_shared_connector_or_symbol_is_not_omitted(merged_punctuation, text):
+    with pytest.raises(sem.SemanticUnsupported, match="shares the token"):
+        encode(text, "scene: __scene__", record(text, [("__scene__", *span(text, "quiet garden."), None)]))
+
+
+def test_punctuation_only_partial_target_cannot_be_silently_empty(merged_punctuation):
+    text = "quiet garden., morning light"
+    with pytest.raises(sem.SemanticUnsupported, match="no independently selectable token"):
+        encode(text, "scene: __scene__", record(text, [("__scene__", *span(text, "."), None)]))
 
 
 def test_resolution_is_a_pure_function_of_text_and_record():

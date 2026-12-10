@@ -701,6 +701,8 @@ class Occurrence:
     # The wildcard expansion this occurrence is (None: literal text): (token, expansion id, parent id,
     # start, end) with the span in the processed prompt received by the encoder.
     wildcard: Optional[tuple] = None
+    # Indivisible punctuation-only boundary tokens not claimed by this occurrence.
+    omitted_shared_punctuation_rows: tuple = ()
 
     def describe(self) -> dict:
         out = {"phrase": self.phrase, "start": self.start, "end": self.end, "rows": list(self.rows)}
@@ -708,6 +710,8 @@ class Occurrence:
             token, ident, parent, start, end = self.wildcard
             out["wildcard"] = {"token": token, "expansion_id": ident, "parent_id": parent,
                                "processed_start": start, "processed_end": end}
+        if self.omitted_shared_punctuation_rows:
+            out["omitted_shared_punctuation_rows"] = list(self.omitted_shared_punctuation_rows)
         return out
 
 
@@ -851,12 +855,14 @@ class _Alignment:
     def byte_offset(self, char_index: int) -> int:
         return self.user_lo + len(self.user[:char_index].encode("utf-8"))
 
-    def rows(self, label: str, start: int, stop: int) -> tuple:
+    def rows(self, label: str, start: int, stop: int, *, omitted=None) -> tuple:
         """Conditioning rows of the tokens covering user-text characters ``[start, stop)``.
 
-        Every covering token must lie in the user turn, be an ordinary
-        (non-special) token, and contribute only whitespace outside the span;
-        otherwise the span is not representable by whole tokens and is rejected.
+        Every selected token must lie in the user turn and be ordinary (non-special).
+        Whitespace outside the span is allowed. A shared, entirely punctuation/space
+        token is not assigned to this occurrence, since neither side can independently
+        weight its part. Any overlap involving other characters remains an error.
+        ``omitted``, when supplied, receives the omitted conditioning row indices.
         """
         b0, b1 = self.byte_offset(start), self.byte_offset(stop)
         selected = []
@@ -873,16 +879,31 @@ class _Alignment:
                 outside_text = outside.decode("utf-8")
             except UnicodeDecodeError:
                 outside_text = "\0"
-            if outside_text.strip():
-                raise SemanticUnsupported(
-                    f"target {label!r} shares the token {piece.decode('utf-8', 'replace')!r} with "
-                    "neighboring text; extend the phrase to whole tokens")
             row = index - self.end
             if row < 0:
                 raise SemanticUnsupported(f"target {label!r} lies in the stripped template prefix")
+            if outside_text.strip():
+                # Do not broaden an occurrence to include a neighboring delimiter,
+                # or silently assign a token containing a word, symbol or partial
+                # UTF-8 character. Only an entirely punctuation/space token can
+                # be left unweighted at a shared boundary. Connector punctuation
+                # (e.g. underscores in identifiers) retains the strict rule.
+                try:
+                    decoded = piece.decode("utf-8")
+                except UnicodeDecodeError:
+                    decoded = ""
+                if decoded and all(c.isspace() or unicodedata.category(c) in
+                                   ("Pd", "Ps", "Pe", "Pi", "Pf", "Po") for c in decoded):
+                    if omitted is not None:
+                        omitted.append(row)
+                    continue
+                raise SemanticUnsupported(
+                    f"target {label!r} shares the token {piece.decode('utf-8', 'replace')!r} with "
+                    "neighboring text; extend the phrase to whole tokens")
             selected.append(row)
         if not selected:
-            raise SemanticUnsupported(f"target {label!r} maps to no token")
+            raise SemanticUnsupported(f"target {label!r} maps to no independently selectable token "
+                                      "(shared punctuation cannot be weighted separately)")
         return tuple(selected)
 
     def piece(self, row: int) -> str:
@@ -1016,10 +1037,11 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
     for name, phrases, spans, gain, source, request in plans:
         rows, found = set(), []
         for label, start, stop, expansion in spans:
-            selected = align.rows(label, start, stop)
+            omitted = []
+            selected = align.rows(label, start, stop, omitted=omitted)
             origin = expansion if expansion is not None else expansion_at.get((start, stop))
             found.append(Occurrence(label, start, stop, selected, None if origin is None else (
-                origin.token, origin.id, origin.parent, origin.start, origin.end)))
+                origin.token, origin.id, origin.parent, origin.start, origin.end), tuple(omitted)))
             rows.update(selected)
         for row in rows:
             if row in owner:

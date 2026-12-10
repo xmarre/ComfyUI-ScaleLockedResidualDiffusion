@@ -357,6 +357,30 @@ def checks(torch, model, package, package_name):
         assert "another text" in str(exc)
     summary["wildcard_target_rows"] = list(wild_meta.group("hair").rows)
 
+    # Real Qwen tokenizer: a trailing expansion period merges with a literal
+    # comma into one token. Leave that row unguided, preserving the original
+    # prompt, exact occurrence span and all independently selectable words.
+    sentence = "quiet garden."
+    punct_text = sentence + ", morning light"
+    punct_record = json.dumps({"format": "wildcard_provenance", "version": 1, "provider": "smoke",
+        "text_sha256": hashlib.sha256(punct_text.encode()).hexdigest(), "text_length": len(punct_text),
+        "expansions": [{"id": 0, "parent": None, "token": "__scene__", "start": 0,
+                        "end": len(sentence), "text": sentence}], "untraceable": []})
+    punct_cond, _, punct_report = encode.encode(clip, punct_text, "scene: __scene__\\nlight: morning light",
+                                                 True, True, "all", "none", "", wildcard_provenance=punct_record)
+    punct_meta = sem.metadata_of(punct_cond)
+    scene = punct_meta.group("scene")
+    occurrence, = scene.occurrences
+    omitted, = occurrence.omitted_shared_punctuation_rows
+    alignment = sem._Alignment(clip.tokenizer, clip.tokenize(punct_text), punct_text)
+    assert alignment.piece(omitted) == ".,"
+    assert punct_meta.prompt == punct_text and punct_text[occurrence.start:occurrence.end] == sentence
+    assert "".join(scene.pieces).strip() == "quiet garden"
+    assert omitted not in scene.rows + punct_meta.group("light").rows
+    assert torch.equal(punct_cond[0][0], clip.encode_from_tokens_scheduled(clip.tokenize(punct_text))[0][0])
+    assert json.loads(punct_report)["groups"][0]["occurrences"][0]["omitted_shared_punctuation_rows"] == [omitted]
+    summary["shared_punctuation_row"] = omitted
+
     # -- Neutral parity: gain 1 installs nothing beyond ASAG; out-of-window token gain is ASAG alone ----
     base_asag = asag_settings(preset="advanced", strength=1.5, reference_mode="zero_conditioning",
                               execution="partitioned", text_attention_gain=1.25)

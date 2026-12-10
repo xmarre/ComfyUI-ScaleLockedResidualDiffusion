@@ -42,6 +42,12 @@
   values as written (gain, strength or coefficient) next to the canonical log gain; wildcard
   expansions per occurrence in `targets_json` and the log.
 
+- **Shared punctuation boundaries.** An indivisible token made only of punctuation
+  (excluding connector punctuation) and whitespace is omitted from a target occurrence
+  if it crosses that occurrence's boundary. Prompt text, provenance spans and all
+  independently selectable rows remain unchanged. The omitted row is reported;
+  neighboring words, symbols, and empty selections still fail closed.
+
 ## Compatibility
 
 - Every previously valid gain keeps its operator; with `selective_route = auto` the blocks

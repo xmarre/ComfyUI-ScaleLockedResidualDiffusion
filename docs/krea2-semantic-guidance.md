@@ -68,8 +68,12 @@ fails before sampling, with a message naming the group and phrase, when:
 
 - a phrase does not occur in the prompt;
 - a selected token also covers template text, such as the user turn or the assistant
-  opening, or text outside the phrase. A neighbouring word merged into the same token
-  cannot be guided independently;
+  opening, or non-whitespace text outside the phrase. A neighbouring word merged into
+  the same token cannot be guided independently. Exception: a shared token consisting
+  entirely of whitespace and punctuation (excluding connector punctuation such as
+  underscores) is omitted from the occurrence's guided rows, not reassigned or removed
+  from the prompt. The occurrence reports `omitted_shared_punctuation_rows` when this
+  happens; an occurrence with no selectable rows is rejected;
 - a selected token is a special token;
 - two groups share a token. Overlapping groups are rejected, not merged;
 - the byte reconstruction does not match the tokenizer output. An unsupported tokenizer
@@ -153,8 +157,8 @@ wildcard names are placeholders.
   are disjoint.
 - Expanded values are data. Commas, colons, pipes, parentheses and Unicode inside them are
   ordinary text; with inline weights on, they are never annotation syntax. Token boundaries
-  are checked as for any target: a value that merges into one token with neighbouring text
-  is rejected.
+  are checked as for any target: a value that merges into one token with neighbouring
+  words or symbols is rejected; a shared punctuation-only token is omitted.
 - Inline weights on a reference, `(__positions__:3@action)` in the template, weight the
   expansion that replaced it. The value and the `@name` must be written in the template: an
   annotation whose value or group name comes from an expansion, such as

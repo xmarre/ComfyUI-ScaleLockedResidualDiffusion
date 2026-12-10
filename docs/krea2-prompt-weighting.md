@@ -137,10 +137,12 @@ name       := letters, digits, "_" or "-"
     outside `[-8, 8]`;
   - one `@name` with two different gains (a strength `s` counts as gain `2^s`);
   - an annotation boundary that joins a combining character to its neighbour.
-- **Token boundaries.** Each annotated span must cover whole tokens of the real tokenizer;
-  the parts of a covering token outside the span may only be whitespace. A span that cuts
-  through a token is rejected, for example `(ohw:2)x_person`. Two annotations that merge
-  into one token are also rejected.
+- **Token boundaries.** Selected tokens must be fully covered except for whitespace.
+  A shared punctuation-only token (excluding connector punctuation such as underscores)
+  is omitted from the occurrence's guided rows without changing the prompt. The report
+  lists `omitted_shared_punctuation_rows`. A span with no selectable rows, a span that cuts
+  through a word or symbol token (for example `(ohw:2)x_person`), or groups that share
+  selected rows are rejected.
 - **Template.** Chat-template and special tokens are never selected.
 
 Annotations are parsed from the text the node receives. Dynamic-prompt `{a|b}` choices and
