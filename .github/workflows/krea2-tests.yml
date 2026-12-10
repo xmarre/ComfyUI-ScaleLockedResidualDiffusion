@@ -54,6 +54,7 @@ on:
       - "tests/test_krea2_semantic.py"
       - "tests/test_krea2_extended_guidance.py"
       - "tests/test_krea2_wildcard_targets.py"
+      - "tests/integration_krea2_wildcard_execution.py"
       - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
       - "tests/companion_krea2_semantic_modeexplorer.py"
@@ -118,6 +119,7 @@ on:
       - "tests/test_krea2_semantic.py"
       - "tests/test_krea2_extended_guidance.py"
       - "tests/test_krea2_wildcard_targets.py"
+      - "tests/integration_krea2_wildcard_execution.py"
       - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
       - "tests/companion_krea2_semantic_modeexplorer.py"
@@ -151,7 +153,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: xmarre/ComfyUI-Impact-Pack
-          ref: 8043b6296005bedc5f05490d69c6fc4a3ebd03f5
+          ref: abd679f659aa3d5424f517f4ab619596b20c0def
           path: _impact
       - name: Validate nested-noise coupling
         working-directory: tests
@@ -232,6 +234,16 @@ jobs:
         run: python tests/smoke_krea2_first_stage.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Semantic token targets, selective token guidance and LoRA-response probes (real ComfyUI, CPU)
         run: python tests/smoke_krea2_semantic.py --comfy-root _comfy --spectrum-root _spectrum_nag
+      - name: Check out Impact Pack with stored wildcard records (companion integration)
+        uses: actions/checkout@v4
+        with:
+          repository: xmarre/ComfyUI-Impact-Pack
+          ref: abd679f659aa3d5424f517f4ab619596b20c0def
+          path: _impact
+      - name: Wildcard targets through the real queue path (Impact handler and processor, executor, cache)
+        run: |
+          python -m pip install aiohttp
+          python tests/integration_krea2_wildcard_execution.py --comfy-root _comfy --impact-root _impact
       - name: Prompt weighting with ModeExplorer, ReDiverse and Spectrum (real ComfyUI, CPU)
         env:
           MODEEXPLORER_SCALE_LOCKED: ${{ github.workspace }}

@@ -595,9 +595,9 @@ def _expansion_spans(user: str, provenance: WildcardProvenance, mapping, group, 
     if not found:
         raise SemanticUnsupported(
             f"wildcard target {phrase} (group {group!r}) has no expansion in the processed prompt: the template "
-            "does not reference it, or the processor received text that was already expanded (for example Impact "
-            "Wildcard Processor in fixed or reproduce mode, which expands nothing and so records nothing; use "
-            "populate mode with the same seed to reproduce a prompt with its record)")
+            "does not reference it, or the processor received text that was already expanded without the record of "
+            "that expansion (for example Impact Wildcard Processor in fixed or reproduce mode when the stored record "
+            "does not describe populated_text: populated_text was edited, or the record was never stored)")
     if occurrences == "first":
         found = found[:1]
     spans = []

@@ -9,8 +9,17 @@
   that produced the prompt (format `wildcard_provenance` v1, bound to the processed text by
   its SHA-256). Expansions are located from the record, never by text search or by
   re-expanding the wildcard. Stale, foreign, edited and corrupt records are rejected.
-  Inline weights on a reference, `(__positions__:3@action)`, weight its expansion; with the
-  record connected, the expansion's characters are never annotation syntax.
+  The encoder binds the record to its producer in the executed graph: `text` and
+  `wildcard_provenance` must both be links from the same processor node, so identical text
+  from another processor cannot borrow its record. A reference with any occurrence the
+  processor could not locate is rejected as a whole. Inline weights on a reference,
+  `(__positions__:3@action)`, weight its expansion; with the record connected, the
+  expansion's characters are never annotation syntax, and an annotation value or `@name`
+  supplied by an expansion is rejected.
+- **Replay** (with the companion Impact Pack change): Impact Wildcard Processor stores the
+  record of each queue-time population in the node and the saved workflow, and submits it in
+  `fixed` / `reproduce` mode; a reloaded workflow reproduces the same target rows, and an
+  edited `populated_text` invalidates the stored record.
 - **Signed strength.** A group's attention-odds gain can be written as a signed strength `s`,
   gain `2^s`, neutral 0: inline `(phrase:+2)` / `(phrase:-1.5)`, `strength=` in
   `group_overrides`, Token Guidance `strength` and `group_strengths`.
@@ -38,9 +47,14 @@
   log-space recombination.
 - A target phrase that is exactly one `__name__` reference is a wildcard target and needs the
   record.
+- Semantic Text Encode and Weighted Prompt Encode declare the hidden `PROMPT` and `UNIQUE_ID`
+  inputs (producer binding). ComfyUI then includes the node id in their cache key, so two
+  identical encoder nodes in one graph no longer share one cached result.
 
 ## Not verified
 
 - GPU runtime of the log-space route at production resolutions.
 - Image-quality effects of strengths outside the former `[0.5, 4]` range and of signed
   residual coefficients.
+- Frontend behaviour of the stored record (hidden widget, feedback, save and reload) in a
+  browser; the queued-execution test models the frontend's serialization.

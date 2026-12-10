@@ -107,6 +107,15 @@ Impact Wildcard Processor ──processed text──────▶ Krea 2 Seman
                           └─wildcard_provenance─▶ Krea 2 Semantic Text Encode.wildcard_provenance
 ```
 
+Both inputs must be links from the same processor node, without intermediate nodes. The
+encoder reads its own inputs in the executed graph and rejects a record whose producer is not
+the node its text comes from: identical text from another processor (another template that
+happens to expand to the same characters), a literal `text` widget, or a pass-through node
+between the processor and `text`. Identical text does not identify an expansion; one
+execution of one node does. Reroute nodes are not graph nodes and are allowed. When the
+executed graph is not available (a programmatic call outside a queued workflow) the record is
+verified against the text only, and `targets_json` reports the producer as `unverified`.
+
 A prompt manager (such as the DoRA State Manager) that feeds the wildcard processor's
 template stays upstream of the processor; the record describes the processor's output.
 Weighted Prompt Encode takes the same input.
@@ -133,7 +142,9 @@ wildcard names are placeholders.
   are checked as for any target: a value that merges into one token with neighbouring text
   is rejected.
 - Inline weights on a reference, `(__positions__:3@action)` in the template, weight the
-  expansion that replaced it.
+  expansion that replaced it. The value and the `@name` must be written in the template: an
+  annotation whose value or group name comes from an expansion, such as
+  `(portrait:__number__)`, is rejected.
 
 **Verification.** The record carries the SHA-256 and length of the processed text it
 describes. The encoder rejects, with the reason:
@@ -144,20 +155,30 @@ describes. The encoder rejects, with the reason:
 - a malformed or corrupt record (unknown format or version, a span that does not hold its
   recorded value, duplicate ids, a child outside its parent);
 - a reference with no expansion in the prompt;
-- a reference the processor could not locate as one span (listed as untraceable with its
-  reason, for example values chosen by `{2$$__name__}` option syntax or a span cut by a
-  comment line).
+- a reference with any occurrence the processor could not locate as one span (listed as
+  untraceable with its reason, for example values chosen by `{2$$__name__}` option syntax or
+  a span cut by a comment line), even when its other occurrences are located: guiding only
+  those would silently weight part of the reference. This applies to `occurrences = first`
+  too, because the record cannot order an untraceable occurrence against the located ones.
 
 Because the record is an output of the same node execution as the text, it follows that
 execution through queues, seeds and caching: a cached processor returns its cached record
 with its cached text, and a re-run with another seed produces a new record with the new
 text. There is no shared state between generations.
 
-A processor that receives text without wildcard references records no expansion. Impact
-Wildcard Processor in `fixed` or `reproduce` mode outputs its stored, already expanded
-`populated_text`, so wildcard targets then fail with "has no expansion". To reproduce a
-prompt together with its record, run `populate` mode with the same seed and unchanged
-wildcard files: the expansion, and therefore the record, is deterministic.
+**Replay.** A processor that receives text without wildcard references records no
+expansion of its own. Impact Wildcard Processor stores the record of each queue-time
+population in the node (property `wildcard_provenance`, saved with the workflow and in the
+image metadata's workflow). In `fixed` and `reproduce` mode it submits that stored record with
+its `populated_text`; the processor outputs it only if it describes `populated_text` exactly
+(same SHA-256, every span holding its recorded value). A reloaded workflow therefore replays
+the same expansion and the same target rows. Editing `populated_text`, or switching it to
+another stored text, invalidates the record: the processor drops it, and wildcard targets
+fail with "has no expansion" instead of selecting stale spans. In `populate` mode the stored
+record is never submitted; the new expansion produces a new record.
+
+Running `populate` mode again with the same seed is not a replay: it expands the template
+against the current wildcard files and template, which may have changed.
 
 **Record format** (`wildcard_provenance`, version 1, JSON text; any processor can produce
 it):

@@ -759,8 +759,27 @@ Run in this order; each step's result decides whether the next is meaningful.
 5. **Wildcard targets.** One template with two wildcards and a literal copy of a possible
    value elsewhere in the prompt; 16 queue items in `populate` mode. For each item, check in
    `targets_json` that the selected rows are the expansion's rows (not the literal copy), then
-   weight the wildcard group at strength `+2` and `-2`. Re-run one item in `populate` mode
-   with its seed: the record must be identical and the image bitwise equal.
+   weight the wildcard group at strength `+2` and `-2`. Save one item's workflow, reload it
+   and queue it in `reproduce` mode: the record and `targets_json` must be identical and the
+   image bitwise equal.
+6. **Bidirectional competition** (`selective_log_odds`, one desired group and one competing
+   group in the same prompt, for example two attributes that compete for one region). Arms,
+   as gains (desired, competitor):
+
+   | Arm | Desired | Competitor |
+   | --- | --- | --- |
+   | Native | 1 | 1 |
+   | Amplification | 4 | 1 |
+   | Attenuation | 1 | 0.25 |
+   | Combined | 4 | 0.25 |
+   | Strong combined | 4 | 0.0625 |
+
+   Run every arm under `mass_policy = coupled` and `preserve_text_mass`, 8 paired seeds. Score
+   per image whether the desired attribute is present, whether the competitor is suppressed,
+   and whether unrelated content changed. The question is whether attenuating the competitor
+   reaches the desired outcome with less collateral change than amplifying the desired group
+   alone, and whether the two compose (Combined better than either). The Strong combined arm
+   uses the log-space route; compare its collateral change with Combined.
 
 ## Adaptive guidance: assessment
 
