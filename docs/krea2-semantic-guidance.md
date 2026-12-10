@@ -159,7 +159,10 @@ describes. The encoder rejects, with the reason:
   untraceable with its reason, for example values chosen by `{2$$__name__}` option syntax or
   a span cut by a comment line), even when its other occurrences are located: guiding only
   those would silently weight part of the reference. This applies to `occurrences = first`
-  too, because the record cannot order an untraceable occurrence against the located ones.
+  too, because the record cannot order an untraceable occurrence against the located ones;
+- with inline weights enabled, any untraceable expansion in the record, even from a
+  different wildcard: unknown output boundaries cannot be protected from the inline
+  grammar. Plain semantic encoding with inline weights disabled remains available.
 
 Because the record is an output of the same node execution as the text, it follows that
 execution through queues, seeds and caching: a cached processor returns its cached record
@@ -176,6 +179,14 @@ the same expansion and the same target rows. Editing `populated_text`, or switch
 another stored text, invalidates the record: the processor drops it, and wildcard targets
 fail with "has no expansion" instead of selecting stale spans. In `populate` mode the stored
 record is never submitted; the new expansion produces a new record.
+
+Live population feedback is sent only to the submitting client and accepted only by the
+originating node in the active graph for its latest submission. The populated text and
+record are applied together. Feedback for an inactive/replaced graph, superseded request,
+or changed template, populated text or mode is ignored; the queued prompt and the saved
+workflow in its image metadata retain the original pair. API-only submissions without a
+frontend receipt do not update a live widget. The receipt is transient and stripped from
+the prompt before execution, so it does not affect caching.
 
 Running `populate` mode again with the same seed is not a replay: it expands the template
 against the current wildcard files and template, which may have changed.

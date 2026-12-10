@@ -152,8 +152,11 @@ prompt-manager node can feed the `text` input directly.
 wildcard processor wrote in its place. Connect the processor's `wildcard_provenance` output
 to the encoder's `wildcard_provenance` input, next to its processed text. With the record
 connected, the expansion's own characters are data: a `(`, `)` or `:` inside an expanded
-value is literal text, never annotation syntax. Without it, such characters are parsed as
-syntax and usually rejected. See
+value is literal text, never annotation syntax. If the record contains any untraceable
+expansion (unknown output boundaries), inline parsing is rejected even if that wildcard is
+not a target: its output cannot be distinguished safely from annotation syntax. Use traceable
+wildcard syntax or Semantic Text Encode with inline weights disabled. Without a record,
+characters are parsed as syntax and may be rejected. See
 [Wildcard targets](krea2-semantic-guidance.md#wildcard-targets).
 
 ## Groups, gains and precedence
