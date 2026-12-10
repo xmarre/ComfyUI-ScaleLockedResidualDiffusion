@@ -90,7 +90,9 @@ class Krea2ASAGSettings:
                                "cost grows with the square of the image size) uses Comfy Kitchen INT8 attention "
                                "with log-sum-exp output; text-key partitions stay exact. Needs a Comfy Kitchen "
                                "build with int8_attention(return_lse=True) on a CUDA GPU, qualified at first use; "
-                               "quantization error, not bitwise equal to partitioned."}),
+                               "quantization error, not bitwise equal to partitioned. partitioned_spark (experimental): "
+                               "with a Spark-Attn selector and a compatible Comfy Kitchen CUDA build, use grouped "
+                               "Spark for eligible image-key partitions; otherwise use partitioned_int8."}),
                 "projection_enabled": ("BOOLEAN", {"default": False,
                     "tooltip": "Split the correction into components parallel and orthogonal to the native "
                                "attention vector of each token before the bound."}),

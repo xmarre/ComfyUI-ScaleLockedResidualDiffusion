@@ -300,7 +300,10 @@ competition, or any ASAG operator, to be active.
 ## Execution, cost and failure modes
 
 Token guidance needs partition statistics of the text keys. It runs in `execution`
-`partitioned` or `partitioned_int8`. `auto` resolves to `partitioned` when token guidance is
+`partitioned`, `partitioned_int8` or experimental `partitioned_spark`. Spark only
+approximates the independently evaluated image-key partition, and the token
+partitions continue to use the exact text kernel.
+`auto` resolves to `partitioned` when token guidance is
 active. `backend` and `backend_key_bias` are rejected when the configuration is built.
 
 For each guided block and group, one extra partition attention runs: image queries over the
