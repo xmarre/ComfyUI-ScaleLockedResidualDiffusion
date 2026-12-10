@@ -65,19 +65,65 @@ class Krea2SemanticTextEncode:
                            "each annotation to its own tokens (see Krea 2 Weighted Prompt Encode). Literal "
                            "parentheses must then be written \\( and \\). Off: the text is encoded as written."}),
             "wildcard_provenance": (WILDCARD_PROVENANCE_TYPE, {"forceInput": True, "tooltip": _PROVENANCE_TOOLTIP}),
-        }}
+        }, "hidden": _GRAPH_HIDDEN}
 
     def encode(self, clip, text, targets, case_sensitive, whole_word, occurrences, counterfactual, replacement,
-               counterfactual_groups="", inline_weights=False, wildcard_provenance=None):
+               counterfactual_groups="", inline_weights=False, wildcard_provenance=None, prompt=None,
+               unique_id=None):
         return encode_semantic(clip, text, targets, case_sensitive=case_sensitive, whole_word=whole_word,
                                occurrences=occurrences, counterfactual=counterfactual, replacement=replacement,
                                counterfactual_groups=counterfactual_groups, inline_weights=inline_weights,
-                               wildcard_provenance=wildcard_provenance, label="Krea 2 Semantic Text Encode")[:3]
+                               wildcard_provenance=wildcard_provenance, label="Krea 2 Semantic Text Encode",
+                               graph=(prompt, unique_id))[:3]
+
+
+# The executed workflow graph and this node's id: the producer binding of a wildcard expansion record.
+_GRAPH_HIDDEN = {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"}
+
+
+def wildcard_producer(graph, label: str):
+    """``(node id, class type)`` of the node whose outputs feed both ``text`` and ``wildcard_provenance``.
+
+    ``graph = (prompt, unique_id)``: ComfyUI's executed prompt (after queue-time handlers) and this
+    node's id. A record and a text are bound only when both inputs are links from the same node: one
+    execution of that node produced both. Text from another node (a second processor whose output is
+    identical, a literal widget, a pass-through node) is rejected, because an identical text does not
+    identify the expansion that produced it. Returns () when the graph is unavailable (a programmatic
+    call, or a node created by graph expansion that is not in the submitted prompt); the record is then
+    verified against the text only.
+    """
+    prompt, unique_id = graph if graph else (None, None)
+    if not isinstance(prompt, dict) or unique_id is None:
+        return ()
+    node = prompt.get(str(unique_id))
+    if not isinstance(node, dict):
+        return ()
+    inputs = node.get("inputs", {})
+    source, text = inputs.get("wildcard_provenance"), inputs.get("text")
+    if not _is_link(source):
+        return ()
+    if not _is_link(text):
+        raise ValueError(f"{label}: wildcard_provenance is connected but text is not linked; connect the processed "
+                         "text output of the same wildcard processor to text")
+    if str(text[0]) != str(source[0]):
+        names = {n: prompt.get(str(n), {}).get("class_type", "?") for n in (text[0], source[0])}
+        raise ValueError(
+            f"{label}: text comes from node {text[0]} ({names[text[0]]}) but wildcard_provenance from node "
+            f"{source[0]} ({names[source[0]]}); a record describes only the text of its own processor execution "
+            "(identical text from another node does not identify the same expansion). Connect both outputs of the "
+            "same wildcard processor directly, without intermediate nodes")
+    return (str(source[0]), str(prompt.get(str(source[0]), {}).get("class_type", "")))
+
+
+def _is_link(value) -> bool:
+    return isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], (str, int)) \
+        and isinstance(value[1], int)
 
 
 def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=True, occurrences="all",
                     counterfactual="none", replacement="", counterfactual_groups="", inline_weights=False,
-                    label="Krea 2 Semantic Text Encode", neutral_metadata=False, wildcard_provenance=None):
+                    label="Krea 2 Semantic Text Encode", neutral_metadata=False, wildcard_provenance=None,
+                    graph=None):
     """``(conditioning, counterfactual or None, targets_json, clean prompt)`` of one prompt.
 
     The single implementation behind both encode nodes. With ``inline_weights`` the inline annotations
@@ -88,7 +134,9 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
     metadata (the weighted encoder's marker of an intentionally unweighted prompt).
 
     ``wildcard_provenance`` is the expansion record of the wildcard processor that produced ``text``;
-    it is verified against ``text`` (as received) and resolves wildcard target references.
+    it is verified against ``text`` (as received) and resolves wildcard target references. ``graph``
+    (``(prompt, unique_id)`` from the node's hidden inputs) binds the record to its producer node
+    (``wildcard_producer``).
     """
     if clip is None:
         raise RuntimeError(f"{label}: the CLIP input is invalid (no text encoder loaded)")
@@ -98,7 +146,11 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
     try:
         groups = semantic.parse_targets(targets)
         if wildcard_provenance is not None:
-            wildcards = semantic.parse_wildcard_provenance(wildcard_provenance, text)
+            producer = wildcard_producer(graph, label)
+            wildcards = replace(semantic.parse_wildcard_provenance(wildcard_provenance, text), producer=producer)
+            if not producer:
+                logger.info("%s: the wildcard record's producer node could not be identified in the executed "
+                            "graph; it is verified against the text only", label)
         if inline_weights or wildcards is not None:
             inline, mapping = semantic.wildcard_mapping(text, wildcards, inline_weights,
                                                         reserved=[g.name for g in groups])
@@ -515,13 +567,14 @@ class Krea2WeightedPromptEncode:
                            "prompt (every whole-word occurrence; a wildcard reference selects its expansions); "
                            "they must not share tokens with annotations."}),
             "wildcard_provenance": (WILDCARD_PROVENANCE_TYPE, {"forceInput": True, "tooltip": _PROVENANCE_TOOLTIP}),
-        }}
+        }, "hidden": _GRAPH_HIDDEN}
 
-    def encode(self, clip, text, targets="", wildcard_provenance=None):
+    def encode(self, clip, text, targets="", wildcard_provenance=None, prompt=None, unique_id=None):
         conditioning, _, report, clean = encode_semantic(clip, text, targets, inline_weights=True,
                                                          label="Krea 2 Weighted Prompt Encode",
                                                          neutral_metadata=True,
-                                                         wildcard_provenance=wildcard_provenance)
+                                                         wildcard_provenance=wildcard_provenance,
+                                                         graph=(prompt, unique_id))
         return (conditioning, clean, report)
 
 

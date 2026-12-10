@@ -357,3 +357,52 @@ def test_impact_inline_weight_on_reference(impact):
         assert meta.prompt[start:end] == expansion.strip()
         assert meta.group("action").occurrences[0].wildcard[0] == "__positions__"
         assert meta.group("shoes").gain == 0.5
+
+
+# ---------------------------------------------------------------------------
+# Partially untraceable references and expansion data in annotation syntax
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("occurrences", ["all", "first"])
+def test_reference_with_traceable_and_untraceable_occurrences_is_rejected(occurrences):
+    # "{2$$__colors__} boots, __colors__ jacket": the option-selected values have no span, the plain
+    # reference does. Guiding only the traceable one would be partial ("all") or of unknown order ("first").
+    text = "black white boots, red jacket"
+    rec = record(text, [("__colors__", *span(text, "red"), None)],
+                 untraceable=[("__colors__", "selected by option syntax")])
+    with pytest.raises(sem.SemanticUnsupported, match="1 of its 2 expansion"):
+        encode(text, "color: __colors__", rec, occurrences=occurrences)
+    # Another wildcard's untraceable occurrence does not affect this target.
+    other = record(text, [("__colors__", *span(text, "red"), None)],
+                   untraceable=[("__gestures__", "selected by option syntax")])
+    assert spans_of(encode(text, "color: __colors__", other, occurrences=occurrences), "color") == [span(text, "red")]
+
+
+@pytest.mark.parametrize("template_text, expansion", [
+    ("(portrait:2)", "2"),                    # value from an expansion: (portrait:__number__)
+    ("(portrait:+1)", "+1"),
+    ("(portrait:2@face)", "face"),            # @name from an expansion: (portrait:2@__group__)
+    ("(portrait:2@face)", "2@face"),
+])
+def test_expansion_never_supplies_an_annotation_value_or_name(template_text, expansion):
+    start = template_text.rindex(expansion)
+    rec = record(template_text, [("__w__", start, start + len(expansion), None)])
+    with pytest.raises(sem.SemanticUnsupported, match="comes from a wildcard expansion"):
+        encode(template_text, "", rec, inline=True)
+    # The same text written literally is an annotation.
+    assert encode(template_text, "", None, inline=True).groups
+
+
+def test_expansion_inside_the_phrase_before_a_literal_value_is_accepted():
+    text = "(red: hair:2)"
+    rec = record(text, [("__hair__", 1, 10, None)])                # "red: hair" (its ':' is data)
+    meta = encode(text, "", rec, inline=True)
+    assert meta.prompt == "red: hair" and meta.groups[0].gain == 2.0
+
+
+def test_impact_partially_untraceable_reference_is_rejected(impact):
+    for seed in range(10):
+        text, rec = impact.process_with_provenance("{2$$__colors__} boots, __colors__ jacket", seed)
+        data = json.loads(rec)
+        assert [e["token"] for e in data["expansions"]] == ["__colors__"] and len(data["untraceable"]) == 1
+        with pytest.raises(sem.SemanticUnsupported, match="1 of its 2 expansion"):
+            encode(text, "color: __colors__", rec)

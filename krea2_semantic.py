@@ -318,7 +318,7 @@ def parse_inline(text: str, reserved=(), protected=()) -> InlinePrompt:
             char, escaped, i = c, True, i + 1
             if body is not None:
                 pending.append((i - 1, len(body)))
-                body.append((char, escaped))
+                body.append((char, escaped, True))
             else:
                 boundary[i - 1] = len(clean)
                 clean.append(char)
@@ -337,8 +337,14 @@ def parse_inline(text: str, reserved=(), protected=()) -> InlinePrompt:
                 raise SemanticUnsupported(f"unbalanced ')' at character {i}; write a literal parenthesis as \\)")
             source = text[opened:i + 1]
             # The value follows the last unescaped ':'.
-            split = max((k for k, (ch, esc) in enumerate(body) if ch == ":" and not esc), default=None)
-            tail = "".join(ch for ch, _ in body[split + 1:]) if split is not None else ""
+            split = max((k for k, (ch, esc, _) in enumerate(body) if ch == ":" and not esc), default=None)
+            tail = "".join(ch for ch, _, _ in body[split + 1:]) if split is not None else ""
+            if split is not None and any(data_char for _, _, data_char in body[split + 1:]):
+                # Expansion content is data: it never supplies an annotation's value or group name.
+                raise SemanticUnsupported(
+                    f"inline weight {text[opened:i + 1]!r}: its value or group name comes from a wildcard "
+                    "expansion; write the value and @name literally in the template (expansion text is data, "
+                    "never weighting syntax)")
             value_text, at, name = tail.partition("@")
             value_text = value_text.strip()
             signed = bool(_STRENGTH.match(value_text))
@@ -355,7 +361,7 @@ def parse_inline(text: str, reserved=(), protected=()) -> InlinePrompt:
                     gain = check_gain(float(value_text), "gain")
             except SemanticUnsupported as exc:
                 raise SemanticUnsupported(f"inline weight {source!r}: {exc}") from None
-            phrase_text = "".join(ch for ch, _ in body[:split])
+            phrase_text = "".join(ch for ch, _, _ in body[:split])
             stripped = phrase_text.strip()
             if not stripped:
                 raise SemanticUnsupported(f"inline weight {source!r} has an empty phrase")
@@ -380,7 +386,7 @@ def parse_inline(text: str, reserved=(), protected=()) -> InlinePrompt:
             mid_escape.add(first + 1)
         if body is not None:
             pending.append((first, len(body)))
-            body.append((char, escaped))
+            body.append((char, escaped, False))
         else:
             boundary[first] = len(clean)
             clean.append(char)
@@ -460,14 +466,20 @@ class WildcardProvenance:
     provider: str
     expansions: tuple     # Expansion, by start
     untraceable: tuple    # (key, token, reason)
+    # The workflow node that produced both the text and the record, when the consumer verified that
+    # binding in the executed graph: (node id, class type); () when not verified.
+    producer: tuple = ()
 
     def of(self, key: str) -> tuple:
         return tuple(e for e in self.expansions if e.key == key)
 
     def describe(self) -> dict:
-        return {"record_sha256": self.sha256, "text_sha256": self.text_sha256, "provider": self.provider,
-                "expansions": [e.describe() for e in self.expansions],
-                "untraceable": [{"token": t, "reason": r} for _, t, r in self.untraceable]}
+        out = {"record_sha256": self.sha256, "text_sha256": self.text_sha256, "provider": self.provider,
+               "expansions": [e.describe() for e in self.expansions],
+               "untraceable": [{"token": t, "reason": r} for _, t, r in self.untraceable]}
+        out["producer"] = ({"node": self.producer[0], "class_type": self.producer[1]} if self.producer
+                           else "unverified")
+        return out
 
 
 def parse_wildcard_provenance(record, text: str) -> WildcardProvenance:
@@ -571,12 +583,16 @@ def _expansion_spans(user: str, provenance: WildcardProvenance, mapping, group, 
                      occurrences: str) -> list:
     """(label, start, end, expansion) of the selected expansions of ``__key__`` in tokenized-text coordinates."""
     found = provenance.of(key)
+    # Any untraceable occurrence of the reference rejects the target, whether or not other occurrences
+    # are traceable: an untraceable occurrence has no span, so neither "all" (it would be left
+    # unguided) nor "first" (its position among the occurrences is unknown) can be honored.
+    lost = [r for k, _, r in provenance.untraceable if k == key]
+    if lost:
+        raise SemanticUnsupported(
+            f"wildcard target {phrase} (group {group!r}): {len(lost)} of its {len(lost) + len(found)} expansion(s) "
+            f"cannot be located in the processed prompt ({lost[0]}); guiding only the others would be partial. "
+            "Move the reference out of the enclosing syntax")
     if not found:
-        lost = [r for k, _, r in provenance.untraceable if k == key]
-        if lost:
-            raise SemanticUnsupported(
-                f"wildcard target {phrase} (group {group!r}): its expansion cannot be located in the processed "
-                f"prompt ({lost[0]}); move the reference out of the enclosing syntax")
         raise SemanticUnsupported(
             f"wildcard target {phrase} (group {group!r}) has no expansion in the processed prompt: the template "
             "does not reference it, or the processor received text that was already expanded (for example Impact "
