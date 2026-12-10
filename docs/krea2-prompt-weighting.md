@@ -733,6 +733,35 @@ When the stack includes ModeExplorer feature guidance or ReDiverse, separate:
 Early clean-latent previews are predictions of the clean image, not the sampling state, and
 are not evidence on their own.
 
+### Extended range, routes, signed coefficients and wildcard targets
+
+Run in this order; each step's result decides whether the next is meaningful.
+
+1. **Route numerics on the GPU** (planner only, one prompt, 4 seeds). With gains inside
+   `[0.5, 4]`, compare `selective_route = auto` against `logsumexp`: the planner outputs must
+   agree to kernel rounding (the operators are identical in exact arithmetic). Report the
+   maximum and mean absolute latent difference per seed and the `token_rewrite_blocks` /
+   `token_logsumexp_blocks` counters, which must show the intended route.
+2. **Route cost** at the production planner and one refinement resolution, for the same
+   configuration: wall time per pass and peak VRAM, `auto` (rewrite) versus `logsumexp`, with
+   1, 3 and 8 active groups. The complement launch replaces the full text launch, so a
+   difference beyond noise points at the recombination arithmetic or the complement gather.
+3. **Strength sweep** per single-concept panel class (above): strengths `-8, -4, -2, -1, 0,
+   +1, +2, +4` on one group, 8 paired seeds. Record per seed whether the concept is present,
+   and the subject measurements. Expected shape: monotone presence with strength, with
+   saturation; a non-monotone step or a collapse of unrelated content marks the usable range.
+   Compare `-1`/`+1` with gains `0.5`/`2` from the earlier protocol: identical configurations,
+   identical images.
+4. **Signed residual coefficients** (`independent_residual`, `budget = independent`):
+   coefficients `-1, -0.5, 0, 0.5, 1` on one group against the selective strengths of step 3
+   with matched effect size. Report whether a negative coefficient removes the concept more
+   locally than a negative strength (fewer changes outside the subject region).
+5. **Wildcard targets.** One template with two wildcards and a literal copy of a possible
+   value elsewhere in the prompt; 16 queue items in `populate` mode. For each item, check in
+   `targets_json` that the selected rows are the expansion's rows (not the literal copy), then
+   weight the wildcard group at strength `+2` and `-2`. Replay one item from its saved
+   workflow: the record must be identical and the image bitwise equal.
+
 ## Adaptive guidance: assessment
 
 An automatic controller that chooses gains per concept would need a signal that predicts
