@@ -22,6 +22,7 @@ hidden record is the record the processor outputs at execution.
 import argparse
 import ast
 import copy
+import hashlib
 import importlib.util
 import json
 import logging
@@ -526,6 +527,122 @@ def save_and_replay(queue):
     return {"annotations": [g["name"] for g in report["groups"]]}
 
 
+def routed_execution(queue):
+    """Native core string routing, selected branches and deterministic additions."""
+    wf = Workflow()
+    wf.node("clip", "TestKrea2Clip", {})
+    graph(wf, "60", "portrait, __bench__", 2, "pose: __bench__", tag="route")
+    # Same final text, different wildcard origin.
+    wf.processor("61", "portrait, sitting sideways on a wooden bench", 2)
+    wf.node("62", "PrimitiveStringMultiline", {"value": ["60", 0]})
+    wf.node("63", "PrimitiveBoolean", {"value": False})
+    wf.node("64", "ComfySwitchNode", {"switch": ["63", 0], "on_false": ["62", 0],
+                                     "on_true": ["61", 0]})
+    wf.node("65", "PreviewAny", {"source": ["64", 0]})
+    wf.node("66", "StringConcatenate", {"string_a": ["65", 0], "string_b": "", "delimiter": ", "})
+    wf.node("67", "PrimitiveBoolean", {"value": True})
+    wf.node("68", "ComfySwitchNode", {"switch": ["67", 0], "on_false": ["65", 0],
+                                     "on_true": ["66", 0]})
+    wf.nodes["e60"]["widgets"]["text"] = ["68", 0]
+    first = queue.run(wf)
+    assert first.success, first.errors
+    original = processor_capture(first, "route")
+    report = targets_capture(first, "route")
+    assert report["prompt"] == original["text"] + ", "
+    assert group_phrases(report, "pose") == ["sitting sideways on a wooden bench"]
+    provenance = report["wildcard_provenance"]
+    assert provenance["producer"] == {"node": "60", "class_type": PROCESSOR}
+    assert provenance["text_sha256"] == json.loads(original["record"])["text_sha256"]
+    assert provenance["routed_text_sha256"] == hashlib.sha256(report["prompt"].encode()).hexdigest()
+    assert provenance["routed_offset"] == 0
+    cached = queue.run(wf)
+    assert cached.success and "e60" in cached.cached, (cached.errors, cached.cached)
+
+    # Disable concatenation; preview and primitive are identity routes.
+    wf.nodes["67"]["widgets"]["value"] = False
+    bypass = queue.run(wf)
+    assert bypass.success, bypass.errors
+    assert targets_capture(bypass, "route")["prompt"] == original["text"]
+    assert "routed_text_sha256" not in targets_capture(bypass, "route")["wildcard_provenance"]
+
+    # An inactive producer cannot supply provenance to the selected foreign
+    # branch even when both branches produce identical bytes.
+    wf.nodes["63"]["widgets"]["value"] = True
+    assert "cannot prove the same producer execution" in error_text(queue.run(wf))
+    wf.nodes["63"]["widgets"]["value"] = False
+    wf.nodes["67"]["widgets"]["value"] = True
+
+    # Prefix via a linked primitive; a repeated literal phrase must not become
+    # part of the wildcard target. Actual source span is shifted.
+    prefix = "sitting sideways on a wooden bench; "
+    wf.node("69", "PrimitiveString", {"value": prefix})
+    wf.nodes["66"]["widgets"].update(string_a=["69", 0], string_b=["65", 0], delimiter="")
+    prefixed = queue.run(wf)
+    assert prefixed.success, prefixed.errors
+    report = targets_capture(prefixed, "route")
+    assert report["prompt"] == prefix + original["text"]
+    record = report["wildcard_provenance"]
+    assert record["routed_offset"] == len(prefix)
+    assert record["expansions"][0]["start"] == len(prefix) + json.loads(original["record"])["expansions"][0]["start"]
+    assert group_phrases(report, "pose") == ["sitting sideways on a wooden bench"]
+
+    # The weighted encoder also resolves its source through the route.
+    wf.nodes["66"]["widgets"].update(string_a="(soft light:2@light), ", string_b=["65", 0], delimiter="")
+    wf.node("e70", WEIGHTED, {"clip": ["clip", 0], "text": ["68", 0],
+                              "wildcard_provenance": ["60", 1], "targets": "pose: __bench__"})
+    wf.node("t70", "CaptureTargets", {"tag": "weighted", "report": ["e70", 2]})
+    weighted = queue.run(wf)
+    assert weighted.success, weighted.errors
+    w = targets_capture(weighted, "weighted")
+    assert group_phrases(w, "light") == ["soft light"]
+    assert group_phrases(w, "pose") == ["sitting sideways on a wooden bench"]
+
+    # Unknown transformations must fail even when their output equals the
+    # original string byte-for-byte.
+    wf.node("71", "StringSubstring", {"string": ["65", 0], "start": 0, "end": len(original["text"])})
+    wf.nodes["e60"]["widgets"]["text"] = ["71", 0]
+    assert "unsupported or foreign node 71" in error_text(queue.run(wf))
+    return {"routed": True, "cached": True, "foreign_rejected": True, "prefix": True, "weighted": True}
+
+
+def route_rules(package_name, wildcards):
+    """Graph proof and exact affix/record validation without any encoder calls."""
+    module = sys.modules[package_name + ".semantic_nodes"]
+    def node(kind, **inputs):
+        return {"class_type": kind, "inputs": inputs}
+    prompt = {"1": node(PROCESSOR), "2": node("StringConcatenate", string_a="prefix: ",
+                                              string_b=["1", 0], delimiter=""),
+              "3": node(SEMANTIC, text=["2", 0], wildcard_provenance=["1", 1])}
+    text, record = wildcards.process_with_provenance("__bench__", 1)
+    actual = "prefix: " + text
+    proof = module.routed_wildcard_provenance(record, actual, (prompt, "3"), "E")
+    assert proof.routed_offset == len("prefix: ")
+    assert proof.expansions[0].start == len("prefix: ")
+
+    def rejects(fn, message):
+        try:
+            fn()
+        except (ValueError, module.semantic.SemanticUnsupported) as exc:
+            assert message in str(exc), exc
+        else:
+            raise AssertionError(message)
+
+    rejects(lambda: module.routed_wildcard_provenance(record, "bad: " + text, (prompt, "3"), "E"),
+            "routing additions")
+    rejects(lambda: module.routed_wildcard_provenance(record, actual + "x", (prompt, "3"), "E"),
+            "describes another text")
+    prompt["2"] = node("StringConcatenate", string_a=["1", 0], string_b=["1", 0], delimiter="")
+    rejects(lambda: module.wildcard_route((prompt, "3"), "E"), "exactly once")
+    prompt["2"] = node("ComfySwitchNode", switch=["4", 0], on_false=["1", 0], on_true=["1", 0])
+    prompt["4"] = node("UnknownBoolean")
+    rejects(lambda: module.wildcard_route((prompt, "3"), "E"), "unsupported or foreign node 4")
+    prompt["2"] = node("PrimitiveStringMultiline", value=["2", 0])
+    rejects(lambda: module.wildcard_route((prompt, "3"), "E"), "cyclic")
+    prompt["2"] = node("PreviewAny", source=["1", 1])
+    rejects(lambda: module.wildcard_route((prompt, "3"), "E"), "incorrect wildcard processor output slots")
+    return {"route_rules": 6}
+
+
 def producer_rules(package_name):
     """wildcard_producer on prompts it cannot bind: unavailable graph, unconnected record, foreign links."""
     producer = sys.modules[package_name + ".semantic_nodes"].wildcard_producer
@@ -571,8 +688,17 @@ def main():
         PROCESSOR: processor, "CaptureProcessor": CaptureProcessor, "CaptureTargets": CaptureTargets,
         "TestKrea2Clip": clip_loader(clip),
         SEMANTIC: package.NODE_CLASS_MAPPINGS[SEMANTIC], WEIGHTED: package.NODE_CLASS_MAPPINGS[WEIGHTED]})
+    from comfy_extras import nodes_logic, nodes_primitive, nodes_preview_any, nodes_string
+    nodes.NODE_CLASS_MAPPINGS.update({
+        "PrimitiveString": nodes_primitive.String, "PrimitiveStringMultiline": nodes_primitive.StringMultiline,
+        "PrimitiveBoolean": nodes_primitive.Boolean, "PreviewAny": nodes_preview_any.PreviewAny,
+        "ComfySwitchNode": nodes_logic.SwitchNode, "StringConcatenate": nodes_string.StringConcatenate,
+        "StringSubstring": nodes_string.StringSubstring,
+    })
     queue = Queue(execution, server)
     summary = {"producer_rules": producer_rules(package_name),
+               "route_rules": route_rules(package_name, wildcards),
+               "routed_execution": routed_execution(queue),
                "two_generations": two_generations(queue, wildcards),
                "identical_text": identical_text(queue),
                "cached": cached_execution(queue),

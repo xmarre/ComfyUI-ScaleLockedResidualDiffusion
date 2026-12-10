@@ -9,6 +9,7 @@ a ``KREA2_ASAG`` configuration. See ``docs/krea2-semantic-guidance.md``.
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 import logging
 
@@ -190,7 +191,7 @@ def routed_wildcard_provenance(record, text, graph, label):
     if prefix or suffix:
         verified = replace(verified, expansions=tuple(
             replace(e, start=e.start + len(prefix), end=e.end + len(prefix)) for e in verified.expansions),
-            routed_text_sha256=semantic.hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            routed_text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
             routed_offset=len(prefix))
     return verified
 
