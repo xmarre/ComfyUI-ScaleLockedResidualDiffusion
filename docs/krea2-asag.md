@@ -828,9 +828,11 @@ ASAG lays out every attention call according to its route:
 - `partitioned_int8`: `partitioned`, except that the image-key partition
   (image queries over image keys) uses Comfy Kitchen INT8 attention with
   log-sum-exp output. Every text-key partition (positive text, references),
-  every reference text row and the positive text rows on square-only routes
-  stay on the exact kernel. Opt-in only: `auto` never selects it, and no
-  preset uses it. See [Quantized image-key partition](#quantized-image-key-partition).
+  and every reference text row use the exact kernel. Opt-in only: `auto` never
+  selects it, and no preset uses it. See [Quantized image-key partition](#quantized-image-key-partition).
+- `partitioned_spark` (experimental): uses grouped Comfy Kitchen Spark for
+  eligible image-key partitions and the qualified `partitioned_int8` kernel
+  otherwise. See [Grouped Spark image-key partition](#grouped-spark-image-key-partition).
 - `auto` (default): keeps the selected routes (`backend`) unless the operator
   needs partition statistics (rebalancing, or non-neutral content/competition
   weights), in which case it uses `partitioned`. When every block's route is
@@ -855,6 +857,43 @@ establishes the tested conventions, not speed or memory behavior at production
 sequence lengths. When no kernel qualifies, `partitioned`, rebalancing and the
 decomposition fail at the first guided evaluation with the reasons; `auto`
 without such needs falls back to `backend`.
+
+### Grouped Spark image-key partition
+
+Select Spark in Model Sparse Attention (core or standalone), then select
+`partitioned_spark` in the ASAG settings. This requires a Comfy Kitchen build
+with `spark_attention_with_lse` and the qualified INT8 fallback. For guided
+image-key partitions, the selector's minimum length applies to the actual,
+unpadded image-token count. Its inclusive sigma window, dense block exclusions
+and keep ratio apply per evaluation. Unguided attention uses the installed
+selector with its normal policy. `partitioned_int8` keeps its image-key
+kernel when Spark is selected.
+
+Comfy Kitchen evaluates selected blocks and represents each remaining block
+with a weighted key/value and logit bias. The grouped kernel returns the
+image output and the matching normalizer. For each query, if `c` is the
+kernel's current base-2 exponent origin, `l` its 255-scaled probability sum,
+and `q_hat` the dequantized query, the returned natural-log normalizer is
+`(c + log2(l / 255)) * ln(2) + scale * dot(q_hat, key_center)`.
+This restores the score origin before mixing the image result with exact
+text partitions. Both positive and reference mixtures reuse the same
+image-query/image-key output and normalizer. Token groups remain exact text
+partitions, and `preserve_text_mass` preserves mass relative to this
+approximate image distribution. Its agreement with the dense distribution
+and matched-seed image quality need separate measurement. Routing over
+query-block × key-block scores still costs quadratic work in the number of
+blocks. The current grouping planner may synchronize in CUDA eigensolvers.
+
+For partitioned execution under a Spark override, positive text queries use
+one rectangular dense call. A verified inherited dense selector is used
+where compatible. When reference text streams are active, the exact kernel
+keeps both streams in the same precision class. Reference text rows and
+image queries against reference text keys continue to use exact partitions.
+Check `spark_partition_calls`, `quantized_partition_calls`,
+`spark_partition_fallbacks` and `positive_text_backends` in the sampling
+log or pass provenance. These distinguish a Spark launch from a selected
+override and record the reason for dense guided execution. CUDA launch
+errors propagate normally.
 
 ### Quantized image-key partition
 
@@ -1058,7 +1097,7 @@ blocks `all`.
 | `correction_limit` | 1.0 | 0.01–10 | Maximum correction-to-baseline norm ratio (`correction_*`). |
 | `nag_tau`, `nag_alpha` | 2.5, 0.25 | 1–10, 0–1 | Only for `legacy_nag`. |
 | `text_attention_gain` | 1.0 | 0.05–20 | Odds multiplier `g` for text keys. |
-| `execution` | auto | auto, backend, partitioned, backend_key_bias, partitioned_int8 | See [Execution](#execution-and-backends). |
+| `execution` | auto | auto, backend, partitioned, backend_key_bias, partitioned_int8, partitioned_spark | See [Execution](#execution-and-backends). |
 | `projection_enabled` | false | | Enables the projection (all retentions 1: no effect). |
 | `orthogonal_retention`, `parallel_retention` | 1.0 | 0–4 | Projection weights. |
 | `expansive_retention`, `contractive_retention` | 1.0 | 0–4 | Parallel-component weight for `k > 0` / `k < 0`. |

@@ -181,5 +181,8 @@ def test_prompt_weighting_with_spark_attn_and_companions(
         assert trace["feature_reference_dit_calls"] >= 1, trace
     else:
         assert trace["rediverse"]["adapted_evaluations"] == 1, trace
-    assert manifest["stages"][0]["counts"]["token_guided_calls"] > 0
+    counts = manifest["stages"][0]["counts"]
+    assert counts["token_guided_calls"] > 0
+    assert counts["spark_partition_calls"] == 0
+    assert counts["positive_text_backends"]["pytorch_flash_cpu"] >= counts["token_guided_calls"]
     assert spark_model.model_options["transformer_options"]["optimized_attention_override"] is override

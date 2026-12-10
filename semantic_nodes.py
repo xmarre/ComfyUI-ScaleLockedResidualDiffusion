@@ -253,7 +253,7 @@ class Krea2TokenGuidance:
                 "diagnostics": ("BOOLEAN", {"default": False,
                     "tooltip": "Per-(evaluation, block) target masses and residual magnitudes, read once after "
                                "each pass (one transfer per entry)."}),
-                "execution": (["partitioned_int8", "partitioned", "auto"], {"default": "partitioned_int8",
+                "execution": (["partitioned_int8", "partitioned", "auto", "partitioned_spark"], {"default": "partitioned_int8",
                     "tooltip": "Used only without an asag input (token guidance alone). With an asag input the "
                                "ASAG configuration's execution applies."}),
                 "projection": ("BOOLEAN", {"default": False,

@@ -106,3 +106,41 @@ def test_asag_route_capabilities(provider, monkeypatch):
     assert route.kind == "spark_attn"
     assert route.sparse and route.order_sensitive
     assert not route.rectangular and not route.key_bias and not route.exact_dense
+
+
+def test_spark_partition_policy_uses_image_tokens_and_excludes_dense_blocks(provider, monkeypatch):
+    from types import SimpleNamespace
+    import torch
+
+    spec = importlib.util.spec_from_file_location("slrd_spark_policy_test", Path(__file__).resolve().parents[1] / "krea2_nag.py")
+    nag = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, nag)
+    spec.loader.exec_module(nag)
+    calls = []
+
+    def sparse(q, k, v, *, topk_ratio, scale):
+        calls.append((q.shape, k.shape, v.shape, topk_ratio, scale))
+        return q, q.new_zeros(q.transpose(1, 2).shape[:-1], dtype=torch.float32)
+
+    monkeypatch.setitem(sys.modules, "comfy_kitchen", SimpleNamespace(
+        spark_attention_with_lse=sparse, spark_attention_lse_is_available=lambda dev, width: width == 128))
+    patch = provider.SparseAttnPatch()
+    patch.min_tokens, patch.topk_ratio, patch.sigma_start, patch.sigma_end = 12288, 0.2, 0.8, 0.2
+    patch.dense_reason = lambda options, size, i: "dense-block exclusion" if i == 1 else None
+    options = {"sigmas": torch.tensor([0.5])}
+    provider.install_override(patch, options)
+    override = options["optimized_attention_override"]
+    blocks = [SimpleNamespace(attn=SimpleNamespace(headdim=width)) for width in (128, 128, 96)]
+    device = torch.device("cuda")
+    assert nag._spark_partitions(options, override, 7744, device, torch.float16, blocks)[0] is None
+    for tokens in (24025, 73984):
+        kernel, reasons = nag._spark_partitions(options, override, tokens, device, torch.float16)
+        assert reasons == (None, "dense-block exclusion", "Spark LSE kernel unavailable for head width")
+        q = torch.zeros(1, 2, 64, 128, dtype=torch.float16)
+        out, lse = nag.ops.attention_lse(kernel, q, q, q, 0.07)
+        torch.testing.assert_close(out, q)
+        assert lse.shape == (1, 2, 64)
+    assert calls == [(torch.Size((1, 64, 2, 128)),) * 3 + (0.2, 0.07)] * 2
+    outside = dict(options, sigmas=torch.tensor([0.95]))
+    assert nag._spark_partitions(outside, override, 24025, device, torch.float16)[1] == (
+        "outside Spark sigma window",) * len(blocks)
