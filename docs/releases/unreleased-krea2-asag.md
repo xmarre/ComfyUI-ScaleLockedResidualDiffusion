@@ -155,3 +155,12 @@ zero negative reproduces NAG bit for bit.
   reference and no rebalancing or decomposition.
 
 See [Krea 2 ASAG](../krea2-asag.md).
+
+### Experimental Spark image-key partitions
+
+`partitioned_spark` uses grouped Spark image attention with a composable
+normalizer on eligible guided blocks. The qualified dense INT8 path is used
+outside Spark's image-token threshold, sigma window or kernel eligibility.
+The stage log and run provenance report actual image partition calls and
+fallback reasons. Positive text queries under a Spark override use one
+rectangular dense call. Text and reference key partitions remain exact.

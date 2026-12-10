@@ -70,7 +70,8 @@ REFERENCE_MODES = ("zero_conditioning", "image_only", "provided_conditioning")
 # partitioned_int8: partitioned execution whose image-key partition (the only
 # partition quadratic in image tokens) uses Comfy Kitchen INT8 attention with
 # log-sum-exp output; every text-key partition stays on the exact kernel.
-EXECUTIONS = ("auto", "backend", "partitioned", "backend_key_bias", "partitioned_int8")
+PARTITION_EXECUTIONS = ("partitioned", "partitioned_int8", "partitioned_spark")
+EXECUTIONS = ("auto", "backend", "partitioned", "backend_key_bias", "partitioned_int8", "partitioned_spark")
 COMPETITION_BASES = ops.COMPETITION_BASES
 CONCEPT_DECOMPOSITIONS = ("inherit", "independent")
 # Execution of positive-anchored competition-only references (no effect on the

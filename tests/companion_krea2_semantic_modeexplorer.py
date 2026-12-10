@@ -69,7 +69,7 @@ def scale_locked(model):
     return mappings, sys.modules[package + ".krea2_nag"], sys.modules[package + ".nodes"], cond, settings
 
 
-def _sample(scale_locked, guided, caplog):
+def _sample(scale_locked, guided, caplog, sampler="er_sde"):
     mappings, nag, nodes_module, cond, settings = scale_locked
     requests, manifests = [], []
     report, provenance = nodes_module._report_krea2_nag, nag.report_generation_provenance
@@ -86,11 +86,19 @@ def _sample(scale_locked, guided, caplog):
     caplog.clear()
     caplog.set_level(logging.INFO)
     negative = [[torch.zeros_like(cond[0][0][:, :3]), {}]]
+    if sampler == "sa_solver_pece":
+        from comfyui_spectrum_krea2.nodes import SpectrumApplyKrea2
+
+        guided, = SpectrumApplyKrea2().apply(
+            guided, enabled=True, preset="turbo", degree=1, warmup=2, tail=1,
+            window=1, bootstrap=True, debug=True, sa_pece_forecast_policy="max_speed")
+    else:
+        guided = spectrum(guided)
     try:
         with torch.inference_mode():
             _, planner, _ = mappings["Krea2TurboFlowAlignedRegenerate"]().sample(
-                spectrum(guided), cond, negative, {"samples": torch.zeros(1, 16, 1, 24, 28)}, 902, .01, 0., 0.,
-                steps=12, sampler_name="er_sde", regeneration_mode="planner_final_upscale_only",
+                guided, cond, negative, {"samples": torch.zeros(1, 16, 1, 24, 28)}, 902, .01, 0., 0.,
+                steps=12, sampler_name=sampler, regeneration_mode="planner_final_upscale_only",
                 latent_upscale_method="interpolate", handoff_diagnostics="off", asag=settings,
                 sa_planner_spectrum_forecasts=True)
     finally:
@@ -181,5 +189,36 @@ def test_prompt_weighting_with_spark_attn_and_companions(
         assert trace["feature_reference_dit_calls"] >= 1, trace
     else:
         assert trace["rediverse"]["adapted_evaluations"] == 1, trace
-    assert manifest["stages"][0]["counts"]["token_guided_calls"] > 0
+    counts = manifest["stages"][0]["counts"]
+    assert counts["token_guided_calls"] > 0
+    assert counts["spark_partition_calls"] == 0
+    assert counts["positive_text_backends"]["pytorch_flash_cpu"] >= counts["token_guided_calls"]
     assert spark_model.model_options["transformer_options"]["optimized_attention_override"] is override
+
+
+
+@pytest.mark.parametrize("sampler", ["er_sde", "sa_solver_pece"])
+def test_spark_partition_mode_native_dense_fallback(caplog, spark_model, scale_locked, monkeypatch, sampler):
+    from dataclasses import replace
+
+    _, nag, _, _, settings = scale_locked
+    token = replace(settings.asag.token_guidance, group_overrides=())
+    settings = replace(settings, asag=replace(settings.asag, execution="partitioned_spark", token_guidance=token))
+    # CPU can exercise the routing and forecast ownership, but it has no
+    # qualified INT8 fallback. Keep the native exact kernel's tensor contract.
+    monkeypatch.setattr(nag.ops, "int8_lse_kernel",
+                        lambda device, dtype, width, text_kernel: (
+                            nag.ops.LSEKernel("cpu_int8_stand_in", text_kernel.function), ()))
+    request, manifest, report = _sample((*scale_locked[:-1], settings), spark_model, caplog, sampler)
+    counts = manifest["stages"][0]["counts"]
+    assert counts["quantized_partition_calls"] > 0
+    assert counts["spark_partition_calls"] == counts["spark_runtime_fallbacks"] == 0
+    assert sum(counts["spark_partition_fallbacks"].values()) == counts["quantized_partition_calls"]
+    assert "partitioned_spark" in request.owners[0].stats.executions
+    assert report["fallback"] is None
+    assert report["forecast"] > 0
+    assert report["nag"]["regime_resets"] >= 1  # ASAG switches off while token guidance stays active.
+    if sampler == "sa_solver_pece":
+        assert report["nag"]["nag_pece_solver_skip"] > 0
+    else:
+        assert report["nag"]["nag_forecast"] > 0

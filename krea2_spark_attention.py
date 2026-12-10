@@ -54,6 +54,12 @@ def spark_owner(override, dense_supported):
     return patch
 
 
+def spark_dense_override(override):
+    """Dense callable captured by an already verified Spark override."""
+    module = sparse_provider(override)
+    return _closure(override, module.make_attention_override, ("patch", "previous"))[1]
+
+
 def spark_options_owner(trans, dense_supported):
     override = trans.get("optimized_attention_override")
     owner = spark_owner(override, dense_supported)

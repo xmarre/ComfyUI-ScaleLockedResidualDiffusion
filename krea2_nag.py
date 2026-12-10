@@ -467,6 +467,13 @@ class NAGStats:
     reference_attention_calls: int = 0   # reference contexts evaluated for a correction
     backend_attention_calls: int = 0     # backend dispatches beyond the positive context
     partition_attention_calls: int = 0   # fused log-sum-exp partition kernel calls
+    spark_partition_calls: int = 0
+    spark_partition_expected_calls: int = 0
+    spark_partition_evaluations: int = 0
+    spark_partition_plan: tuple = ()
+    spark_partition_runtime_fallbacks: int = 0
+    spark_partition_fallbacks: dict = field(default_factory=dict)
+    positive_text_backends: dict = field(default_factory=dict)
     quantized_partition_calls: int = 0   # of which INT8 image-key partitions (partitioned_int8)
     # Of reference_attention_calls with a text reference (anchored_fast_path):
     reference_lse_only_calls: int = 0    # image-query reference partitions evaluated as LSE only
@@ -1259,11 +1266,29 @@ class Krea2NAG:
         if not active:
             return False
         if settings.constant_operator:
+            if self.asag is not None and self.plan.token_active:
+                # A constant token operator can keep the evaluation active
+                # outside a partial ASAG window. Track the ASAG arm separately.
+                return ("asag", weight, settings.contains(sigma))
             return True
         token = () if getattr(self, "_token", None) is None else (("token",) + self.token_weights(options, sigma),)
         if self.asag.ramped:
             return ("asag", weight) + self.asag.ramp_multipliers(self.progress(options, sigma)) + token
         return ("asag", weight) + token
+
+    def spark_partition_phase(self, options, image_tokens, device, dtype):
+        """Predict the per-block Spark image-key plan for a partitioned evaluation."""
+        if self.asag is None or self.asag.execution != "partitioned_spark" or not self.plan.changes_image_rows:
+            return None
+        _, reasons = _spark_partitions(options, options.get("optimized_attention_override"),
+                                       image_tokens, device, dtype, self.inner.blocks)
+        return tuple(reason is None for reason in reasons)
+
+    def spark_partition_witness(self):
+        """Host-side, invocation-local evidence read by a verified forecaster."""
+        stats = self.stats
+        return (stats.spark_partition_evaluations, stats.spark_partition_plan,
+                stats.spark_partition_expected_calls, stats.spark_partition_calls)
 
     # -- execution -----------------------------------------------------------
     def _encode(self, key, tensor: torch.Tensor, batch: int, device, dtype, options: dict) -> torch.Tensor:
@@ -1367,6 +1392,9 @@ class Krea2NAG:
                      f" extra_backend_attention_calls={s.backend_attention_calls}"
                      f" partition_attention_calls={s.partition_attention_calls}"
                      f" quantized_partition_calls={s.quantized_partition_calls}"
+                     f" spark_partition_calls={s.spark_partition_calls}"
+                     f" spark_partition_fallbacks={s.spark_partition_fallbacks}"
+                     f" positive_text_backends={s.positive_text_backends}"
                      + (f" reference_lse_only_calls={s.reference_lse_only_calls}"
                         f" reference_full_output_calls={s.reference_full_output_calls}"
                         f" shared_direction_terms={s.shared_direction_terms}"
@@ -1660,6 +1688,12 @@ class _PostInput:
         execution, kernel, image_kernel = _resolve_execution(owner, routes, txt.device, txt.dtype, plan_now)
         lse_only = _resolve_lse_only(owner, execution, kernel, txt.device, txt.dtype)
         stats.note_execution(execution)
+        spark_kernel, spark_ineligible = (None, ())
+        if execution == "partitioned_spark":
+            spark_kernel, spark_ineligible = _spark_partitions(
+                options, previous, img.shape[1], txt.device, txt.dtype, owner.inner.blocks)
+            stats.spark_partition_evaluations += 1
+            stats.spark_partition_plan = tuple(reason is None for reason in spark_ineligible)
         if describe_routes(routes) not in stats.routes:
             stats.routes = stats.routes + (describe_routes(routes),)
         # A reference whose ramp multiplier is 0 at this evaluation contributes nothing in any block:
@@ -1681,6 +1715,7 @@ class _PostInput:
         call = _Call(owner, txt.shape[1], img.shape[1], sum(r[2] for r in rows),
                      streams=tuple(rows), weight=weight, schedule=schedule, execution=execution,
                      kernel=kernel, image_kernel=image_kernel, routes=routes, lse_only_kernel=lse_only,
+                     spark_image_kernel=spark_kernel, spark_ineligible=spark_ineligible,
                      compensation=compensation, ramps=ramps,
                      unmeasured_execution=_unmeasured_execution(owner, routes, execution, plan_now),
                      token_weight=token_weight, token_weights=token_weights)
@@ -1885,10 +1920,10 @@ def _diag_contrast(diag, kind, raw, reference) -> None:
 def _resolve_execution(owner: Krea2NAG, routes, device, dtype, plan=None):
     """(execution, kernel, image_kernel) for an ASAG evaluation.
 
-    execution is 'backend', 'partitioned', 'partitioned_int8' or 'key_bias'.
+    Explicit partition modes return their name; other paths are backend or key_bias.
     ``kernel`` is the exact partition kernel; ``image_kernel`` computes the
     image-key partition (the same exact kernel, or Comfy Kitchen INT8 with
-    LSE for ``partitioned_int8``). ``auto`` keeps the effective routes
+    LSE for ``partitioned_int8`` and the fallback for ``partitioned_spark``). ``auto`` keeps the effective routes
     (backend execution) unless the plan needs partition statistics, or every
     block's route is exact dense PyTorch attention, which partitioned kernels
     reproduce; it never selects the quantized partition. Mixed routes keep
@@ -1919,7 +1954,7 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype, plan=None):
         _log_once(owner, ("auto", label),
                   "Krea 2 ASAG execution=auto keeps the selected attention route (%s): backend execution", label)
         return "backend", None, None
-    quantized = cfg.execution == "partitioned_int8"
+    quantized = cfg.execution in ("partitioned_int8", "partitioned_spark")
     sparse = sorted({r.name for r in routes if r.kind == "sol_krea2"})
     if sparse:
         failures = ("the active attention override (Sol-Krea2) is a sparse approximation without "
@@ -1933,30 +1968,34 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype, plan=None):
         image_kernel, int8_failures = ops.int8_lse_kernel(device, dtype, head_dim, text_kernel=kernel)
         if image_kernel is None:
             raise Krea2NAGUnsupported(
-                "Krea 2 ASAG execution=partitioned_int8 is unavailable on %s %s (%s). It needs a Comfy Kitchen "
+                 "Krea 2 ASAG execution=%s is unavailable on %s %s (%s). It needs a Comfy Kitchen "
                 "build whose int8_attention accepts return_lse=True on a supported CUDA GPU; use "
-                "execution=partitioned for exact partitions" % (device, dtype, "; ".join(int8_failures))
+                "execution=partitioned for exact partitions" % (cfg.execution, device, dtype, "; ".join(int8_failures))
             )
         _log_once(owner, ("partitioned_int8", str(device), str(dtype)),
-                  "Krea 2 ASAG partitioned_int8 execution: image-key partitions use %s on %s %s (qualified "
+                  "Krea 2 ASAG %s execution: dense image-key kernel %s on %s %s (qualified "
                   "against FP64: LSE error <= %g nats, output relative RMS error <= %g); text-key partitions "
-                  "and reference rows use %s", image_kernel.name, device, dtype, ops.INT8_LSE_TOLERANCE,
+                  "and reference rows use %s", cfg.execution, image_kernel.name, device, dtype, ops.INT8_LSE_TOLERANCE,
                   ops.INT8_OUTPUT_NRMSE, kernel.name)
+
     if kernel is not None:
+        execution = cfg.execution if quantized else "partitioned"
         square = sorted({r.name for r in routes if not r.rectangular})
         _log_once(owner, ("partitioned", kernel.name, str(device), str(dtype), label, quantized),
                   "Krea 2 ASAG %s execution (%s): guided blocks compute image-row attention from partitions "
                   "(log-sum-exp recombination); image-key partition: %s; text-key partitions: %s on %s %s; "
                   "selected route: %s; positive text rows: %s",
-                  "partitioned_int8" if quantized else "partitioned",
+                  execution,
                   "required by the operator" if need else ("requested" if cfg.execution != "auto"
                                                            else "auto, dense PyTorch route"),
-                  ("%s (INT8, approximate)" % image_kernel.name) if quantized else kernel.name,
+                  (f"Spark when eligible, otherwise {image_kernel.name}" if execution == "partitioned_spark"
+                   else f"{image_kernel.name} (INT8, approximate)" if quantized else kernel.name),
                   kernel.name, device, dtype, label,
-                  ("partition kernel (square-only route: " + ", ".join(square) + ")") if square
-                  else "selected route")
-        return ("partitioned_int8" if quantized else "partitioned"), kernel, image_kernel
-    if cfg.execution in ("partitioned", "partitioned_int8") or need:
+                  ("rectangular dense fallback" if any(r.kind == "spark_attn" for r in routes)
+                   else "partition kernel (square-only route: " + ", ".join(square) + ")" if square
+                   else "selected route"))
+        return execution, kernel, image_kernel
+    if cfg.execution in asag_config.PARTITION_EXECUTIONS or need:
         raise Krea2NAGUnsupported(
             "Krea 2 ASAG partitioned execution is unavailable on %s %s (%s); use execution=backend with "
             "text_attention_gain=1 and neutral content/competition weights"
@@ -1966,6 +2005,57 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype, plan=None):
               "Krea 2 ASAG execution=auto: no qualified partition kernel on %s %s (%s); backend execution (%s)",
               device, dtype, "; ".join(failures), label)
     return "backend", None, None
+
+
+def _spark_partitions(options, previous, image_tokens, device, dtype, blocks):
+    """Resolve grouped Spark over the unpadded image partition once per evaluation."""
+    patch = spark.spark_owner(previous, _dense_override)
+    if patch is None:
+        return None, ("no verified Spark selector",) * len(blocks)
+    import comfy_kitchen as ck
+
+    run = getattr(ck, "spark_attention_with_lse", None)
+    available = getattr(ck, "spark_attention_lse_is_available", None)
+    if not callable(run) or not callable(available):
+        return None, ("Comfy Kitchen Spark LSE capability unavailable",) * len(blocks)
+    if device.type != "cuda" or dtype not in (torch.float16, torch.bfloat16):
+        return None, ("Spark LSE requires CUDA fp16/bf16",) * len(blocks)
+    if image_tokens < patch.min_tokens:
+        return None, (f"{image_tokens} image tokens below Spark minimum",) * len(blocks)
+    sigma_options = options
+    if options.get("sigmas") is not None:
+        values = evaluation_sigmas(options)
+        if any(not patch.sigma_end <= value <= patch.sigma_start for value in values):
+            return None, ("outside Spark sigma window",) * len(blocks)
+        sigma_options = {**options, "sigmas": values}
+    available_widths = {width: available(device, width) for width in {b.attn.headdim for b in blocks}}
+    reasons = tuple(
+        patch.dense_reason(sigma_options, image_tokens, block)
+        or (None if available_widths[model_block.attn.headdim] else "Spark LSE kernel unavailable for head width")
+        for block, model_block in enumerate(blocks)
+    )
+    ratio = patch.topk_ratio  # Native Krea 2 has no video duration ramp.
+    if not 0.0 < ratio < 1.0:
+        return None, ("invalid Spark top-k ratio",) * len(blocks)
+
+    def partition(q, k, v, scale):
+        out, lse = run(*(x.transpose(1, 2) for x in (q, k, v)), topk_ratio=ratio, scale=scale)
+        return out.transpose(1, 2), lse
+
+    return ops.LSEKernel("comfy_kitchen_spark_lse", partition), reasons
+
+
+def _spark_tensor_reason(q, k, v):
+    if (q.shape != k.shape or q.shape != v.shape or q.device != k.device or q.device != v.device
+            or q.dtype not in (torch.float16, torch.bfloat16) or q.dtype != k.dtype or q.dtype != v.dtype):
+        return "unsupported Spark Q/K/V shapes, devices or dtypes"
+    if q.is_cuda and torch.cuda.is_current_stream_capturing():
+        return "Spark key grouping requires an uncaptured CUDA stream"
+    if any(x.stride(-1) != 1 or x.data_ptr() % 16
+           or any(size > 1 and stride % 8 for size, stride in zip(x.shape[:-1], x.stride()[:-1]))
+           for x in (q, k, v)):
+        return "unaligned Spark Q/K/V layout"
+    return None
 
 
 def _unmeasured_execution(owner: Krea2NAG, routes, execution: str, plan=None) -> str:
@@ -2001,7 +2091,7 @@ def _resolve_lse_only(owner: Krea2NAG, execution, text_kernel, device, dtype):
     launch propagates.
     """
     cfg = owner.asag
-    if not cfg.lse_only_requested or execution not in ("partitioned", "partitioned_int8"):
+    if not cfg.lse_only_requested or execution not in asag_config.PARTITION_EXECUTIONS:
         return None
     plan = owner.plan
     if not any(plan.operator(kind) is not None and plan.operator(kind).value_free
@@ -2048,7 +2138,9 @@ class _Call:
     schedule: float = 1.0     # sigma-schedule weight
     execution: Optional[str] = None
     kernel: Any = None
-    image_kernel: Any = None  # image-key partition kernel (INT8 for partitioned_int8)
+    image_kernel: Any = None  # dense image-key partition kernel
+    spark_image_kernel: Any = None
+    spark_ineligible: tuple = ()  # per-block reason, or None when eligible
     routes: tuple = ()
     lse_only_kernel: Any = None  # value-free reference LSE kernel (anchored_fast_path)
     compensation: float = 0.0  # resolution compensation: text-key logit offset of every guided block
@@ -2229,12 +2321,12 @@ class _AttentionOverride:
             # partitioned path only if the unmeasured evaluation is partitioned.
             if not (corrects or log_gain or token_parts):
                 measured_route = "measurement_only"
-            elif call.unmeasured_execution in ("partitioned", "partitioned_int8"):
+            elif call.unmeasured_execution in asag_config.PARTITION_EXECUTIONS:
                 measured_route = "operator"
             else:
                 measured_route = "rerouted_operator"
             call.measurement.note_route(block, measured_route)
-        if call.execution in ("partitioned", "partitioned_int8") and (corrects or log_gain or token_parts
+        if call.execution in asag_config.PARTITION_EXECUTIONS and (corrects or log_gain or token_parts
                                                                       or call.measurement is not None):
             out = self._asag_partitioned(func, q, k, v, heads, options, common, block, route,
                                          global_coef, concept_coef, log_gain, token_parts)
@@ -2467,7 +2559,7 @@ class _AttentionOverride:
 
     def _asag_partitioned(self, func, q, k, v, heads, options, common, block, route,
                           global_coef, concept_coef, log_gain, token_parts=()):
-        """Image rows from exact key partitions with log-sum-exp statistics.
+        """Image rows from composable key partitions with log-sum-exp statistics.
 
         One image-key attention (I, lse_I) per block replaces the native joint
         image-row attention and every reference context's image-key work;
@@ -2483,16 +2575,35 @@ class _AttentionOverride:
         p, i = call.positive_tokens, call.image_tokens
         qi, ki, vi = q[:, :, p:p + i], k[:, :, p:p + i], v[:, :, p:p + i]
         # The image-key partition is the only one quadratic in image tokens;
-        # partitioned_int8 computes it with the quantized kernel. Every
+        # partitioned_int8 quantizes it; partitioned_spark can regroup it. Every
         # text-key partition below stays exact, so the competition coefficient
         # p - q keeps the sign of lse_T - lse_R and changes by at most a factor
         # exp(|e|) for an image-LSE error e. The image output I (and with it
         # the competition feature (T + R) / 2 - I) carries quantization error.
-        image, lse_image = ops.attention_lse(call.image_kernel or kernel, qi, ki, vi, scale)
+        image_kernel = call.image_kernel or kernel
+        if call.execution == "partitioned_spark":
+            planned_reason = call.spark_ineligible[block]
+            if planned_reason is None:
+                stats.spark_partition_expected_calls += 1
+            reason = planned_reason or _spark_tensor_reason(qi, ki, vi)
+            if reason is None:
+                image_kernel = call.spark_image_kernel
+            else:
+                if planned_reason is None:
+                    stats.spark_partition_runtime_fallbacks += 1
+                stats.spark_partition_fallbacks[reason] = stats.spark_partition_fallbacks.get(reason, 0) + 1
+                _log_once(owner, ("spark_partition_fallback", reason),
+                          "Krea 2 ASAG Spark image-key partition uses %s: %s", image_kernel.name, reason)
+        image, lse_image = ops.attention_lse(image_kernel, qi, ki, vi, scale)
+        if image_kernel is call.spark_image_kernel:
+            stats.spark_partition_calls += 1
+            _log_once(owner, ("spark_partition_executed", i),
+                      "Krea 2 ASAG used %s for %d image tokens; text-key and reference partitions use %s",
+                      image_kernel.name, i, kernel.name)
+        elif image_kernel is not kernel:
+            stats.quantized_partition_calls += 1
         text, lse_text = ops.attention_lse(kernel, qi, k[:, :, :p], v[:, :, :p], scale)
         stats.partition_attention_calls += 2
-        if call.image_kernel is not None and call.image_kernel is not kernel:
-            stats.quantized_partition_calls += 1
         # Token guidance: one exact partition per execution partition (a group, or the union of groups
         # with equal effective log gain) over its text keys (image queries only). Partitions are computed
         # over spans of ``token_span`` queries, a multiple of the FP32 correction chunk sized by
@@ -2524,7 +2635,24 @@ class _AttentionOverride:
                 stats.token_diagnostics[key] = entry
             token_diag, token_bound = entry[0], entry[1]
         b, h, _, d = image.shape
-        if route.rectangular:
+        if route.kind == "spark_attn":
+            qt, kt, vt = q[:, :, :p], k[:, :, :p + i], v[:, :, :p + i]
+            dense = spark.spark_dense_override(self.previous)
+            dense_route = override_route(dense) if dense is not None else None
+            # Keep positive and reference text propagation in the same precision
+            # class. A quantized positive-only path would create contrast even
+            # when the reference starts from identical conditioning.
+            if dense_route is not None and (dense_route.exact_dense or not call.streams):
+                text_options = {**options, "img_slice": [p, p + i]}
+                positive_text = self._check_rows(
+                    dense(func, qt, kt, vt, heads, transformer_options=text_options, **common), p, h * d)
+                text_backend = dense_route.name
+            else:
+                positive_text = _heads_last(ops.attention_lse(kernel, qt, kt, vt, scale)[0])
+                stats.partition_attention_calls += 1
+                text_backend = kernel.name
+            stats.positive_text_backends[text_backend] = stats.positive_text_backends.get(text_backend, 0) + 1
+        elif route.rectangular:
             # Positive text rows keep the block's own route (text queries only).
             text_options = dict(options)
             text_options["img_slice"] = [p, p + i]
@@ -3126,6 +3254,11 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
                    # Requests answered without a native forward (a forecaster such as Spectrum).
                    "forecast_requests": max(0, s.requests - s.forwards),
                    "active_forwards": s.active_forwards, "inert_forwards": s.inert_forwards,
+                   "spark_partition_calls": s.spark_partition_calls,
+                   "spark_partition_fallbacks": dict(s.spark_partition_fallbacks),
+                   "spark_runtime_fallbacks": s.spark_partition_runtime_fallbacks,
+                   "quantized_partition_calls": s.quantized_partition_calls,
+                   "positive_text_backends": dict(s.positive_text_backends),
                    "token_guided_calls": s.token_guided_calls, "token_partition_calls": s.token_partition_calls,
                    "token_execution_partitions": s.token_execution_partitions,
                    "token_query_spans": s.token_query_spans, "token_kernel_calls": s.token_kernel_calls,
@@ -3397,7 +3530,7 @@ def _check_asag_routes(cfg, plans, routes, references) -> None:
                     "execution=backend_key_bias needs a backend that accepts a compact additive text-key bias "
                     "(Comfy Kitchen INT8) on every rebalanced block; this model uses " + ", ".join(unsupported)
                 )
-    if (cfg.execution in ("partitioned", "partitioned_int8") and any(p.changes_image_rows for p in plans)
+    if (cfg.execution in asag_config.PARTITION_EXECUTIONS and any(p.changes_image_rows for p in plans)
             and any(r.kind == "sol_krea2" for r in routes)):
         raise Krea2NAGUnsupported(
             f"Krea 2 ASAG execution={cfg.execution} is unavailable with the Sol-Krea2 sparse attention override "

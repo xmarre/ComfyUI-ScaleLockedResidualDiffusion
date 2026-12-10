@@ -171,13 +171,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: xmarre/ComfyUI-Spectrum-Krea2
-          ref: e52e22814cc44176d38c570463dd49e63f48b4d2
+          ref: 456ed2d750b7805537fa63ab183246d9100a5aa7
           path: _spectrum_nag
       - name: Check out ModeExplorer with ReDiverse (companion integration)
         uses: actions/checkout@v4
         with:
           repository: xmarre/ComfyUI-ModeExplorer
-          ref: 6ae9912a8e3f83d79f5322973e7fcd0e49c4f594
+          ref: d669330e083552f8d86fcf390611302eca653172
           path: _modeexplorer
       - name: Check out audited Spark-Attn provider
         uses: actions/checkout@v4
