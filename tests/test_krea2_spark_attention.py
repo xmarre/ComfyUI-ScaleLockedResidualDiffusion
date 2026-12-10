@@ -144,3 +144,71 @@ def test_spark_partition_policy_uses_image_tokens_and_excludes_dense_blocks(prov
     outside = dict(options, sigmas=torch.tensor([0.95]))
     assert nag._spark_partitions(outside, override, 24025, device, torch.float16, blocks)[1] == (
         "outside Spark sigma window",) * len(blocks)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16", "float32"])
+def test_symmetric_text_propagation_identical_conditioning(dtype_name, monkeypatch):
+    import torch
+    from types import SimpleNamespace
+    spec = importlib.util.spec_from_file_location("slrd_spark_sham_test", Path(__file__).resolve().parents[1] / "krea2_nag.py")
+    nag = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, nag)
+    spec.loader.exec_module(nag)
+    dtype = getattr(torch, dtype_name)
+    gen = torch.Generator().manual_seed(7)
+    p, i, h, d = 13, 71, 2, 32
+    kernel = nag.ops.LSEKernel("cpu_flash", nag.ops._flash_cpu)
+    owner = SimpleNamespace(stats=nag.NAGStats())
+    override = nag._AttentionOverride(SimpleNamespace(kernel=kernel, owner=owner), None)
+    # Propagate identical text streams through several synthetic blocks. The
+    # exact same arithmetic must not create artificial reference contrast.
+    txt = torch.randn(1, h, p, d, generator=gen).to(dtype)
+    ref = txt.clone()
+    for _ in range(4):
+        image = torch.randn(1, h, i, d, generator=gen).to(dtype)
+        joined = torch.cat((txt, image, ref), dim=2)
+        txt = override._partition_rows(joined, joined, joined, p, i, 0, p, {})
+        ref = override._partition_rows(joined, joined, joined, p, i, p + i, p, {})
+        torch.testing.assert_close(txt, ref, rtol=0, atol=0)
+    assert owner.stats.partition_attention_calls == 16
+
+
+def test_spark_capture_preflight(provider, monkeypatch):
+    import torch
+    from types import SimpleNamespace
+    spec = importlib.util.spec_from_file_location("slrd_spark_capture_test", Path(__file__).resolve().parents[1] / "krea2_nag.py")
+    nag = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, nag)
+    spec.loader.exec_module(nag)
+    patch = provider.SparseAttnPatch()
+    patch.min_tokens, patch.topk_ratio = 0, 0.2
+    trans = {}
+    provider.install_override(patch, trans)
+    monkeypatch.setitem(sys.modules, "comfy_kitchen", SimpleNamespace(
+        spark_attention_with_lse=lambda *a, **k: None,
+        spark_attention_lse_is_available=lambda *a: True))
+    monkeypatch.setattr(nag, "_spark_stream_capturing", lambda device: True)
+    kernel, reasons = nag._spark_partitions(trans, trans["optimized_attention_override"], 73984,
+                                            torch.device("cuda"), torch.float16, (object(),))
+    assert kernel is None and "uncaptured CUDA stream" in reasons[0]
+
+
+def test_operator_benchmark_uses_selective_values_and_bounded_production_correction(monkeypatch):
+    import torch
+    spec = importlib.util.spec_from_file_location("spark_asag_benchmark",
+        Path(__file__).resolve().parents[1] / "tools" / "benchmark_spark_asag.py")
+    benchmark = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(benchmark)
+    image = (torch.zeros(1, 1, 2, 4), torch.zeros(1, 1, 2))
+    text = (torch.ones(1, 1, 2, 4), torch.zeros(1, 1, 2))
+    ref = (torch.zeros_like(text[0]), torch.full_like(text[1], -1))
+    # A nonuniform group value makes the reweighted mixture observable.
+    group = (torch.full_like(text[0], 2), torch.full_like(text[1], -0.69314718056))
+    a = benchmark.operator(image, text, ref, [group + (0.0,)])
+    b = benchmark.operator(image, text, ref, [group + (1.38629436112,)])
+    torch.testing.assert_close(a["text_mass"], b["text_mass"], rtol=0, atol=0)
+    assert not torch.equal(a["text_mixture"], b["text_mixture"])
+    assert not torch.equal(a["raw"], b["raw"])
+    bounded = benchmark.operator(image, text, ref, [group + (1.38629436112,)], strength=100)
+    assert (bounded["delivered"].norm(dim=-1) <=
+            (bounded["output"] - bounded["delivered"]).norm(dim=-1) + 1e-6).all()

@@ -471,6 +471,7 @@ class NAGStats:
     spark_partition_expected_calls: int = 0
     spark_partition_evaluations: int = 0
     spark_partition_plan: tuple = ()
+    spark_partition_realized: list = field(default_factory=list)
     spark_partition_runtime_fallbacks: int = 0
     spark_partition_fallbacks: dict = field(default_factory=dict)
     positive_text_backends: dict = field(default_factory=dict)
@@ -1280,15 +1281,44 @@ class Krea2NAG:
         """Predict the per-block Spark image-key plan for a partitioned evaluation."""
         if self.asag is None or self.asag.execution != "partitioned_spark" or not self.plan.changes_image_rows:
             return None
+        inside, sigma, schedule = self._schedule(options)
+        weights = self.token_weights(options, sigma) if self.plan.token_active else ()
+        if not inside:
+            schedule = 0.0
+        plan_now = self.plan if max(weights, default=0.0) > 0.0 or not self.plan.token_active else self.plan_without_token
+        if not plan_now.changes_image_rows:
+            return None
+        ramps = self.asag.ramp_multipliers(self.progress(options, sigma))
+        compensation = 0.0
+        if self.plan.compensation and inside:
+            compensation = self.asag.compensation_offset(image_tokens, self.reference_tokens) * ramps[3]
         _, reasons = _spark_partitions(options, options.get("optimized_attention_override"),
                                        image_tokens, device, dtype, self.inner.blocks)
-        return tuple(reason is None for reason in reasons)
+        return self._spark_block_plan(schedule, ramps, compensation, weights,
+                                      self.plan.measures and inside, reasons)
+
+    def _spark_block_plan(self, schedule, ramps, compensation, weights, measures, reasons):
+        """Expected per-block execution, including blocks with no partition consumer."""
+        cfg, plan = self.asag, self.plan
+        result = []
+        for block, reason in enumerate(reasons):
+            w = schedule * plan.correction[block]
+            corrects = ((plan.global_contrast[block] and cfg.strength * w * ramps[0] > 0.0)
+                        or (plan.concept_contrast[block] and cfg.concept_strength * w * ramps[1] > 0.0))
+            gain = (cfg.log_gain * w * ramps[2] if plan.rebalance[block] else 0.0) + compensation
+            token = (bool(weights) and plan.token_active and plan.token[block] > 0.0
+                     and any(weights[self._token.slot_of[k]] * multiplier > 0.0
+                             for k, multiplier in enumerate(plan.token_groups[block])))
+            result.append(("dense" if reason is not None else "spark")
+                          if corrects or gain or token or measures else "native")
+        return tuple(result)
 
     def spark_partition_witness(self):
         """Host-side, invocation-local evidence read by a verified forecaster."""
         stats = self.stats
         return (stats.spark_partition_evaluations, stats.spark_partition_plan,
-                stats.spark_partition_expected_calls, stats.spark_partition_calls)
+                stats.spark_partition_expected_calls, stats.spark_partition_calls,
+                tuple(stats.spark_partition_realized))
 
     # -- execution -----------------------------------------------------------
     def _encode(self, key, tensor: torch.Tensor, batch: int, device, dtype, options: dict) -> torch.Tensor:
@@ -1693,7 +1723,9 @@ class _PostInput:
             spark_kernel, spark_ineligible = _spark_partitions(
                 options, previous, img.shape[1], txt.device, txt.dtype, owner.inner.blocks)
             stats.spark_partition_evaluations += 1
-            stats.spark_partition_plan = tuple(reason is None for reason in spark_ineligible)
+            stats.spark_partition_plan = owner._spark_block_plan(
+                schedule, ramps, compensation, token_weights, measures, spark_ineligible)
+            stats.spark_partition_realized = [None] * owner.blocks
         if describe_routes(routes) not in stats.routes:
             stats.routes = stats.routes + (describe_routes(routes),)
         # A reference whose ramp multiplier is 0 at this evaluation contributes nothing in any block:
@@ -1991,7 +2023,7 @@ def _resolve_execution(owner: Krea2NAG, routes, device, dtype, plan=None):
                   (f"Spark when eligible, otherwise {image_kernel.name}" if execution == "partitioned_spark"
                    else f"{image_kernel.name} (INT8, approximate)" if quantized else kernel.name),
                   kernel.name, device, dtype, label,
-                  ("rectangular dense fallback" if any(r.kind == "spark_attn" for r in routes)
+                  ("rectangular dense fallback (symmetric partitions with active references)" if any(r.kind == "spark_attn" for r in routes)
                    else "partition kernel (square-only route: " + ", ".join(square) + ")" if square
                    else "selected route"))
         return execution, kernel, image_kernel
@@ -2020,6 +2052,10 @@ def _spark_partitions(options, previous, image_tokens, device, dtype, blocks):
         return None, ("Comfy Kitchen Spark LSE capability unavailable",) * len(blocks)
     if device.type != "cuda" or dtype not in (torch.float16, torch.bfloat16):
         return None, ("Spark LSE requires CUDA fp16/bf16",) * len(blocks)
+    # Grouping calls torch.linalg.eigh, which is not CUDA-graph-safe.
+    # Predict this condition before any per-block tensor inspection.
+    if _spark_stream_capturing(device):
+        return None, ("Spark key grouping requires an uncaptured CUDA stream",) * len(blocks)
     if image_tokens < patch.min_tokens:
         return None, (f"{image_tokens} image tokens below Spark minimum",) * len(blocks)
     sigma_options = options
@@ -2045,11 +2081,18 @@ def _spark_partitions(options, previous, image_tokens, device, dtype, blocks):
     return ops.LSEKernel("comfy_kitchen_spark_lse", partition), reasons
 
 
+def _spark_stream_capturing(device):
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
 def _spark_tensor_reason(q, k, v):
     if (q.shape != k.shape or q.shape != v.shape or q.device != k.device or q.device != v.device
             or q.dtype not in (torch.float16, torch.bfloat16) or q.dtype != k.dtype or q.dtype != v.dtype):
         return "unsupported Spark Q/K/V shapes, devices or dtypes"
-    if q.is_cuda and torch.cuda.is_current_stream_capturing():
+    if _spark_stream_capturing(q.device):
         return "Spark key grouping requires an uncaptured CUDA stream"
     if any(x.stride(-1) != 1 or x.data_ptr() % 16
            or any(size > 1 and stride % 8 for size, stride in zip(x.shape[:-1], x.stride()[:-1]))
@@ -2337,6 +2380,8 @@ class _AttentionOverride:
                 raise RuntimeError("Krea 2 ASAG: text-odds rebalancing reached a backend without a key bias")
             out = self._asag_backend(func, q, k, v, heads, options, common, block, route,
                                      global_coef, concept_coef, log_gain)
+            if call.execution == "partitioned_spark":
+                self._note_spark_block(block, "native")
         if corrects:
             stats.image_correction_calls += 1
         if log_gain:
@@ -2557,6 +2602,10 @@ class _AttentionOverride:
             stats.diagnostics = ops.new_diagnostics(device)
         return stats.diagnostics
 
+    def _note_spark_block(self, block, realized):
+        routes = self._krea2_nag_call.owner.stats.spark_partition_realized
+        routes[block] = realized if routes[block] is None else "duplicate"
+
     def _asag_partitioned(self, func, q, k, v, heads, options, common, block, route,
                           global_coef, concept_coef, log_gain, token_parts=()):
         """Image rows from composable key partitions with log-sum-exp statistics.
@@ -2595,6 +2644,8 @@ class _AttentionOverride:
                 _log_once(owner, ("spark_partition_fallback", reason),
                           "Krea 2 ASAG Spark image-key partition uses %s: %s", image_kernel.name, reason)
         image, lse_image = ops.attention_lse(image_kernel, qi, ki, vi, scale)
+        if call.execution == "partitioned_spark":
+            self._note_spark_block(block, "spark" if image_kernel is call.spark_image_kernel else "dense")
         if image_kernel is call.spark_image_kernel:
             stats.spark_partition_calls += 1
             _log_once(owner, ("spark_partition_executed", i),
@@ -2639,10 +2690,14 @@ class _AttentionOverride:
             qt, kt, vt = q[:, :, :p], k[:, :, :p + i], v[:, :, :p + i]
             dense = spark.spark_dense_override(self.previous)
             dense_route = override_route(dense) if dense is not None else None
-            # Keep positive and reference text propagation in the same precision
-            # class. A quantized positive-only path would create contrast even
-            # when the reference starts from identical conditioning.
-            if dense_route is not None and (dense_route.exact_dense or not call.streams):
+            # Active reference streams must use exactly the same partition
+            # arithmetic, not merely the same precision class. Joining the
+            # reference keys in text-first order would copy the full image K/V
+            # twice per block, so retain the symmetric two-part path.
+            if call.streams:
+                positive_text = _heads_last(self._partition_rows(q, k, v, p, i, 0, p, common))
+                text_backend = kernel.name
+            elif dense_route is not None and dense_route.rectangular:
                 text_options = {**options, "img_slice": [p, p + i]}
                 positive_text = self._check_rows(
                     dense(func, qt, kt, vt, heads, transformer_options=text_options, **common), p, h * d)

@@ -222,3 +222,60 @@ def test_spark_partition_mode_native_dense_fallback(caplog, spark_model, scale_l
         assert report["nag"]["nag_pece_solver_skip"] > 0
     else:
         assert report["nag"]["nag_forecast"] > 0
+
+
+@pytest.mark.parametrize("sampler", ["er_sde", "sa_solver_pece"])
+def test_spark_partition_mode_native_eligible_dispatch(caplog, spark_model, scale_locked, monkeypatch, sampler):
+    from dataclasses import replace
+    _, nag, _, _, settings = scale_locked
+    token = replace(settings.asag.token_guidance, group_overrides=(), mass_policy="preserve_text_mass")
+    settings = replace(settings, asag=replace(settings.asag, execution="partitioned_spark", token_guidance=token))
+    calls = []
+
+    def eligible(options, previous, image_tokens, device, dtype, blocks):
+        def run(q, k, v, scale):
+            calls.append(q.shape)
+            return nag.ops._flash_cpu(q, k, v, scale)
+        return nag.ops.LSEKernel("instrumented_spark_cpu", run), (None,) * len(blocks)
+
+    monkeypatch.setattr(nag, "_spark_partitions", eligible)
+    monkeypatch.setattr(nag.ops, "int8_lse_kernel",
+                        lambda device, dtype, width, text_kernel: (
+                            nag.ops.LSEKernel("cpu_int8_stand_in", text_kernel.function), ()))
+    # This fixture intentionally emulates an eligible kernel; no CUDA claim.
+    monkeypatch.setattr(nag, "_spark_tensor_reason", lambda *args: None)
+    request, manifest, report = _sample((*scale_locked[:-1], settings), spark_model, caplog, sampler)
+    counts = manifest["stages"][0]["counts"]
+    assert counts["spark_partition_calls"] == len(calls) > 0
+    assert counts["spark_runtime_fallbacks"] == 0
+    assert counts["quantized_partition_calls"] == 0
+    assert report["forecast"] > 0
+
+
+@pytest.mark.skipif(os.environ.get("SLRD_TEST_CORE_SPARK") != "1", reason="requires the pinned native core Spark runtime")
+def test_native_core_spark_late_dense_selector(caplog, model, scale_locked):
+    from comfy_extras import nodes_sparse_attention
+    from comfy.ldm.modules import attention
+
+    spark = nodes_sparse_attention.apply_block_sparse_attention(
+        model, tau=1.3, topk_ratio=0.2, vsa=False, spark_attn=True,
+        start_percent=0.2, end_percent=0.8, min_tokens=0, dense_blocks=set(),
+        sink_conditioning="off", extra_tokens=0, verbose=False)
+    trans = spark.model_options["transformer_options"]
+    original = trans["optimized_attention_override"]
+    late = spark.clone()
+    late.set_model_optimized_attention(attention.attention_pytorch)
+    dense = late.model_options["transformer_options"]["optimized_attention_override"]
+    _, nag, _, _, _ = scale_locked
+    normalized = nag.spark.rebind_after_dense_selector(late, nag._dense_override)
+    assert normalized is not late
+    rebound = normalized.model_options["transformer_options"]["optimized_attention_override"]
+    assert nag.spark.spark_owner(rebound, nag._dense_override) is nag.spark.spark_owner(original, nag._dense_override)
+    assert nag.spark.spark_dense_override(rebound) is dense
+    # The sampler must accept the original late-selector branch without
+    # modifying it; the actual CPU provider falls back to dense.
+    request, manifest, report = _sample(scale_locked, late, caplog)
+    assert manifest["stages"][0]["counts"]["token_guided_calls"] > 0
+    assert report["fallback"] is None
+    assert trans["optimized_attention_override"] is original
+    assert late.model_options["transformer_options"]["optimized_attention_override"] is dense
