@@ -149,9 +149,15 @@ describes. The encoder rejects, with the reason:
   comment line).
 
 Because the record is an output of the same node execution as the text, it follows that
-execution through queues, seeds, caching and replays: a cached processor returns its cached
-record with its cached text, and a re-run with another seed produces a new record with the
-new text. There is no shared state between generations.
+execution through queues, seeds and caching: a cached processor returns its cached record
+with its cached text, and a re-run with another seed produces a new record with the new
+text. There is no shared state between generations.
+
+A processor that receives text without wildcard references records no expansion. Impact
+Wildcard Processor in `fixed` or `reproduce` mode outputs its stored, already expanded
+`populated_text`, so wildcard targets then fail with "has no expansion". To reproduce a
+prompt together with its record, run `populate` mode with the same seed and unchanged
+wildcard files: the expansion, and therefore the record, is deterministic.
 
 **Record format** (`wildcard_provenance`, version 1, JSON text; any processor can produce
 it):

@@ -759,8 +759,8 @@ Run in this order; each step's result decides whether the next is meaningful.
 5. **Wildcard targets.** One template with two wildcards and a literal copy of a possible
    value elsewhere in the prompt; 16 queue items in `populate` mode. For each item, check in
    `targets_json` that the selected rows are the expansion's rows (not the literal copy), then
-   weight the wildcard group at strength `+2` and `-2`. Replay one item from its saved
-   workflow: the record must be identical and the image bitwise equal.
+   weight the wildcard group at strength `+2` and `-2`. Re-run one item in `populate` mode
+   with its seed: the record must be identical and the image bitwise equal.
 
 ## Adaptive guidance: assessment
 
