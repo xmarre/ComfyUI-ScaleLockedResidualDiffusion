@@ -107,14 +107,28 @@ Impact Wildcard Processor ──processed text──────▶ Krea 2 Seman
                           └─wildcard_provenance─▶ Krea 2 Semantic Text Encode.wildcard_provenance
 ```
 
-Both inputs must be links from the same processor node, without intermediate nodes. The
-encoder reads its own inputs in the executed graph and rejects a record whose producer is not
-the node its text comes from: identical text from another processor (another template that
-happens to expand to the same characters), a literal `text` widget, or a pass-through node
-between the processor and `text`. Identical text does not identify an expansion; one
-execution of one node does. Reroute nodes are not graph nodes and are allowed. When the
-executed graph is not available (a programmatic call outside a queued workflow) the record is
-verified against the text only, and `targets_json` reports the producer as `unverified`.
+The provenance link must originate from the processor. Its text may be linked directly
+or routed through the following core nodes (output slot 0):
+
+- `PrimitiveString` and `PrimitiveStringMultiline`: unchanged string input.
+- `PreviewAny`: unchanged string input.
+- `ComfySwitchNode`: only the selected branch is traced. The selector must be a
+  boolean literal or a `PrimitiveBoolean` chain with a statically known value.
+- `StringConcatenate`: exactly one occurrence of the processor's text, with known
+  literal string additions (including the delimiter). Prefixes shift expansion spans;
+  suffixes leave them unchanged. Literal additions may themselves use supported nodes.
+
+The encoder proves the selected route in the executed prompt, verifies the exact prefix
+and suffix and checks the original region against the processor's record. It rejects
+foreign processors even if their text is identical, unknown switches, duplicate source
+regions, arbitrary text rewrites and literal text in place of the processor output.
+A text-rewriting node (for example an LLM prompt editor) needs its own provenance
+mapping; it cannot reuse a pre-edit record. Reroutes that disappear from the submitted
+graph are allowed. Without an available executed graph (a programmatic call outside
+a queued workflow) the record is verified against the text only and the producer is
+reported as `unverified`. When text additions are present, `targets_json` preserves
+the original record's text hash and reports `routed_text_sha256` and `routed_offset`;
+expansion spans are in the received text.
 
 A prompt manager (such as the DoRA State Manager) that feeds the wildcard processor's
 template stays upstream of the processor; the record describes the processor's output.

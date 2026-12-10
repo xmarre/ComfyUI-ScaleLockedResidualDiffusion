@@ -9,9 +9,11 @@
   that produced the prompt (format `wildcard_provenance` v1, bound to the processed text by
   its SHA-256). Expansions are located from the record, never by text search or by
   re-expanding the wildcard. Stale, foreign, edited and corrupt records are rejected.
-  The encoder binds the record to its producer in the executed graph: `text` and
-  `wildcard_provenance` must both be links from the same processor node, so identical text
-  from another processor cannot borrow its record. A reference with any occurrence the
+  The encoder binds the record to its producer in the executed graph, including verified
+  core string primitives, previews, statically selected switches and deterministic literal
+  concatenation. It checks the original region against the record and remaps expansion spans
+  for prefixes. Identical text from another processor cannot borrow its record; arbitrary
+  text rewrites and unknown selectors are rejected. A reference with any occurrence the
   processor could not locate is rejected as a whole. Inline weights on a reference,
   `(__positions__:3@action)`, weight its expansion; with the record connected, the
   expansion's characters are never annotation syntax, and an annotation value or `@name`

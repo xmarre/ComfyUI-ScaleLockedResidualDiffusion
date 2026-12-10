@@ -9,6 +9,7 @@ a ``KREA2_ASAG`` configuration. See ``docs/krea2-semantic-guidance.md``.
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 import logging
 
@@ -21,7 +22,8 @@ ASAG_TYPE = "KREA2_ASAG"
 WILDCARD_PROVENANCE_TYPE = "WILDCARD_PROVENANCE"
 _PROVENANCE_TOOLTIP = (
     "Optional: the wildcard_provenance output of the wildcard processor (for example Impact Wildcard Processor) "
-    "whose processed text is connected to text. Needed for wildcard targets ('action: __positions__'): each "
+    "whose processed text reaches text directly or through supported core routing nodes. Needed for wildcard "
+    "targets ('action: __positions__'): each "
     "selects the tokens of that wildcard's expansions in this prompt, from the processor's own record of the "
     "expansion (never by searching for the text). A record of another text is rejected.")
 
@@ -81,43 +83,119 @@ class Krea2SemanticTextEncode:
 _GRAPH_HIDDEN = {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"}
 
 
-def wildcard_producer(graph, label: str):
-    """``(node id, class type)`` of the node whose outputs feed both ``text`` and ``wildcard_provenance``.
+def _is_link(value) -> bool:
+    return isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], (str, int)) \
+        and type(value[1]) is int
 
-    ``graph = (prompt, unique_id)``: ComfyUI's executed prompt (after queue-time handlers) and this
-    node's id. A record and a text are bound only when both inputs are links from the same node: one
-    execution of that node produced both. Text from another node (a second processor whose output is
-    identical, a literal widget, a pass-through node) is rejected, because an identical text does not
-    identify the expansion that produced it. Returns () when the graph is unavailable (a programmatic
-    call, or a node created by graph expansion that is not in the submitted prompt); the record is then
-    verified against the text only.
+
+def wildcard_route(graph, label: str):
+    """Prove the selected text route from the provenance producer.
+
+    Returns (producer, literal prefix, literal suffix). Only audited core string
+    operations are interpreted. A switch selector must be a boolean literal or
+    a core PrimitiveBoolean chain; guessing from identical text or traversing
+    an inactive branch cannot establish origin. No node is executed here.
     """
     prompt, unique_id = graph if graph else (None, None)
     if not isinstance(prompt, dict) or unique_id is None:
-        return ()
+        return (), "", ""
     node = prompt.get(str(unique_id))
     if not isinstance(node, dict):
-        return ()
+        return (), "", ""
     inputs = node.get("inputs", {})
     source, text = inputs.get("wildcard_provenance"), inputs.get("text")
     if not _is_link(source):
-        return ()
+        return (), "", ""
     if not _is_link(text):
         raise ValueError(f"{label}: wildcard_provenance is connected but text is not linked; connect the processed "
                          "text output of the same wildcard processor to text")
-    if str(text[0]) != str(source[0]):
-        names = {n: prompt.get(str(n), {}).get("class_type", "?") for n in (text[0], source[0])}
+    producer_id = str(source[0])
+    producer_type = prompt.get(producer_id, {}).get("class_type", "")
+
+    def visit(value, seen):
+        if not _is_link(value):
+            if isinstance(value, str) or type(value) is bool:
+                return value
+            raise ValueError("missing or unsupported literal input")
+        nid, slot = str(value[0]), value[1]
+        if nid in seen or len(seen) >= 128:
+            raise ValueError("cyclic or excessively deep text route")
+        if nid == producer_id:
+            if slot == source[1] or (producer_type == "ImpactWildcardProcessor" and (slot, source[1]) != (0, 1)):
+                raise ValueError("incorrect wildcard processor output slots")
+            return ("", "")
+        if slot != 0:
+            raise ValueError(f"unsupported output slot {slot} of node {nid}")
+        entry = prompt.get(nid, {})
+        kind, args = entry.get("class_type"), entry.get("inputs", {})
+        seen = seen | {nid}
+        if kind in ("PrimitiveString", "PrimitiveStringMultiline", "PrimitiveBoolean"):
+            result = visit(args.get("value"), seen)
+            if kind == "PrimitiveBoolean":
+                if type(result) is not bool:
+                    raise ValueError("PrimitiveBoolean selector is not a statically known boolean")
+            elif not isinstance(result, (str, tuple)):
+                raise ValueError("string primitive input is not a string")
+            return result
+        if kind == "PreviewAny":
+            result = visit(args.get("source"), seen)
+            if not isinstance(result, (str, tuple)):
+                raise ValueError("PreviewAny is only supported for unchanged string inputs")
+            return result
+        if kind == "ComfySwitchNode":
+            selected = visit(args.get("switch"), seen)
+            if type(selected) is not bool:
+                raise ValueError(f"switch {nid} selector is not a statically known boolean")
+            return visit(args.get("on_true" if selected else "on_false"), seen)
+        if kind == "StringConcatenate":
+            a = visit(args.get("string_a"), seen)
+            b = visit(args.get("string_b"), seen)
+            delimiter = visit(args.get("delimiter", ""), seen)
+            if not isinstance(delimiter, str):
+                raise ValueError("concatenation delimiter is not a known literal string")
+            if isinstance(a, str) and isinstance(b, str):
+                return a + delimiter + b
+            if isinstance(a, tuple) and isinstance(b, str):
+                return a[0], a[1] + delimiter + b
+            if isinstance(a, str) and isinstance(b, tuple):
+                return a + delimiter + b[0], b[1]
+            raise ValueError("concatenation must contain the producer exactly once and only known literal additions")
+        raise ValueError(f"unsupported or foreign node {nid} ({kind or '?'}) on the selected text route")
+
+    try:
+        result = visit(text, frozenset())
+        if not isinstance(result, tuple):
+            raise ValueError("selected text route does not originate from the provenance producer")
+    except ValueError as exc:
+        text_type = prompt.get(str(text[0]), {}).get("class_type", "?")
         raise ValueError(
-            f"{label}: text comes from node {text[0]} ({names[text[0]]}) but wildcard_provenance from node "
-            f"{source[0]} ({names[source[0]]}); a record describes only the text of its own processor execution "
-            "(identical text from another node does not identify the same expansion). Connect both outputs of the "
-            "same wildcard processor directly, without intermediate nodes")
-    return (str(source[0]), str(prompt.get(str(source[0]), {}).get("class_type", "")))
+            f"{label}: text comes from node {text[0]} ({text_type}) but wildcard_provenance from node "
+            f"{source[0]} ({producer_type or '?'}); cannot prove the same producer execution: {exc}. "
+            "Use the same processor's text through supported routing nodes; arbitrary text rewrites "
+            "require new provenance") from None
+    return (producer_id, str(producer_type)), result[0], result[1]
 
 
-def _is_link(value) -> bool:
-    return isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], (str, int)) \
-        and isinstance(value[1], int)
+def wildcard_producer(graph, label: str):
+    """Return the verified producer identity (without the text-route additions)."""
+    return wildcard_route(graph, label)[0]
+
+
+def routed_wildcard_provenance(record, text, graph, label):
+    producer, prefix, suffix = wildcard_route(graph, label)
+    if not isinstance(text, str):
+        raise semantic.SemanticUnsupported("wildcard provenance requires a string text input")
+    if len(text) < len(prefix) + len(suffix) or not text.startswith(prefix) or not text.endswith(suffix):
+        raise semantic.SemanticUnsupported("received text does not match the verified wildcard routing additions")
+    end = len(text) - len(suffix)
+    original = text[len(prefix):end]
+    verified = replace(semantic.parse_wildcard_provenance(record, original), producer=producer)
+    if prefix or suffix:
+        verified = replace(verified, expansions=tuple(
+            replace(e, start=e.start + len(prefix), end=e.end + len(prefix)) for e in verified.expansions),
+            routed_text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            routed_offset=len(prefix))
+    return verified
 
 
 def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=True, occurrences="all",
@@ -133,10 +211,10 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
     the plain encoding of the (clean) prompt; with ``neutral_metadata`` it then carries group-less
     metadata (the weighted encoder's marker of an intentionally unweighted prompt).
 
-    ``wildcard_provenance`` is the expansion record of the wildcard processor that produced ``text``;
-    it is verified against ``text`` (as received) and resolves wildcard target references. ``graph``
-    (``(prompt, unique_id)`` from the node's hidden inputs) binds the record to its producer node
-    (``wildcard_producer``).
+    ``wildcard_provenance`` is the expansion record of the original wildcard processor. The executed
+    ``graph`` (``(prompt, unique_id)`` from hidden inputs) proves the selected route from that
+    processor; any known literal additions are checked against the received text and original
+    expansion spans are mapped into it before token alignment.
     """
     if clip is None:
         raise RuntimeError(f"{label}: the CLIP input is invalid (no text encoder loaded)")
@@ -146,9 +224,8 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
     try:
         groups = semantic.parse_targets(targets)
         if wildcard_provenance is not None:
-            producer = wildcard_producer(graph, label)
-            wildcards = replace(semantic.parse_wildcard_provenance(wildcard_provenance, text), producer=producer)
-            if not producer:
+            wildcards = routed_wildcard_provenance(wildcard_provenance, text, graph, label)
+            if not wildcards.producer:
                 logger.info("%s: the wildcard record's producer node could not be identified in the executed "
                             "graph; it is verified against the text only", label)
         if inline_weights or wildcards is not None:

@@ -150,7 +150,8 @@ prompt-manager node can feed the `text` input directly.
 **Wildcards.** An annotation around a wildcard reference, such as
 `(__positions__:3@action)` in the wildcard template, weights exactly the expansion the
 wildcard processor wrote in its place. Connect the processor's `wildcard_provenance` output
-to the encoder's `wildcard_provenance` input, next to its processed text. With the record
+to the encoder's `wildcard_provenance` input, next to its processed text (directly or
+through the supported deterministic core routing nodes documented below). With the record
 connected, the expansion's own characters are data: a `(`, `)` or `:` inside an expanded
 value is literal text, never annotation syntax. If the record contains any untraceable
 expansion (unknown output boundaries), inline parsing is rejected even if that wildcard is
