@@ -802,7 +802,7 @@ encoder.
 - **Mass policies.** Each policy against dense references. The policies differ on the native
   runtime, and their diagnostics are consistent.
 - **Per-group configuration.** Override parsing, inheritance, per-group windows and stages,
-  per-role restriction without mutation, the per-group composed-gain floor, and per-window
+  per-role restriction without mutation, the per-group composed log-odds bound, and per-window
   forecaster regimes.
 - **Bitwise equalities.**
   - The inline and explicit forms of the reference configuration give bitwise equal sampled
