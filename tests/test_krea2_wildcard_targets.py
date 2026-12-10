@@ -266,7 +266,7 @@ def merged_punctuation(monkeypatch):
     # modify the common fake tokenizer for unrelated tests.
     import _krea2_fake_tokenizer as fake
     monkeypatch.setattr(fake, "_PIECE", re.compile(
-        r"\\.,|,\\.|。！|\\._|\\.€|" + fake._PIECE.pattern))
+        r"\.,|,\.|。！|\._|\.€|" + fake._PIECE.pattern))
 
 
 @pytest.mark.parametrize("value, text", [
@@ -290,7 +290,7 @@ def test_shared_punctuation_between_groups_has_no_owner(merged_punctuation):
     text = "quiet garden.,morning light"
     rec = record(text, [("__scene__", *span(text, "quiet garden."), None),
                         ("__light__", *span(text, ",morning light"), None)])
-    meta = encode(text, "scene: __scene__\\nlight: __light__", rec)
+    meta = encode(text, "scene: __scene__\nlight: __light__", rec)
     scene, light = meta.group("scene"), meta.group("light")
     assert set(scene.rows).isdisjoint(light.rows)
     assert scene.occurrences[0].omitted_shared_punctuation_rows == light.occurrences[0].omitted_shared_punctuation_rows

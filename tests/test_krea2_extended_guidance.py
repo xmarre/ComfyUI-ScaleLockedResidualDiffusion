@@ -230,6 +230,8 @@ def test_route_selection_is_a_host_function_of_effective_log_gains():
 # ---------------------------------------------------------------------------
 class _Owner:
     def __init__(self, groups):
+        from types import SimpleNamespace
+        self._token = SimpleNamespace(overlap_regions=())
         self._token_groups = tuple((n, torch.tensor(r), lg) for n, r, lg in groups)
         self._device_context = {}
 
