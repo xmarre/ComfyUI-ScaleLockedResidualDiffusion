@@ -885,16 +885,22 @@ and matched-seed image quality need separate measurement. Routing over
 query-block × key-block scores still costs quadratic work in the number of
 blocks. The current grouping planner may synchronize in CUDA eigensolvers.
 
-For partitioned execution under a Spark override, positive text queries use
-one rectangular dense call. A verified inherited dense selector is used
-where compatible. When reference text streams are active, the exact kernel
-keeps both streams in the same precision class. Reference text rows and
-image queries against reference text keys continue to use exact partitions.
+For partitioned execution under a Spark override without reference text
+streams, positive text queries use one rectangular dense call. A verified
+inherited dense selector is used where compatible. With active reference
+streams, positive and reference text rows use identical two-partition
+arithmetic in the exact kernel. This avoids asymmetric rounding and full
+image K/V copies to concatenate reference keys. Image queries against
+reference text keys continue to use exact partitions.
 Check `spark_partition_calls`, `quantized_partition_calls`,
 `spark_partition_fallbacks` and `positive_text_backends` in the sampling
 log or pass provenance. These distinguish a Spark launch from a selected
 override and record the reason for dense guided execution. CUDA launch
-errors propagate normally.
+errors propagate normally. For operator-level qualification, run
+`python tools/benchmark_spark_asag.py --help`. This measures signed image
+normalizer errors, selective text mixture, competition and the bounded
+correction for synthetic or captured post-RoPE Q/K/V fixtures. It does not
+establish full-model image quality.
 
 ### Quantized image-key partition
 
@@ -1566,3 +1572,4 @@ do not run:
 - the Triton LSE-only kernel on CUDA, and its time and memory effect;
 - the GPU cost of resolution diagnostics, and any effect of resolution
   compensation on real images.
+

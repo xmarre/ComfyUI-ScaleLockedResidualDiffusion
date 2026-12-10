@@ -1151,6 +1151,10 @@ class Krea2TurboFlowAlignedRegenerate:
             final_options = options_for(effective_final) if final_active else None
         active_samplers = ({sampler_name} | ({effective_highres} if intermediate_active else set())
                            | ({effective_final} if final_active else set()))
+        if nag_settings is not None:
+            # Spark's prepare callback would restore this dispatcher later.
+            # Do so on a private clone before any companion preflight.
+            model = krea2_nag.spark.rebind_after_dense_selector(model, krea2_nag._dense_override)
         nag_settings = _prepare_krea2_nag(
             nag_settings, model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
             schedule=schedule, regeneration_mode=regeneration_mode, stage_hw=tuple(stage_hw),
