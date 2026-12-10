@@ -128,3 +128,58 @@ def test_prompt_weighting_with_rediverse_and_spectrum(caplog, model, workspace, 
     planner = manifest["stages"][0]
     assert planner["counts"]["token_guided_calls"] > 0
     assert "mode_explorer" in repr(planner["model_patches"]), planner["model_patches"]
+
+
+@pytest.fixture
+def spark_model(model, monkeypatch):
+    """The actual pinned standalone generic dispatcher on native CPU Krea 2.
+
+    H3-specific imports and CUDA kernel execution are outside this test.
+    """
+    import ast
+    from types import ModuleType, SimpleNamespace
+    import comfy
+    source = ROOT / "_spark" / "nodes.py"
+    if not source.is_file():
+        pytest.skip("pinned Spark-Attn source not installed")
+    provider = ModuleType("test_real_slrd_spark.nodes")
+    monkeypatch.setitem(sys.modules, provider.__name__, provider)
+    provider.__dict__.update(comfy=comfy, torch=torch, logging=logging,
+                             MiniMaxH3Model=(), HEAD_DIM=128, BLOCK_SIZE=64,
+                             SparkAttnPatch=object, SparkAttnExtension=object,
+                             ck=SimpleNamespace(sol_attn_is_available=lambda device: False))
+    names = {"SparseAttnPatch", "make_attention_override", "install_override",
+             "make_chunked_override", "apply_block_sparse_attention", "_ineligible"}
+    tree = ast.parse(source.read_text())
+    body = [node for node in tree.body if getattr(node, "name", None) in names]
+    assert {node.name for node in body} == names
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(source), "exec"), vars(provider))
+    return provider.apply_block_sparse_attention(
+        model, tau=1.3, topk_ratio=0.2, vsa=False, spark_attn=True,
+        start_percent=0.2, end_percent=0.8, min_tokens=0, dense_blocks=set(),
+        sink_conditioning="off", extra_tokens=0, verbose=False)
+
+
+@pytest.mark.parametrize("kind", ["feature", "rediverse"])
+def test_prompt_weighting_with_spark_attn_and_companions(
+        caplog, spark_model, workspace, scale_locked, kind):
+    mappings, nag, _, cond, settings = scale_locked
+    override = spark_model.model_options["transformer_options"]["optimized_attention_override"]
+    assert nag.override_route(override).kind == "spark_attn"
+    # Preserve text mass, as in the selective token-odds guidance operator.
+    from dataclasses import replace
+    token = replace(settings.asag.token_guidance, mass_policy="preserve_text_mass")
+    settings = replace(settings, asag=replace(settings.asag, token_guidance=token))
+    scale_locked = (*scale_locked[:-1], settings)
+    if kind == "feature":
+        guided, = ModeExplorer().apply(spark_model, adaptive=False, diagnostics=True)
+    else:
+        guided = rediverse(spark_model, diagnostics=True)
+    request, manifest, report = _sample(scale_locked, guided, caplog)
+    trace, = traces(caplog)
+    if kind == "feature":
+        assert trace["feature_reference_dit_calls"] >= 1, trace
+    else:
+        assert trace["rediverse"]["adapted_evaluations"] == 1, trace
+    assert manifest["stages"][0]["counts"]["token_guided_calls"] > 0
+    assert spark_model.model_options["transformer_options"]["optimized_attention_override"] is override

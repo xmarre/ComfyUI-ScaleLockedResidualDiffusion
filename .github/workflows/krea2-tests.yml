@@ -25,6 +25,8 @@ on:
       - "tests/test_krea2_controls.py"
       - "tests/smoke_krea2_native.py"
       - "krea2_nag.py"
+      - "krea2_spark_attention.py"
+      - "tests/test_krea2_spark_attention.py"
       - "tests/test_krea2_nag_math.py"
       - "tests/smoke_krea2_nag.py"
       - "krea2_asag.py"
@@ -82,6 +84,8 @@ on:
       - "tests/test_krea2_controls.py"
       - "tests/smoke_krea2_native.py"
       - "krea2_nag.py"
+      - "krea2_spark_attention.py"
+      - "tests/test_krea2_spark_attention.py"
       - "tests/test_krea2_nag_math.py"
       - "tests/smoke_krea2_nag.py"
       - "krea2_asag.py"
@@ -132,12 +136,12 @@ jobs:
           # Triton runs the LSE-only reference kernel tests in its CPU interpreter.
           python -m pip install triton==3.9.0
       - name: Compile changed Python
-        run: python -m py_compile krea2_nag.py krea2_asag.py krea2_guidance_ops.py asag_nodes.py krea2_resolution_probe.py krea2_semantic.py semantic_nodes.py krea2_response_probe.py auto_refinement.py krea2_flow.py spectral_progressive.py nodes.py slrd_runtime.py slrd_core.py resolution.py diagnostic_load.py latent_upscale.py
+        run: python -m py_compile krea2_spark_attention.py krea2_nag.py krea2_asag.py krea2_guidance_ops.py asag_nodes.py krea2_resolution_probe.py krea2_semantic.py semantic_nodes.py krea2_response_probe.py auto_refinement.py krea2_flow.py spectral_progressive.py nodes.py slrd_runtime.py slrd_core.py resolution.py diagnostic_load.py latent_upscale.py
       - name: Validate nested-noise coupling
         working-directory: tests
         env:
           ASAG_REQUIRE_TRITON_TESTS: "1"
-        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py test_krea2_asag_resolution.py test_krea2_asag_stage_policy.py test_krea2_semantic.py
+        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py test_krea2_asag_resolution.py test_krea2_asag_stage_policy.py test_krea2_semantic.py test_krea2_spark_attention.py
 
   native-krea2-cpu:
     runs-on: ubuntu-latest
@@ -167,14 +171,20 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: xmarre/ComfyUI-Spectrum-Krea2
-          ref: d60af4142aa62016cd69113d5a13b5ee81aac173
+          ref: e52e22814cc44176d38c570463dd49e63f48b4d2
           path: _spectrum_nag
       - name: Check out ModeExplorer with ReDiverse (companion integration)
         uses: actions/checkout@v4
         with:
           repository: xmarre/ComfyUI-ModeExplorer
-          ref: d4bc5ff334a7825e47cf881095a732c9f2341ecd
+          ref: 6ae9912a8e3f83d79f5322973e7fcd0e49c4f594
           path: _modeexplorer
+      - name: Check out audited Spark-Attn provider
+        uses: actions/checkout@v4
+        with:
+          repository: LacklusterOpsec/ComfyUI-Spark-Attn
+          ref: 44749d56516beec861f6b8d48310721d5b182547
+          path: _spark
       - name: Install real ComfyUI CPU test dependencies
         run: |
           python -m pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu

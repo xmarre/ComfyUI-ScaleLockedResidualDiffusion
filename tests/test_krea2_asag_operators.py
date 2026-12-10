@@ -503,7 +503,7 @@ def test_core_sparse_override_and_patcher_callbacks_are_rejected():
     with pytest.raises(nag.Krea2NAGUnsupported, match="BlockSparseAttention"):
         nag._check_transformer_options({"transformer_options": {"optimized_attention_override": override}})
     patcher = types.SimpleNamespace(callbacks={"on_prepare_state": {"block_sparse_attention": [object()]}})
-    with pytest.raises(nag.Krea2NAGUnsupported, match="every sampling step"):
+    with pytest.raises(nag.Krea2NAGUnsupported, match="callback ownership"):
         nag._check_transformer_options({}, None, patcher)
     with pytest.raises(nag.Krea2NAGUnsupported, match="BlockSparseAttention"):
         nag.check_runtime_composition(patcher, {})
