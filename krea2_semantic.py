@@ -469,6 +469,10 @@ class WildcardProvenance:
     # The workflow node that produced both the text and the record, when the consumer verified that
     # binding in the executed graph: (node id, class type); () when not verified.
     producer: tuple = ()
+    # Original text_sha256 remains the producer record's identity. Routed spans
+    # refer to the received text, with the original region starting at routed_offset.
+    routed_text_sha256: str = ""
+    routed_offset: int = 0
 
     def of(self, key: str) -> tuple:
         return tuple(e for e in self.expansions if e.key == key)
@@ -479,6 +483,9 @@ class WildcardProvenance:
                "untraceable": [{"token": t, "reason": r} for _, t, r in self.untraceable]}
         out["producer"] = ({"node": self.producer[0], "class_type": self.producer[1]} if self.producer
                            else "unverified")
+        if self.routed_text_sha256:
+            out["routed_text_sha256"] = self.routed_text_sha256
+            out["routed_offset"] = self.routed_offset
         return out
 
 
@@ -507,7 +514,7 @@ def parse_wildcard_provenance(record, text: str) -> WildcardProvenance:
             "wildcard_provenance describes another text than the prompt this encoder received (stale or "
             "foreign record, or the processed text was changed between the wildcard processor and this "
             "encoder); connect the processed text and the wildcard_provenance output of the same wildcard "
-            "processor directly")
+            "processor through a supported text route")
     expansions, untraceable = [], []
     try:
         for item in data.get("expansions", ()):
