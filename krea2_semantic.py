@@ -895,6 +895,15 @@ def wildcard_mapping(processed: str, provenance: Optional[WildcardProvenance], i
         for e in provenance.expansions:
             bounds.update((e.start, e.end))
     if inline_weights:
+        if provenance is not None and provenance.untraceable:
+            # Unknown expansion boundaries cannot be protected from the inline grammar.
+            # Even an unrelated, unselected wildcard may have produced annotation syntax.
+            _, token, reason = provenance.untraceable[0]
+            raise SemanticUnsupported(
+                f"inline weighting cannot safely parse this prompt: wildcard expansion {token} has "
+                f"unknown output boundaries ({reason}); expansion text must remain data. "
+                "Move the reference out of the untraceable syntax or use Semantic Text Encode "
+                "with inline_weights disabled")
         nfc_map = _nfc_boundaries(processed, bounds)
         protected = [(nfc_map[e.start], nfc_map[e.end]) for e in provenance.expansions] if provenance else ()
         inline = parse_inline(processed, reserved=reserved, protected=protected)

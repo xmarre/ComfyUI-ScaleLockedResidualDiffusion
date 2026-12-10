@@ -6,10 +6,11 @@ wildcard population, compiled from its source), ``execution.validate_prompt`` an
 Processor feeding the real Scale-Locked encoders (real Krea 2 tokenizer, deterministic stand-in text
 encoder).
 
-The frontend is modelled, not run: a per-node state applies the server's ``impact-node-feedback``
-messages to widgets by name (as ``nodeFeedbackHandler`` does), keeps the record in the node property
-``wildcard_provenance`` and submits it only outside populate mode (as the hidden widget's
-``serializeValue`` does); the saved workflow is the ``extra_pnginfo`` workflow the handler patched.
+The frontend is modelled, not run: a per-node state submits a transient feedback receipt and
+applies the client-scoped ``impact-wildcard-feedback`` pair only for that receipt. The record is
+stored in the node property ``wildcard_provenance`` and submitted only outside populate mode;
+the saved workflow is the ``extra_pnginfo`` workflow the handler patched. The Impact companion's
+JavaScript tests independently exercise the actual feedback ownership module.
 
 Checks: per-generation provenance across queued generations, occurrence identity for identical text
 from different templates, crossed producer wiring, cached re-execution, template switching between
@@ -27,6 +28,7 @@ import logging
 from pathlib import Path
 import sys
 import types
+import uuid
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -110,6 +112,8 @@ class Server:
         self.on_prompt_handlers = []
 
     def send_sync(self, event, data, sid=None):
+        if event == "impact-wildcard-feedback":
+            assert sid == "test", "wildcard feedback must be scoped to the queue client"
         self.messages.append((event, copy.deepcopy(data)))
 
     def send_progress_text(self, *args, **kwargs):
@@ -206,6 +210,8 @@ class Workflow:
                 stored = node["properties"].get("wildcard_provenance", "")
                 if inputs["mode"] != "populate" and stored:
                     inputs["wildcard_provenance"] = stored
+                node["feedback_id"] = uuid.uuid4().hex if inputs["mode"] in ("populate", "reproduce") else ""
+                inputs["wildcard_feedback_id"] = node["feedback_id"]
             prompt[nid] = {"class_type": node["class_type"], "inputs": inputs}
         return prompt
 
@@ -230,15 +236,18 @@ class Workflow:
             node["properties"] = copy.deepcopy(item.get("properties", {}))
 
     def feedback(self, messages):
-        # nodeFeedbackHandler: set the named widget; the provenance widget's setter writes the property.
+        # The real frontend checks node identity and the latest receipt before applying the pair.
         for event, data in messages:
-            if event != "impact-node-feedback" or data["node_id"] not in self.nodes:
+            if event != "impact-wildcard-feedback" or data["node_id"] not in self.nodes:
                 continue
             node = self.nodes[data["node_id"]]
-            if data["widget_name"] == "wildcard_provenance":
-                node["properties"]["wildcard_provenance"] = data["value"]
-            else:
-                node["widgets"][data["widget_name"]] = data["value"]
+            if node.get("feedback_id") != data["feedback_id"]:
+                continue
+            node["feedback_id"] = ""
+            if "populated_text" in data:
+                node["widgets"]["populated_text"] = data["populated_text"]
+                node["properties"]["wildcard_provenance"] = data["wildcard_provenance"]
+            node["widgets"]["mode"] = data["mode"]
 
 
 class Queue:
@@ -262,6 +271,7 @@ class Queue:
         feedback = list(self.server.messages)
         workflow.feedback(feedback)
         prompt = json_data["prompt"]
+        assert all("wildcard_feedback_id" not in n["inputs"] for n in prompt.values())
         valid = asyncio.run(self.execution.validate_prompt(prompt_id, prompt, None))
         assert valid[0], valid
         CAPTURED.clear()

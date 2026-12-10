@@ -15,11 +15,14 @@
   processor could not locate is rejected as a whole. Inline weights on a reference,
   `(__positions__:3@action)`, weight its expansion; with the record connected, the
   expansion's characters are never annotation syntax, and an annotation value or `@name`
-  supplied by an expansion is rejected.
+  supplied by an expansion is rejected. Inline parsing also rejects any untraceable
+  expansion in the record: without output boundaries it cannot guarantee data isolation.
 - **Replay** (with the companion Impact Pack change): Impact Wildcard Processor stores the
   record of each queue-time population in the node and the saved workflow, and submits it in
   `fixed` / `reproduce` mode; a reloaded workflow reproduces the same target rows, and an
-  edited `populated_text` invalidates the stored record.
+  edited `populated_text` invalidates the stored record. Live population feedback is
+  client-scoped and bound to the latest submission of the originating node; text and record
+  are applied together. Foreign, superseded or edited state is not overwritten.
 - **Signed strength.** A group's attention-odds gain can be written as a signed strength `s`,
   gain `2^s`, neutral 0: inline `(phrase:+2)` / `(phrase:-1.5)`, `strength=` in
   `group_overrides`, Token Guidance `strength` and `group_strengths`.

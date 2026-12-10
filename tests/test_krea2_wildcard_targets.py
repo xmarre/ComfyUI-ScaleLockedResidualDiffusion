@@ -406,3 +406,27 @@ def test_impact_partially_untraceable_reference_is_rejected(impact):
         assert [e["token"] for e in data["expansions"]] == ["__colors__"] and len(data["untraceable"]) == 1
         with pytest.raises(sem.SemanticUnsupported, match="1 of its 2 expansion"):
             encode(text, "color: __colors__", rec)
+
+
+@pytest.mark.parametrize("text", [
+    "(portrait:4), soft light",
+    "portrait, soft light",
+    "(portrait:2@subject), soft light",
+])
+def test_untraceable_expansions_fail_closed_before_inline_parsing(text):
+    # The untraceable region could contain an entire annotation, a value, a group name, or
+    # ordinary text. No substring heuristic can distinguish these cases reliably.
+    rec = record(text, [], untraceable=[("__descriptions__", "selected by option syntax")])
+    with pytest.raises(sem.SemanticUnsupported, match="unknown output boundaries"):
+        encode(text, "lighting: soft light", rec, inline=True)
+    # Plain semantic encoding does not interpret expansion characters as inline syntax.
+    assert spans_of(encode(text, "lighting: soft light", rec), "lighting") == [span(text, "soft light")]
+
+
+def test_impact_multiselect_expansion_cannot_inject_inline_weight(impact):
+    impact.wildcard_dict["descriptions"] = ["(portrait:4)"]
+    text, rec = impact.process_with_provenance("{1$$__descriptions__}, soft light", 17)
+    assert text == "(portrait:4), soft light"
+    assert json.loads(rec)["untraceable"][0]["token"] == "__descriptions__"
+    with pytest.raises(sem.SemanticUnsupported, match="unknown output boundaries"):
+        encode(text, "", rec, inline=True)
