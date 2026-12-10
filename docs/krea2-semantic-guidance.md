@@ -75,7 +75,6 @@ fails before sampling, with a message naming the group and phrase, when:
   from the prompt. The occurrence reports `omitted_shared_punctuation_rows` when this
   happens; an occurrence with no selectable rows is rejected;
 - a selected token is a special token;
-- two groups share a token. Overlapping groups are rejected, not merged;
 - the byte reconstruction does not match the tokenizer output. An unsupported tokenizer
   or template fails instead of being guessed.
 
@@ -85,7 +84,37 @@ text stream keeps its length through `txtfusion` and `txtmlp`, and it precedes t
 tokens. So joint-sequence text row `j` is conditioning row `j`.
 
 The `targets_json` output lists each group's rows, subword pieces and occurrence spans.
-The same information is logged when the node runs.
+The same information is logged when the node runs. Groups may share whole conditioning rows;
+the resolver preserves each membership and does not change the prompt. Partial-token boundaries
+remain subject to the checks above.
+
+### Overlapping groups
+
+The runtime computes disjoint regions of rows with the same group membership. For a shared row
+the effective parameters are composed **after** each group's stage, sigma schedule and block
+multiplier are applied:
+
+- `selective_log_odds`: the log gains add (attention-odds multipliers multiply).
+- `independent_residual` with gain parameterization: the coefficients `expm1(effective log gain)`
+  add. With signed coefficients, the effective signed coefficients add directly. The combined
+  residual is bounded once using the existing correction budget.
+
+Each row appears at most once among the execution partitions. A region whose composed parameter
+is zero is neutral; inactive groups contribute nothing. A log-space complement includes neutral
+regions, including exact cancellation. Disjoint groups retain the established execution path.
+The preflight validates composed parameters on shared rows for all schedule weights in [0,1];
+bounds for independent schedules and mixed-sign gain-form residuals can be conservative.
+
+For example, the groups `scene: red stone wall` and `material: stone wall` can coexist.
+A row shared by both receives their composed effective parameters, while the remaining scene
+rows receive only the scene's parameter. Repeating an occurrence within a single group does
+not apply its gain twice.
+
+The diagnostic labels `scene&material` and `scene+scene&material` denote a static
+intersection region and a union of disjoint regions, respectively. Labels identify row
+membership, not independent per-group attribution; the reported total guided mass counts
+each key once. Counterfactual editing merges intersecting character spans before editing.
+
 
 ### Wildcard targets
 
@@ -152,9 +181,8 @@ wildcard names are placeholders.
   `whole_word` apply only to literal phrases.
 - Leading and trailing whitespace of an expanded value is not selected.
 - A nested expansion (`__outer__` whose value contains `__colors__`) can be targeted on
-  either level, but not on both in different groups: the inner value's tokens belong to the
-  outer region, and overlapping groups are rejected. Sibling references inside one parent
-  are disjoint.
+  either or both levels. The inner value's rows are members of both groups when both are
+  targeted; their effective parameters compose as described above.
 - Expanded values are data. Commas, colons, pipes, parentheses and Unicode inside them are
   ordinary text; with inline weights on, they are never annotation syntax. Token boundaries
   are checked as for any target: a value that merges into one token with neighbouring
@@ -506,9 +534,10 @@ partitions continue to use the exact text kernel.
 `auto` resolves to `partitioned` when token guidance is
 active. `backend` and `backend_key_bias` are rejected when the configuration is built.
 
-For each guided block and group, one extra partition attention runs: image queries over the
-group's keys, with an output and LSE. Its arithmetic is linear in the number of image tokens
-times the group size. It is computed over spans of image queries whose outputs for all groups
+For each guided block and executed partition, one extra partition attention runs: image queries over its
+keys, with an output and LSE. Its arithmetic is linear in the number of image tokens
+times the partition size. Overlaps can require more partitions than logical groups, though
+each guided key is evaluated only once per query span. It is computed over spans of image queries whose outputs for all partitions
 fit in `partition_chunk_mb` (default 256 MiB), and the FP32 correction then consumes it chunk
 by chunk. One span's outputs are held at a time; kernel workspace and the correction's FP32
 temporaries come on top of this budget.
@@ -534,7 +563,8 @@ Overhead on GPU at production resolutions has not been measured yet. The run sum
 reports three counters:
 
 - `token_guided_calls`: guided blocks;
-- `token_partition_calls`: logical group partitions, groups × guided blocks;
+- `token_partition_calls`: logical active groups across guided blocks;
+- `token_execution_partitions`: actual disjoint execution partitions across guided blocks;
 - `token_kernel_calls`: actual attention launches.
 - `token_rewrite_blocks` / `token_logsumexp_blocks`: selective blocks per route;
   `token_complement_calls`: complement launches; `token_empty_complements`: log-space blocks
@@ -768,7 +798,7 @@ LoRA or DoRA. Tests cover:
   directly and from the real Impact Pack wildcard engine (when its checkout is available):
   the expansion and not an identical literal copy, repeated references and `first`,
   mixed literal and wildcard phrases, namespaced and case-variant references, nested
-  expansions and overlap rejection, values with commas, colons, pipes, parentheses, escapes
+  expansions and overlap composition, values with commas, colons, pipes, parentheses, escapes
   and non-Latin text, inline weights on a reference (`(__positions__:3@action)`) with the
   value's own syntax characters kept as text, stale, foreign, edited and corrupt records,
   untraceable and missing references, counterfactual edits of the expansion only, and over

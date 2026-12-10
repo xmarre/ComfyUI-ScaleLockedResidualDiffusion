@@ -1156,8 +1156,11 @@ class Krea2NAG:
         its slot, its block multiplier); a group with weight 0 is neutral and gets no partition. With
         consolidation=exact_equal_gain, groups whose effective log gains are equal as floats share one
         partition over the union of their keys (rows sorted); otherwise each group is its own partition
-        (the per-group execution). Cached per (weights, multipliers, device): no per-block tensor work
-        after the first block with the same plan.
+        (the per-group execution). Overlapping groups instead use disjoint
+        membership regions, composing the effective parameter on each row.
+        Members identify region IDs in that case, group IDs otherwise.
+        Cached per (weights, multipliers, device); row unions are also cached
+        independently of the parameter values.
         """
         key = (weights, multipliers, str(device))
         plans = self._token_plans
@@ -1165,6 +1168,23 @@ class Krea2NAG:
         if cached is not None:
             return cached
         token = self._token
+        if token.overlap_regions:
+            # Region IDs, rather than original group IDs, identify disjoint
+            # partitions in this branch. All row gathering stays host-planned.
+            out = []
+            for ids, parameter in token.overlap_partition_plan(weights, multipliers):
+                rows_key = ("token_region_union", ids, str(device))
+                union = self._device_context.get(rows_key)
+                if union is None:
+                    union = torch.tensor(sorted(r for i in ids for r in token.overlap_regions[i][1]),
+                                         dtype=torch.long, device=device)
+                    self._device_context[rows_key] = union
+                out.append((union, parameter, ids))
+            out = tuple(out)
+            if len(plans) >= 512:
+                plans.clear()
+            plans[key] = out
+            return out
         rows = self.token_rows(device)
         slot_of = token.slot_of
         effective = []
@@ -1199,15 +1219,21 @@ class Krea2NAG:
     def token_complement(self, parts: tuple, text_rows: int, device):
         """Text rows outside the execution partitions ``parts`` (sorted, on ``device``); None when empty.
 
-        Cached per partition membership: the complement of a block depends only on which groups act.
+        Cached per partition membership: original group IDs for disjoint groups,
+        region IDs for overlapping groups. Neutral composed regions belong to
+        the complement, even if a group covering them is active.
         """
         members = tuple(sorted(k for _, _, ks in parts for k in ks))
         key = ("token_complement", members, text_rows, str(device))
         cached = self._device_context.get(key)
         if cached is None:
             guided = set()
-            for k in members:
-                guided.update(int(r) for r in self._token_groups[k][1].tolist())
+            if self._token.overlap_regions:
+                for k in members:
+                    guided.update(self._token.overlap_regions[k][1])
+            else:
+                for k in members:
+                    guided.update(int(r) for r in self._token_groups[k][1].tolist())
             rest = [r for r in range(text_rows) if r not in guided]
             cached = (torch.tensor(rest, dtype=torch.long, device=device),) if rest else (None,)
             self._device_context[key] = cached
@@ -1327,6 +1353,7 @@ class Krea2NAG:
         """Expected per-block execution, including blocks with no partition consumer."""
         cfg, plan = self.asag, self.plan
         result = []
+        overlap_active = {}
         for block, reason in enumerate(reasons):
             w = schedule * plan.correction[block]
             corrects = ((plan.global_contrast[block] and cfg.strength * w * ramps[0] > 0.0)
@@ -1335,6 +1362,11 @@ class Krea2NAG:
             token = (bool(weights) and plan.token_active and plan.token[block] > 0.0
                      and any(weights[self._token.slot_of[k]] * multiplier > 0.0
                              for k, multiplier in enumerate(plan.token_groups[block])))
+            if token and self._token.overlap_regions:
+                multipliers = plan.token_groups[block]
+                if multipliers not in overlap_active:
+                    overlap_active[multipliers] = bool(self._token.overlap_partition_plan(weights, multipliers))
+                token = overlap_active[multipliers]
             result.append(("dense" if reason is not None else "spark")
                           if corrects or gain or token or measures else "native")
         return tuple(result)
@@ -2697,7 +2729,12 @@ class _AttentionOverride:
             token_keys = [(kt.index_select(2, rows), vt.index_select(2, rows), log_gain_u)
                           for rows, log_gain_u, _ in token_parts]
             del kt, vt
-            stats.token_partition_calls += sum(len(members) for _, _, members in token_parts)
+            if token.overlap_regions:
+                stats.token_partition_calls += sum(
+                    call.token_weights[token.slot_of[k]] * m > 0.0
+                    for k, m in enumerate(owner.plan.token_groups[block]))
+            else:
+                stats.token_partition_calls += sum(len(members) for _, _, members in token_parts)
             stats.token_execution_partitions += len(token_parts)
             stats.token_guided_calls += 1
         selective = token is not None and token.mode == "selective_log_odds"
@@ -2732,8 +2769,12 @@ class _AttentionOverride:
             entry = stats.token_diagnostics.get(key)
             if entry is None:
                 names = [name for name, _, _ in owner._token_groups]
+                if token.overlap_regions:
+                    names = ["&".join(names[k] for k in membership)
+                             for membership, _ in token.overlap_regions]
                 labels = tuple("+".join(names[m] for m in members) for _, _, members in token_parts)
-                entry = (semantic.new_token_diagnostics(q.device, len(owner._token_groups)),
+                count = len(token_parts) if token.overlap_regions else len(owner._token_groups)
+                entry = (semantic.new_token_diagnostics(q.device, count),
                          ops.new_diagnostics(q.device), labels)
                 stats.token_diagnostics[key] = entry
             token_diag, token_bound = entry[0], entry[1]
@@ -3009,7 +3050,7 @@ class _AttentionOverride:
                 # C = sum_k (g_k - 1) m_Hk (H_k - I), m_Hk = r_k m (adjusted or native text mass m).
                 basis = mass if token.mass_basis == "adjusted" else ops.text_mass(lse_s, lse_i).unsqueeze(-1)
                 token_term = _heads_last(semantic.residual_term(img_c, basis, lse_s, chunk_parts, token_diag,
-                                                                linear=token.signed_coefficients))
+                                                                linear=token.signed_coefficients or bool(token.overlap_regions)))
                 del basis
                 if token.budget == "shared_with_asag":
                     if token_diag is not None:

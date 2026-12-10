@@ -51,6 +51,12 @@ text partition; g_k the group gain after the schedule and block weights):
   own normalization and limit relative to A_ASAG (``budget=independent``) or
   joins the ASAG correction before its bound (``budget=shared_with_asag``).
 
+When groups share keys, the runtime partitions the rows by group membership
+before either operator. Selective log gains sum on shared keys; independent
+residual coefficients sum on shared keys. Each key occurs in one execution
+partition or its complement, never in two. Disjoint groups keep the original
+evaluation path.
+
 A uniform text gain (``text_attention_gain``) multiplies every text key's
 weight by the same factor and leaves the relative weights within the text
 partition unchanged; only a per-group gain changes them.
@@ -993,8 +999,9 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
     expansions from ``wildcards`` through ``mapping``, see ``wildcard_mapping``);
     ``inline`` is a parsed inline-weighted prompt whose clean text is ``text``
     and whose annotations select their own character spans. Explicit and inline
-    groups share one disjointness check. Raises ``SemanticUnsupported`` on any
-    inconsistency.
+    groups may share whole conditioning rows; their memberships are composed
+    by the runtime partition planner. Raises ``SemanticUnsupported`` on any
+    alignment inconsistency.
     """
     if occurrences not in OCCURRENCES:
         raise SemanticUnsupported(f"occurrences must be one of {', '.join(OCCURRENCES)}")
@@ -1033,7 +1040,7 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
         names.add(name)
         plans.append((name, phrases, [(label, a, b, None) for label, a, b in spans], gain, "inline",
                       requests.get(name)))
-    resolved, owner = [], {}
+    resolved = []
     for name, phrases, spans, gain, source, request in plans:
         rows, found = set(), []
         for label, start, stop, expansion in spans:
@@ -1043,13 +1050,6 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
             found.append(Occurrence(label, start, stop, selected, None if origin is None else (
                 origin.token, origin.id, origin.parent, origin.start, origin.end), tuple(omitted)))
             rows.update(selected)
-        for row in rows:
-            if row in owner:
-                raise SemanticUnsupported(
-                    f"target groups {owner[row]!r} and {name!r} share the token at conditioning row {row} "
-                    f"({align.piece(row)!r}); groups must be disjoint (a wildcard expansion and a target "
-                    "inside it, such as a nested wildcard's expansion, are one region: target it in one group)")
-            owner[row] = name
         ordered = tuple(sorted(rows))
         resolved.append(ResolvedGroup(
             name, tuple(phrases), ordered, tuple(align.ids[r + align.end] for r in ordered),
@@ -1383,7 +1383,8 @@ class TokenGuidanceConfig:
     ``groups`` is a tuple of ``(name, rows, gain)``; ``rows`` are conditioning
     rows (= joint text rows). The per-evaluation gain of a block is
     ``exp(w * log gain)`` with ``w`` = sigma-schedule weight x block
-    multiplier, so a zero weight is the exact identity.
+    multiplier, so a zero weight is the exact identity. Overlapping rows
+    are composed over disjoint membership regions after schedule evaluation.
     """
     mode: str
     groups: tuple
@@ -1487,7 +1488,7 @@ class TokenGuidanceConfig:
                 "residual_parameterization=signed_coefficient sets the coefficient of the token residual: it needs "
                 "mode=independent_residual (selective_log_odds is parameterized by attention-odds gains)")
         set_("_neutral", 0.0 if coefficients else 1.0)
-        seen, names, groups = set(), set(), []
+        names, groups = set(), []
         for name, rows, gain in self.groups:
             if coefficients:
                 if isinstance(gain, bool) or not isinstance(gain, (int, float)) or not math.isfinite(gain) \
@@ -1503,11 +1504,8 @@ class TokenGuidanceConfig:
             rows = tuple(int(r) for r in rows)
             if not rows or any(r < 0 or r >= self.metadata.rows for r in rows) or len(set(rows)) != len(rows):
                 raise SemanticUnsupported(f"group {name!r} has invalid conditioning rows")
-            if seen & set(rows):
-                raise SemanticUnsupported(f"group {name!r} overlaps another group")
             if name in names:
                 raise SemanticUnsupported(f"group {name!r} is listed twice")
-            seen |= set(rows)
             names.add(name)
             groups.append((name, tuple(sorted(rows)), float(gain)))
         set_("groups", tuple(groups))
@@ -1579,6 +1577,58 @@ class TokenGuidanceConfig:
         set_("_requests", requested)
         set_("_slot_schedules", tuple(next(sc for sc in active_schedules if sc.window == w) for w in slots))
         set_("_slot_of", tuple(slot_of))
+
+        # Build disjoint row-membership regions once, in active-group index
+        # order. A region identifies the exact groups covering every one of
+        # its rows. Neutral groups cannot affect its membership or execution.
+        by_row = {}
+        for k, (_, rows, _) in enumerate(self.active_groups):
+            for row in rows:
+                by_row.setdefault(row, []).append(k)
+        overlapping = any(len(members) > 1 for members in by_row.values())
+        regions = {}
+        if overlapping:
+            for row, members in sorted(by_row.items()):
+                regions.setdefault(tuple(members), []).append(row)
+        set_("_overlap_regions", tuple((members, tuple(rows)) for members, rows in regions.items()))
+
+    @property
+    def overlap_regions(self) -> tuple:
+        """Static disjoint (group indices, rows) regions, empty for disjoint groups."""
+        return self._overlap_regions
+
+    def overlap_partition_plan(self, weights: tuple, multipliers: tuple) -> tuple:
+        """Host plan of non-neutral regions: (region IDs, effective parameter).
+
+        Selective logits add on a shared row (odds gains multiply). Residuals
+        are linear in their coefficients: add expm1(effective log gain) or the
+        effective signed coefficient. Equal memberships after disabling groups
+        merge automatically; optional exact-equal-gain consolidation can also
+        merge different memberships with the same resulting parameter.
+        """
+        effective = {}
+        residual = self.mode == "independent_residual"
+        for k, ((_, _, value), multiplier) in enumerate(zip(self.active_groups, multipliers)):
+            w = weights[self.slot_of[k]] * multiplier
+            if w > 0.0:
+                p = w * self.parameter(value)
+                if residual and not self.signed_coefficients:
+                    p = math.expm1(p)
+                if p != 0.0:
+                    effective[k] = p
+        classes = {}
+        for index, (membership, _) in enumerate(self.overlap_regions):
+            active = tuple(k for k in membership if k in effective)
+            if not active:
+                continue
+            parameter = math.fsum(effective[k] for k in active)
+            if parameter == 0.0:
+                continue
+            key = parameter if self.consolidation == "exact_equal_gain" else active
+            if key not in classes:
+                classes[key] = ([], parameter)
+            classes[key][0].append(index)
+        return tuple((tuple(ids), p) for ids, p in classes.values())
 
     # -- derived -------------------------------------------------------------
     @property
@@ -1958,7 +2008,10 @@ def summarize_token_diagnostics(entries: dict, config: Optional["TokenGuidanceCo
     One transfer per entry. Per-partition values are reported under their
     partition label: the group name, or ``a+b`` for an exact equal-gain
     partition of several groups (consolidation=exact_equal_gain), whose
-    masses cannot be split by group. Quantities an operator does not produce
+    masses cannot be split by group. For overlapping groups, ``a&b``
+    identifies a disjoint region of shared rows; ``+`` joins disjoint regions.
+    Labels identify static membership, not individual active contributions.
+    Quantities an operator does not produce
     are reported as ``"not_applicable(...)"`` and quantities it produces but
     cannot separate as ``"unavailable(...)"``, never as 0.
     """
@@ -1966,12 +2019,15 @@ def summarize_token_diagnostics(entries: dict, config: Optional["TokenGuidanceCo
         return {}
     keys = sorted(entries)
     host = {key: (entries[key][0].cpu().tolist(), entries[key][1].cpu().tolist()) for key in keys}
-    width = len(next(iter(host.values()))[0])
-    groups = (width - len(TOKEN_DIAG_FIELDS)) // len(TOKEN_GROUP_FIELDS)
-    names = ([g[0] for g in config.active_groups] if config is not None
-             else [f"group{k + 1}" for k in range(groups)])
-    default_labels = tuple(names[k] if k < len(names) else f"group{k + 1}" for k in range(groups))
-    labels = {key: (tuple(entries[key][2]) if len(entries[key]) > 2 else default_labels) for key in keys}
+    # Each block can execute a different number of disjoint regions. Only the
+    # fixed prefix is summed globally; partition tails are joined by label.
+    width = len(TOKEN_DIAG_FIELDS)
+    names = [g[0] for g in config.active_groups] if config is not None else []
+    labels = {}
+    for key in keys:
+        groups = (len(host[key][0]) - width) // len(TOKEN_GROUP_FIELDS)
+        default = tuple(names[k] if k < len(names) else f"group{k + 1}" for k in range(groups))
+        labels[key] = tuple(entries[key][2]) if len(entries[key]) > 2 else default
     selective = config is not None and config.mode == "selective_log_odds"
     shared = config is not None and not selective and config.budget == "shared_with_asag"
     policy = config.mass_policy if config is not None else "coupled"

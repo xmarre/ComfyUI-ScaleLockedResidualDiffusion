@@ -186,8 +186,10 @@ established matching:
 - every whole-word occurrence, or the first only;
 - matched in the clean prompt.
 
-Explicit and inline groups may be combined, but must be disjoint: a token selected by both is
-rejected.
+Explicit and inline groups may be combined, including shared whole-token rows. Each
+shared row receives the sum of the groups' effective log gains (equivalently, the product
+of their effective gains), computed after the individual schedules. Partial-token
+alignment checks remain unchanged. See [overlapping groups](krea2-semantic-guidance.md#overlapping-groups).
 
 The value of a group comes from exactly one source, in this order:
 
@@ -333,7 +335,8 @@ by tolerance:
 - schedules that meet at an evaluation share one;
 - neutral groups (effective gain 1) get none.
 
-`consolidation = off` runs one partition per group. It reproduces the per-group execution of
+`consolidation = off` runs one partition per group for disjoint groups, or per active membership
+region for overlapping groups. It reproduces the per-group execution of
 earlier versions bitwise. Small rounding differences can grow through a nonlinear sampling
 trajectory. Qualify the image-level parity of the two settings on the real model before
 relying on it: see the [qualification protocol](#qualification-protocol), arms B and C.
@@ -844,7 +847,7 @@ encoder.
   [Wildcard targets](krea2-semantic-guidance.md#wildcard-targets).
 - **Real-tokenizer resolution.** Equivalence of the clean prompt with native encoding.
   Occurrence-specific spans for repeated phrases with different gains. Unicode and escape
-  handling. Mid-token spans rejected. Inline/explicit coexistence and overlap rejection.
+  handling. Mid-token spans rejected. Inline/explicit coexistence and overlap composition.
   Equal rows for the inline and explicit forms of the reference configuration.
 - **Equal-gain unions.**
   - Union partitions equal separate group partitions for every mass policy, in FP64, FP32,

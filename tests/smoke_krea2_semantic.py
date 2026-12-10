@@ -95,7 +95,8 @@ def tokenizer_checks(torch, package_name):
     assert first.group("id").rows == ident.occurrences[0].rows
     assert resolve(text, "id: OHWX_PERSON", case_sensitive=False).group("id").rows == ident.rows
     rejects(text, "id: OHWX_PERSON", "does not occur")
-    rejects(text, "a: red hair\nb: hair", "share the token")
+    shared = resolve(text, "a: red hair\nb: hair")
+    assert set(shared.group("b").rows) < set(shared.group("a").rows)
     rejects(text, "a: ohwx", "does not occur")                      # whole word: ohwx is part of ohwx_person
     rejects(text, "a: ohw", "shares the token", whole_word=False)    # inside the token "wx"/" oh"
     rejects("a <|im_end|> b", "a: <|im_end|>", "special token")
@@ -187,11 +188,12 @@ def inline_tokenizer_checks(sem, tok):
     assert meta.group("cafe_au_lait").pieces and meta.group("16_9_frame").gain == 2.0
     decomposed = "(Cafe\u0301:2) au lait"   # NFD input is normalized to NFC before parsing
     assert inline(decomposed)[0].clean == "Café au lait"
-    # Inline and explicit groups coexist; overlap is rejected.
+    # Inline and explicit groups coexist, including shared whole-token rows.
     _, meta = inline("(ohwx_person:3) with red hair", "hair: red hair")
     assert meta.group("ohwx_person").gain == 3.0 and meta.group("hair").gain is None
-    for text, targets, match in (("(ohwx_person:3) with red hair", "id: ohwx_person", "share the token"),
-                                 ("(ohw:2)x_person on a beach", "", "shares the token"),
+    _, overlap = inline("(red hair:3)", "detail: hair")
+    assert set(overlap.group("detail").rows) < set(overlap.group("red_hair").rows)
+    for text, targets, match in (("(ohw:2)x_person on a beach", "", "shares the token"),
                                  ("a (cat) on a mat", "", "not an inline weight"),
                                  ("((cat:2):3)", "", "nested"),
                                  ("(cat:2@g) and (dog:3@g)", "", "different gains"),
@@ -300,6 +302,43 @@ def checks(torch, model, package, package_name):
     assert stats.token_partition_calls == 2 * stats.token_guided_calls
     summary["selective_vs_dense"] = {"max_error": error, "effect": effect,
                                      "token_partition_calls": stats.token_partition_calls}
+
+
+    # A neutral landscape prompt: compare the full native sampler path with
+    # a manually constructed disjoint configuration for each operator.
+    from dataclasses import replace
+    overlap_cond, _, _ = encode.encode(clip, "red stone wall, soft light",
+                                        "scene: red stone wall\nsurface: stone wall",
+                                        True, True, "all", "none", "")
+    overlap_meta = sem.metadata_of(overlap_cond)
+    scene_rows = set(overlap_meta.group("scene").rows)
+    surface_rows = set(overlap_meta.group("surface").rows)
+    assert surface_rows < scene_rows
+    only = tuple(sorted(scene_rows - surface_rows))
+    shared = tuple(sorted(surface_rows))
+    for mode, signed, values, reference_values in (
+        ("selective_log_odds", False, (2., .125), (2., .25)),
+        ("independent_residual", False, (2., .5), (2., 1.5)),
+        ("independent_residual", True, (2., -.5), (2., 1.5)),
+    ):
+        cfg = sem.TokenGuidanceConfig(mode=mode, groups=(
+            ("scene", tuple(sorted(scene_rows)), values[0]), ("surface", shared, values[1])),
+            metadata=overlap_meta, diagnostics=True,
+            residual_parameterization="signed_coefficient" if signed else "gain")
+        reference = replace(cfg, groups=(("scene_only", only, reference_values[0]),
+                                        ("shared", shared, reference_values[1])))
+        assert cfg.overlap_regions and not reference.overlap_regions
+        settings = _with_token(selective, cfg)
+        a, (a_owner, a_stats) = run(settings, positive=overlap_cond)
+        b, _ = run(_with_token(selective, reference), positive=overlap_cond)
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+        assert a_stats.token_execution_partitions == 2 * a_stats.token_guided_calls
+        d = nag.report_token_guidance(a_owner, "overlap", a_stats)["overall"]
+        assert set(d["groups"]) == {"scene", "scene&surface"}
+        assert 0.0 <= d["mass_native"] <= 1.0
+        if mode == "selective_log_odds":
+            assert a_stats.token_logsumexp_blocks == a_stats.token_guided_calls > 0
+    summary["overlapping_runtime"] = "ok"
 
     # -- Extended range: strong attenuation by log-space recombination; routes and counters -----------
     assert stats.token_rewrite_blocks == stats.token_guided_calls and stats.token_logsumexp_blocks == 0

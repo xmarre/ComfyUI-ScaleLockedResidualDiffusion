@@ -2,6 +2,14 @@
 
 ## New
 
+- **Overlapping semantic groups.** Whole-token rows may be members of multiple groups.
+  Runtime partitions are disjoint membership regions: selective log gains add, and
+  independent residual coefficients add, after the individual schedules and block
+  multipliers. Exact cancellations are neutral. Composed limits are checked before
+  sampling, diagnostic masses count each key once, and the original disjoint-group
+  path remains unchanged. This also applies to nested wildcard references and
+  explicit/inline group intersections.
+
 - **Wildcard targets.** A target phrase that is exactly one wildcard reference
   (`action: __positions__ | __gestures__ | relaxed posture`) selects the tokens of that
   wildcard's expansions in the prompt. Semantic Text Encode and Weighted Prompt Encode take

@@ -45,7 +45,7 @@ class Krea2SemanticTextEncode:
             "targets": ("STRING", {"multiline": True, "default": "",
                 "tooltip": "One target group per line: 'name: phrase | phrase'. A line without a name prefix is "
                            "named group1, group2, ... Phrases are matched in the prompt (whole words by default); "
-                           "every subword token of every occurrence is selected. Groups must not share tokens. "
+                           "every subword token of every occurrence is selected. Shared rows compose the groups' effective parameters. "
                            "Empty: plain encoding without targets."}),
             "case_sensitive": ("BOOLEAN", {"default": True}),
             "whole_word": ("BOOLEAN", {"default": True,
@@ -517,7 +517,7 @@ class Krea2TokenGuidance:
                 "consolidation": (list(semantic.CONSOLIDATIONS), {"default": "off",
                     "tooltip": "exact_equal_gain: groups whose effective gain is equal at a block share one "
                                "attention partition over the union of their keys (the same operator, fewer "
-                               "launches; equal up to kernel rounding). off: one partition per group."}),
+                               "launches; equal up to kernel rounding). off: one partition per group or disjoint overlap region."}),
                 "provenance": (list(semantic.PROVENANCE_MODES), {"default": "off",
                     "tooltip": "Experimental provenance of every guided pass (prompts, resolved rows, effective "
                                "configuration, stage, resolution, sigmas, attention route, implementation "
@@ -642,7 +642,7 @@ class Krea2WeightedPromptEncode:
             "targets": ("STRING", {"multiline": True, "default": "",
                 "tooltip": "Optional explicit target groups ('name: phrase | __wildcard__'), matched in the clean "
                            "prompt (every whole-word occurrence; a wildcard reference selects its expansions); "
-                           "they must not share tokens with annotations."}),
+                           "shared rows compose the groups' effective parameters."}),
             "wildcard_provenance": (WILDCARD_PROVENANCE_TYPE, {"forceInput": True, "tooltip": _PROVENANCE_TOOLTIP}),
         }, "hidden": _GRAPH_HIDDEN}
 
@@ -690,7 +690,7 @@ class Krea2PromptWeighting:
                 "consolidation": (list(semantic.CONSOLIDATIONS), {"default": "exact_equal_gain", "advanced": True,
                     "tooltip": "exact_equal_gain: groups with exactly equal effective gains share one attention "
                                "partition (same operator, fewer launches; equal to off up to rounding). off: one "
-                               "partition per group (the earlier execution, and per-group diagnostics)."}),
+                               "partition per group or disjoint overlap region (per-partition diagnostics)."}),
                 "selective_route": (list(semantic.SELECTIVE_ROUTES), {"default": "auto", "advanced": True,
                     "tooltip": _ROUTE_TOOLTIP}),
             },
