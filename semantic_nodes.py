@@ -45,7 +45,7 @@ class Krea2SemanticTextEncode:
             "targets": ("STRING", {"multiline": True, "default": "",
                 "tooltip": "One target group per line: 'name: phrase | phrase'. A line without a name prefix is "
                            "named group1, group2, ... Phrases are matched in the prompt (whole words by default); "
-                           "every subword token of every occurrence is selected. Groups must not share tokens. "
+                           "every subword token of every occurrence is selected. Shared rows compose the groups' effective parameters. "
                            "Empty: plain encoding without targets."}),
             "case_sensitive": ("BOOLEAN", {"default": True}),
             "whole_word": ("BOOLEAN", {"default": True,
@@ -642,7 +642,7 @@ class Krea2WeightedPromptEncode:
             "targets": ("STRING", {"multiline": True, "default": "",
                 "tooltip": "Optional explicit target groups ('name: phrase | __wildcard__'), matched in the clean "
                            "prompt (every whole-word occurrence; a wildcard reference selects its expansions); "
-                           "they must not share tokens with annotations."}),
+                           "shared rows compose the groups' effective parameters."}),
             "wildcard_provenance": (WILDCARD_PROVENANCE_TYPE, {"forceInput": True, "tooltip": _PROVENANCE_TOOLTIP}),
         }, "hidden": _GRAPH_HIDDEN}
 

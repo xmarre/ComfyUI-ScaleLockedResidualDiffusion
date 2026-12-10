@@ -714,6 +714,33 @@ class ASAGConfig:
                             f"log-odds offset beyond +/-{MAX_LOG_ODDS_OFFSET:g}")
                     # An effective selective gain below semantic.REWRITE_MIN_EFFECTIVE_GAIN is not rejected:
                     # the runtime evaluates that block by log-space recombination (exact, no cancellation).
+                # Bound the composed parameter on every shared row for all
+                # possible schedule weights in [0,1]. Linear parameters sharing
+                # a slot are correlated; gain-form residuals use monotone
+                # coefficient bounds, which are conservative for mixed signs.
+                if tg.overlap_regions:
+                    peaks = tuple(tg.parameter(value) * m
+                                  for (_, _, value), m in zip(tg.active_groups, multipliers))
+                    gain_residual = tg.mode == "independent_residual" and not tg.signed_coefficients
+                    limit = (math.expm1(MAX_LOG_ODDS_OFFSET) if gain_residual else
+                             MAX_TOKEN_RESIDUAL_COEFFICIENT if tg.signed_coefficients else MAX_LOG_ODDS_OFFSET)
+                    for members, _ in tg.overlap_regions:
+                        if len(members) < 2:
+                            continue
+                        if gain_residual:
+                            values = [math.expm1(peaks[k]) for k in members]
+                        else:
+                            by_slot = {}
+                            for k in members:
+                                by_slot.setdefault(tg.slot_of[k], []).append(peaks[k])
+                            values = [math.fsum(items) for items in by_slot.values()]
+                        if (math.fsum(max(0.0, v) for v in values) > limit
+                                or math.fsum(min(0.0, v) for v in values) < -limit):
+                            names = ", ".join(tg.active_groups[k][0] for k in members)
+                            raise ASAGUnsupported(
+                                f"overlapping token groups {names} at block {index} exceed the supported "
+                                f"composed {'residual coefficient' if gain_residual or tg.signed_coefficients else 'log-odds offset'} "
+                                f"bound +/-{limit:g}")
             # Per block: the largest group multiplier (> 0 where some group can act).
             token = tuple(max(m) if m else 0.0 for m in token_groups)
             if not any(m > 0.0 for m in token):
