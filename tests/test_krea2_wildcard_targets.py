@@ -127,16 +127,22 @@ def test_expansion_text_is_data(value):
     assert "".join(meta.group("action").pieces).strip() == tokenized[start:end]
 
 
-def test_nested_expansions_and_overlap_rejection():
+def test_nested_expansions_preserve_shared_group_memberships():
     text = "a woman wearing black boots while sitting, park"
     outer = span(text, "wearing black boots while sitting")
     rec = record(text, [("__outer__", *outer, None), ("__colors__", *span(text, "black"), 0),
                         ("__positions__", *span(text, "sitting"), 0)])
     assert spans_of(encode(text, "c: __colors__", rec), "c") == [span(text, "black")]
     assert spans_of(encode(text, "o: __outer__", rec), "o") == [outer]
-    # A recursive reference and its parent are one region: two groups would share tokens.
-    with pytest.raises(sem.SemanticUnsupported, match="nested wildcard"):
-        encode(text, "o: __outer__\nc: __colors__", rec)
+    # Parent and child retain their independent occurrence sets, including shared rows.
+    both = encode(text, "o: __outer__\nc: __colors__", rec)
+    assert set(both.group("c").rows) < set(both.group("o").rows)
+    assert spans_of(both, "o") == [outer]
+    assert spans_of(both, "c") == [span(text, "black")]
+    literal = encode(text, "o: __outer__\nc: black", rec)
+    assert literal.group("c").rows == both.group("c").rows
+    edited, edits = sem.counterfactual_text(text, both, "replace", "outdoors")
+    assert edited == "a woman outdoors, park" and len(edits) == 1
     # Siblings inside one parent are disjoint.
     meta = encode(text, "c: __colors__\np: __positions__", rec)
     assert spans_of(meta, "p") == [span(text, "sitting")]

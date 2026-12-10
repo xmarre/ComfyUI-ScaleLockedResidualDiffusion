@@ -192,7 +192,7 @@ def test_token_config_validation():
     assert _token(groups=(("id", (2, 3), 2.0 ** -8),)).active_groups          # extended range: strength -8
     assert _token(groups=(("id", (2, 3), 256.0),)).active_groups              # strength +8
     for bad in ((("id", (2, 3), 0.003),), (("id", (2, 3), 300.0),), (("id", (2, 3), 0.0),),
-                (("id", (2, 3), -0.5),), (("id", (2, 99), 1.1),), (("a", (2, 3), 1.1), ("b", (3,), 1.1)),
+                (("id", (2, 3), -0.5),), (("id", (2, 99), 1.1),), (("a", (2, 3), 1.1), ("a", (3,), 1.1)),
                 (("id", (), 1.1),), (("id", (2, 2), 1.1),), (("id", (2,), float("nan")),)):
         with pytest.raises(sem.SemanticUnsupported):
             _token(groups=bad)
@@ -767,3 +767,131 @@ def test_evaluation_sigma_snapshot_is_one_transfer_per_evaluation(monkeypatch):
     assert nag.evaluation_sigmas(options) == (0.25,)
     assert nag.evaluation_sigmas({"sigmas": torch.tensor([0.75])}) == (0.75,)
     assert len(calls) == 3
+
+
+# Overlaps are resolved to disjoint key sets before either attention operator.
+@pytest.mark.parametrize("consolidation", sem.CONSOLIDATIONS)
+@pytest.mark.parametrize("weights,multipliers", [
+    ((1.0, 1.0), (1.0, 1.0, 1.0)),
+    ((1.0, 0.5), (1.0, 2.0, 0.0)),
+    ((1.0, 0.0), (1.0, 1.0, 1.0)),
+    ((0.4, 0.7), (0.5, 1.0, 0.75)),
+])
+def test_overlapping_selective_matches_dense_per_key_bias(consolidation, weights, multipliers):
+    groups = (("scene", (0, 1, 2), 4.0), ("surface", (2, 3, 4), 0.25),
+              ("light", (4, 5), 2.0))
+    token = _token(mode="selective_log_odds", groups=groups, consolidation=consolidation,
+                   group_overrides=(sem.GroupOverride("surface", sigma_start=0.8),))
+    owner = _PartitionOwner(token)
+    plans = nag.Krea2NAG.token_partitions(owner, weights, multipliers, "cpu")
+    assert plans is nag.Krea2NAG.token_partitions(owner, weights, multipliers, "cpu")
+    q, kt, vt, _, _ = _qkv(513, lt=12)
+    native, lse = _attn(q, kt, vt)
+    bias = torch.zeros(12, dtype=torch.float64)
+    for k, (_, rows, gain) in enumerate(groups):
+        bias[list(rows)] += weights[token.slot_of[k]] * multipliers[k] * math.log(gain)
+    actual_bias = torch.zeros_like(bias)
+    selected = set()
+    parts = []
+    for rows, value, _ in plans:
+        assert selected.isdisjoint(rows.tolist())
+        selected.update(rows.tolist())
+        actual_bias[rows] = value
+        h, l = _attn(q, kt[:, :, rows], vt[:, :, rows])
+        parts.append((h, l, value))
+    torch.testing.assert_close(actual_bias, bias, atol=1e-14, rtol=0)
+    other = nag.Krea2NAG.token_complement(owner, plans, 12, "cpu")
+    assert other.tolist() == sorted(set(range(12)) - selected)
+    if weights == (1.0, 1.0):
+        assert 2 in other.tolist()   # 4 * 0.25 cancels exactly, not a duplicate guided key
+    complement = _attn(q, kt[:, :, other], vt[:, :, other])
+    expected, expected_lse = _attn(q, kt, vt, bias)
+    for policy in sem.MASS_POLICIES:
+        result = sem.selective_logsumexp(parts, complement, policy, native=True)
+        reference_t = native if policy == "mass_only" else expected
+        reference_lse = lse if policy == "preserve_text_mass" else expected_lse
+        torch.testing.assert_close(result[0].double(), reference_t, atol=3e-6, rtol=0)
+        torch.testing.assert_close(result[1], reference_lse, atol=1e-12, rtol=0)
+        if sem.rewrite_qualified(p for _, p, _ in plans):
+            rewrite = sem.selective_partition(native, lse, parts, policy)
+            torch.testing.assert_close(rewrite[0].double(), reference_t, atol=3e-6, rtol=0)
+            torch.testing.assert_close(rewrite[1], reference_lse, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("consolidation", sem.CONSOLIDATIONS)
+@pytest.mark.parametrize("signed", [False, True])
+def test_overlapping_residual_matches_sum_of_independent_group_terms(consolidation, signed):
+    values = (2.0, -0.5, -1.5) if signed else (2.0, 0.25, 0.25)
+    groups = tuple((name, rows, value) for name, rows, value in zip(
+        ("scene", "surface", "light"), ((0, 1, 2), (2, 3, 4), (4, 5)), values))
+    token = _token(mode="independent_residual", groups=groups, consolidation=consolidation,
+                   residual_parameterization="signed_coefficient" if signed else "gain",
+                   group_overrides=(sem.GroupOverride("surface", sigma_start=0.8),))
+    weights, multipliers = (0.7, 0.9), (0.5, 1.0, 0.8)
+    owner = _PartitionOwner(token)
+    plans = nag.Krea2NAG.token_partitions(owner, weights, multipliers, "cpu")
+    q, kt, vt, ki, vi = _qkv(514, lt=12)
+    _, lt = _attn(q, kt, vt)
+    image, li = _attn(q, ki, vi)
+    mass = ops.text_mass(lt, li, 0.2).unsqueeze(-1)
+    parts = []
+    seen = set()
+    for rows, p, _ in plans:
+        assert seen.isdisjoint(rows.tolist())
+        seen.update(rows.tolist())
+        h, l = _attn(q, kt[:, :, rows], vt[:, :, rows])
+        parts.append((h, l, p))
+    got = sem.residual_term(image.float(), mass, lt, parts, linear=True)
+    ref = torch.zeros_like(image)
+    for k, (_, rows, value) in enumerate(groups):
+        w = weights[token.slot_of[k]] * multipliers[k]
+        coefficient = w * value if signed else math.expm1(w * math.log(value))
+        h, l = _attn(q, kt[:, :, list(rows)], vt[:, :, list(rows)])
+        ref += coefficient * torch.exp(l - lt).unsqueeze(-1) * mass * (h - image)
+    torch.testing.assert_close(got.double(), ref, atol=3e-6, rtol=1e-5)
+
+
+def test_overlapping_regions_cancellation_and_stage_restriction():
+    groups = (("scene", (1, 2), 4.0), ("surface", (1, 2), 0.25))
+    token = _token(mode="selective_log_odds", groups=groups)
+    owner = _PartitionOwner(token)
+    assert nag.Krea2NAG.token_partitions(owner, (1.0,), (1.0, 1.0), "cpu") == ()
+    staged = _token(mode="selective_log_odds", groups=groups,
+                    group_overrides=(sem.GroupOverride("scene", stage_scope="planner_only"),
+                                     sem.GroupOverride("surface", stage_scope="refinement_only")))
+    planner = staged.for_stage("planner", True)
+    final = staged.for_stage("final", True)
+    assert not planner.overlap_regions and planner.active_groups == groups[:1]
+    assert not final.overlap_regions and final.active_groups == groups[1:]
+    assert staged.overlap_regions
+
+
+def test_overlapping_composed_parameter_bounds():
+    def plan(mode, values, blocks, signed=False):
+        token = _token(mode=mode, groups=(("scene", (1, 2), values[0]), ("surface", (2, 3), values[1])),
+                       blocks=blocks, residual_parameterization="signed_coefficient" if signed else "gain")
+        return asag.ASAGConfig(strength=0.0, execution="partitioned", token_guidance=token).plan(3, "planner")
+    with pytest.raises(asag.ASAGUnsupported, match="composed log-odds offset"):
+        plan("selective_log_odds", (256.0, 256.0), "all:3")
+    assert plan("selective_log_odds", (256.0, 1.0 / 256.0), "all:3").token_active
+    with pytest.raises(asag.ASAGUnsupported, match="composed residual coefficient"):
+        plan("independent_residual", (8.0, 8.0), "all:3", signed=True)
+    with pytest.raises(asag.ASAGUnsupported, match="composed residual coefficient"):
+        plan("independent_residual", (256.0, 256.0), "all:5.4")
+
+
+def test_overlap_diagnostics_variable_partition_counts():
+    token = _token(mode="selective_log_odds", groups=(("scene", (1, 2), 2.0), ("surface", (2, 3), 3.0)))
+    entries = {}
+    for key, labels, masses in (((0, 0), ("scene", "scene&surface", "surface"), (1., 2., 3.)),
+                                ((0, 1), ("scene+scene&surface",), (4.,))):
+        vec = sem.new_token_diagnostics("cpu", len(labels))
+        vec[sem.TOKEN_DIAG["mass_samples"]] = 10
+        vec[sem.TOKEN_DIAG["mass_native"]] = sum(masses)
+        for k, mass in enumerate(masses):
+            vec[sem.token_group_index(k, "mass_native")] = mass
+        entries[key] = (vec, ops.new_diagnostics("cpu"), labels)
+    out = sem.summarize_token_diagnostics(entries, token)["overall"]
+    assert out["mass_native"] == pytest.approx(0.5)
+    assert out["groups"]["scene&surface"]["mass_native"] == pytest.approx(0.1)
+    assert out["groups"]["scene+scene&surface"]["mass_native"] == pytest.approx(0.2)
