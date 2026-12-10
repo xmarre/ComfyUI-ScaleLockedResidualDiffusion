@@ -11,6 +11,7 @@ quality, GPU backends or speed.
 """
 import argparse
 import importlib.util
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -300,6 +301,62 @@ def checks(torch, model, package, package_name):
     summary["selective_vs_dense"] = {"max_error": error, "effect": effect,
                                      "token_partition_calls": stats.token_partition_calls}
 
+    # -- Extended range: strong attenuation by log-space recombination; routes and counters -----------
+    assert stats.token_rewrite_blocks == stats.token_guided_calls and stats.token_logsumexp_blocks == 0
+    extended = {}
+    for label, gains, changes in (
+            ("strength", {"id": 2.0 ** -6, "hair": 2.0 ** 3},
+             dict(group_strengths="id=-6, hair=+3")),
+            ("bound", {"id": 2.0 ** -30, "hair": 1.0},                # 3.75 x (-8): log offset -20.8
+             dict(group_strengths="id=-8", blocks="all:3.75")),
+            ("forced", {"id": 1.3, "hair": 0.7},
+             dict(group_gains="id=1.3, hair=0.7", selective_route="logsumexp"))):
+        groups.clear()
+        groups.update(gains)
+        settings = token_settings(mode="selective_log_odds", gain=1.0, execution="partitioned",
+                                  **dict(dict(group_gains=""), **changes))
+        got_x, (_, x_stats) = run(settings)
+        ref_x, _ = run(None, override=dense_override)
+        error_x = float((got_x - ref_x).abs().max())
+        assert torch.isfinite(got_x).all() and error_x < 1e-4 * max(1.0, float(ref_x.abs().max())), (label, error_x)
+        assert x_stats.token_logsumexp_blocks == x_stats.token_guided_calls > 0 and x_stats.token_rewrite_blocks == 0
+        # The guided keys plus their complement are every text key: one complement call per block.
+        assert x_stats.token_complement_calls == x_stats.token_guided_calls
+        extended[label] = {"max_error": error_x, "effect": float((ref_x - native).abs().max()),
+                           "logsumexp_blocks": x_stats.token_logsumexp_blocks}
+    # Forced log-space at rewrite-qualified gains reproduces the rewrite's output (FP32 rounding only).
+    forced_x, _ = run(token_settings(mode="selective_log_odds", gain=1.0, execution="partitioned",
+                                     group_gains="id=1.3, hair=0.7", selective_route="logsumexp"))
+    assert float((forced_x - got).abs().max()) < 1e-4 * max(1.0, float(got.abs().max()))
+    # A gain and a signed strength name the same operator: 2 ** -1 == 0.5.
+    by_gain, _ = run(token_settings(mode="selective_log_odds", gain=0.5, execution="partitioned"))
+    by_strength, _ = run(token_settings(mode="selective_log_odds", gain=1.0, strength=-1.0, execution="partitioned"))
+    assert torch.equal(by_gain, by_strength)
+    groups.clear()
+    groups.update({"id": 1.3, "hair": 0.7})
+    summary["extended_range"] = extended
+
+    # -- Wildcard target: the recorded expansion, not the identical literal text --------------------
+    wild_text = "red hair, a woman with red hair"
+    start = wild_text.rindex("red hair")
+    record = json.dumps({"format": "wildcard_provenance", "version": 1, "provider": "smoke",
+                         "text_sha256": hashlib.sha256(wild_text.encode()).hexdigest(), "text_length": len(wild_text),
+                         "expansions": [{"id": 0, "parent": None, "token": "__hair__", "key": "hair",
+                                         "start": start, "end": start + 8, "text": "red hair"}], "untraceable": []})
+    wild_cond, _, wild_report = encode.encode(clip, wild_text, "hair: __hair__", True, True, "all", "none", "",
+                                              wildcard_provenance=record)
+    wild_meta = sem.metadata_of(wild_cond)
+    literal = sem.resolve(clip.tokenizer, clip.tokenize(wild_text), wild_text, sem.parse_targets("hair: red hair"))
+    assert len(wild_meta.group("hair").rows) == 2 and set(wild_meta.group("hair").rows) < set(literal.group("hair").rows)
+    assert min(wild_meta.group("hair").rows) > max(literal.group("hair").rows[:2])
+    assert json.loads(wild_report)["wildcard_provenance"]["expansions"][0]["token"] == "__hair__"
+    try:
+        encode.encode(clip, wild_text + ".", "hair: __hair__", True, True, "all", "none", "", wildcard_provenance=record)
+        raise AssertionError("a record of another text must be rejected")
+    except ValueError as exc:
+        assert "another text" in str(exc)
+    summary["wildcard_target_rows"] = list(wild_meta.group("hair").rows)
+
     # -- Neutral parity: gain 1 installs nothing beyond ASAG; out-of-window token gain is ASAG alone ----
     base_asag = asag_settings(preset="advanced", strength=1.5, reference_mode="zero_conditioning",
                               execution="partitioned", text_attention_gain=1.25)
@@ -328,6 +385,20 @@ def checks(torch, model, package, package_name):
                               diagnostics=True, consolidation="off")
     res_out, (r_owner, r_stats) = run(residual)
     assert not torch.equal(res_out, asag_only)
+    # Signed residual coefficient: c = g - 1 is the gain form's operator; negative c and c = 0 are valid.
+    by_coefficient, _ = run(token_settings(base_asag, mode="independent_residual", gain=1.0, correction_limit=0.05,
+                                           consolidation="off", residual_parameterization="signed_coefficient",
+                                           residual_coefficient=0.5))
+    by_gain_form, _ = run(token_settings(base_asag, mode="independent_residual", gain=1.5, correction_limit=0.05,
+                                         consolidation="off"))
+    assert float((by_coefficient - by_gain_form).abs().max()) < 1e-5 * max(1.0, float(by_gain_form.abs().max()))
+    negative, (_, neg_stats) = run(token_settings(base_asag, mode="independent_residual", gain=1.0,
+                                                  correction_limit=0.05, residual_parameterization="signed_coefficient",
+                                                  group_coefficients="id=-0.75, hair=0.25"))
+    assert torch.isfinite(negative).all() and not torch.equal(negative, asag_only) and neg_stats.token_guided_calls > 0
+    zero, (z_owner, _) = run(token_settings(base_asag, mode="independent_residual", gain=1.0,
+                                            residual_parameterization="signed_coefficient", residual_coefficient=0.0))
+    assert torch.equal(zero, asag_only) and z_owner._token is None
     diag = nag.report_token_guidance(r_owner, "smoke", r_stats)["overall"]
     assert diag["realized_rms"] <= diag["requested_rms"] + 1e-12 and diag["bound_active_fraction"] > 0.0
     assert diag["mass_adjusted"] > diag["mass_native"] > 0.0  # text_attention_gain 1.25 raises target mass
@@ -709,6 +780,19 @@ def weighting_sampler_checks(torch, model, package, nodes_module, clip, requests
         kept = token_node.apply(tg_cond, **dict(_token_defaults(package), mode="independent_residual", gain=1.2,
                                                 mass_policy="preserve_text_mass", execution="partitioned"))[0]
         assert kept.asag.token_guidance.mass_policy == "coupled"
+        kept = token_node.apply(tg_cond, **dict(_token_defaults(package), mode="independent_residual", gain=1.2,
+                                                selective_route="logsumexp", residual_coefficient=-0.5,
+                                                execution="partitioned"))[0].asag.token_guidance
+        assert kept.selective_route == "auto" and not kept.signed_coefficients
+        assert kept.active_groups[0][2] == 1.2
+        kept = token_node.apply(tg_cond, **dict(_token_defaults(package), mode="independent_residual", gain=1.2,
+                                                strength=-1.0, residual_parameterization="signed_coefficient",
+                                                residual_coefficient=-0.5, execution="partitioned"))[0]
+        assert kept.asag.token_guidance.signed_coefficients and kept.asag.token_guidance.active_groups[0][2] == -0.5
+        kept = token_node.apply(tg_cond, **dict(_token_defaults(package), mode="selective_log_odds", gain=1.2,
+                                                residual_parameterization="signed_coefficient",
+                                                execution="partitioned"))[0].asag.token_guidance
+        assert kept.residual_parameterization == "gain" and kept.active_groups[0][2] == 1.2
         out["inactive_preferences"] = "ok"
     finally:
         nag.report_generation_provenance = original_report
@@ -880,7 +964,8 @@ def workflow_checks(package):
     """The example workflow's inputs of this package's nodes match their schemas exactly."""
     checked = []
     for path, key, node in ((path, key, node)
-                            for path in ("krea2-semantic-guidance.api.json", "krea2-prompt-weighting.api.json")
+                            for path in ("krea2-semantic-guidance.api.json", "krea2-prompt-weighting.api.json",
+                                         "krea2-wildcard-targets.api.json")
                             for key, node in json.loads((ROOT / "workflows" / path).read_text()).items()):
         cls = package.NODE_CLASS_MAPPINGS.get(node["class_type"])
         if cls is None:

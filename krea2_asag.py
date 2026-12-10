@@ -94,6 +94,8 @@ PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_sem
 MAX_EFFECTIVE_STRENGTH = 1000.0   # strength (or concept) x its content/competition weight x block x stage
 MAX_LOG_ODDS_OFFSET = 30.0        # |log g| x block x stage
 MAX_TEXT_RESIDUAL = 10.0          # text_residual_strength x block x stage
+# |signed token residual coefficient| x block multiplier (residual_parameterization=signed_coefficient).
+MAX_TOKEN_RESIDUAL_COEFFICIENT = 32.0
 
 # Runtime ranges of the scalar fields. They equal the node widget ranges and
 # also apply to linked inputs and programmatic configurations: every value in
@@ -699,23 +701,19 @@ class ASAGConfig:
         if self.token_active:
             tg = self.token_guidance
             token_groups = tg.group_block_multipliers(blocks)
-            floor = semantic.MIN_SELECTIVE_EFFECTIVE_GAIN
             for index, multipliers in enumerate(token_groups):
-                for (name, _, gain), multiplier in zip(tg.active_groups, multipliers):
-                    if abs(math.log(gain)) * multiplier > MAX_LOG_ODDS_OFFSET:
+                for (name, _, value), multiplier in zip(tg.active_groups, multipliers):
+                    if tg.signed_coefficients:
+                        if abs(value) * multiplier > MAX_TOKEN_RESIDUAL_COEFFICIENT:
+                            raise ASAGUnsupported(
+                                f"token group {name!r} residual coefficient {value:g} x block {index} multiplier "
+                                f"{multiplier:g} exceeds +/-{MAX_TOKEN_RESIDUAL_COEFFICIENT:g}")
+                    elif abs(math.log(value)) * multiplier > MAX_LOG_ODDS_OFFSET:
                         raise ASAGUnsupported(
-                            f"token group {name!r} gain {gain:g} x block {index} multiplier {multiplier:g} gives a "
+                            f"token group {name!r} gain {value:g} x block {index} multiplier {multiplier:g} gives a "
                             f"log-odds offset beyond +/-{MAX_LOG_ODDS_OFFSET:g}")
-                    if (tg.mode == "selective_log_odds" and gain < 1.0
-                            and multiplier * math.log(gain) < math.log(floor) - 1e-12):
-                        # T' = (T + (g-1) r H) / (1 + (g-1) r) cancels for a small effective gain
-                        # g ** (schedule weight x block multiplier) and a group holding most of the
-                        # text mass; the composed gain is bounded, not only the widget value.
-                        raise ASAGUnsupported(
-                            f"selective_log_odds: token group {name!r} gain {gain:g} x block {index} multiplier "
-                            f"{multiplier:g} gives an effective gain {gain ** multiplier:.4g} below {floor:g}, "
-                            "where the selective rewrite loses precision by cancellation; raise the gain, lower "
-                            "the block multiplier, or use independent_residual")
+                    # An effective selective gain below semantic.REWRITE_MIN_EFFECTIVE_GAIN is not rejected:
+                    # the runtime evaluates that block by log-space recombination (exact, no cancellation).
             # Per block: the largest group multiplier (> 0 where some group can act).
             token = tuple(max(m) if m else 0.0 for m in token_groups)
             if not any(m > 0.0 for m in token):

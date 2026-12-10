@@ -1,11 +1,15 @@
 // Krea 2 Token Guidance: grey out controls that have no effect for the chosen mode.
 // Display only: stored values are never changed. The node treats the stored value of an inactive
 // control (projection outside independent_residual with an independent budget, a non-coupled
-// mass_policy outside selective_log_odds) as inactive, logs it, and applies it again when the mode
-// makes the control active. Backend validation stays authoritative for active controls.
+// mass_policy or a forced selective_route outside selective_log_odds, residual coefficients outside
+// residual_parameterization=signed_coefficient, gains and strengths with it) as inactive, logs it,
+// and applies it again when the mode makes the control active. Backend validation stays
+// authoritative for active controls.
 import { app } from "../../scripts/app.js";
 
 const RESIDUAL_ONLY = ["normalization", "correction_limit", "budget", "mass_basis", "projection"];
+const ATTENTION_ODDS = ["gain", "group_gains", "strength", "group_strengths"];
+const COEFFICIENTS = ["residual_coefficient", "group_coefficients"];
 const RETENTIONS = ["orthogonal_retention", "parallel_retention", "expansive_retention", "contractive_retention"];
 
 function widget(node, name) {
@@ -29,6 +33,11 @@ function refresh(node) {
     const projected = independent && widget(node, "projection")?.value === true;
     for (const name of RETENTIONS) setActive(node, name, projected);
     setActive(node, "mass_policy", !residual);
+    setActive(node, "selective_route", !residual);
+    setActive(node, "residual_parameterization", residual);
+    const signed = residual && widget(node, "residual_parameterization")?.value === "signed_coefficient";
+    for (const name of COEFFICIENTS) setActive(node, name, signed);
+    for (const name of ATTENTION_ODDS) setActive(node, name, !signed);
     node.setDirtyCanvas?.(true, true);
 }
 
@@ -36,7 +45,7 @@ app.registerExtension({
     name: "ScaleLocked.Krea2SemanticWidgets",
     nodeCreated(node) {
         if (node.comfyClass !== "Krea2TokenGuidance") return;
-        for (const name of ["mode", "budget", "projection"]) {
+        for (const name of ["mode", "budget", "projection", "residual_parameterization"]) {
             const w = widget(node, name);
             if (!w) continue;
             const original = w.callback;

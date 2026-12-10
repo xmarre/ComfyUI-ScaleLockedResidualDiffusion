@@ -189,7 +189,10 @@ def test_parse_targets():
 def test_token_config_validation():
     assert _token(groups=(("id", (2, 3, 4), 1.0),)).identity
     assert not _token().identity
-    for bad in ((("id", (2, 3), 0.3),), (("id", (2, 99), 1.1),), (("a", (2, 3), 1.1), ("b", (3,), 1.1)),
+    assert _token(groups=(("id", (2, 3), 2.0 ** -8),)).active_groups          # extended range: strength -8
+    assert _token(groups=(("id", (2, 3), 256.0),)).active_groups              # strength +8
+    for bad in ((("id", (2, 3), 0.003),), (("id", (2, 3), 300.0),), (("id", (2, 3), 0.0),),
+                (("id", (2, 3), -0.5),), (("id", (2, 99), 1.1),), (("a", (2, 3), 1.1), ("b", (3,), 1.1)),
                 (("id", (), 1.1),), (("id", (2, 2), 1.1),), (("id", (2,), float("nan")),)):
         with pytest.raises(sem.SemanticUnsupported):
             _token(groups=bad)
@@ -315,18 +318,24 @@ def test_auto_execution_outside_the_token_window_keeps_the_asag_route():
 
 
 def test_selective_composed_attenuation_is_bounded():
+    """Strong composed attenuation is evaluated (log-space recombination), only the log-odds offset is bounded."""
     def plan(gain, blocks, mode="selective_log_odds"):
         token = _token(mode=mode, groups=(("id", (2, 3, 4), gain),), blocks=blocks)
         return asag.ASAGConfig(strength=0.0, execution="partitioned", token_guidance=token).plan(3, "planner")
     assert plan(0.5, "all").token_active
     assert plan(0.8, "all:3").token_active                       # 0.8 ** 3 = 0.512
-    with pytest.raises(asag.ASAGUnsupported, match="effective gain"):
-        plan(0.5, "all:10")                                       # 0.5 ** 10
-    with pytest.raises(asag.ASAGUnsupported, match="effective gain"):
-        plan(0.7, "0:1,1-2:2")                                    # 0.7 ** 2 = 0.49 in blocks 1-2
-    # Reinforcing gains have no cancellation; the residual operator has no denominator.
+    assert plan(0.5, "all:10").token_active                      # 0.5 ** 10: recombination route
+    assert plan(0.7, "0:1,1-2:2").token_active                   # 0.7 ** 2 = 0.49 in blocks 1-2
+    assert plan(2.0 ** -8, "all:5").token_active                 # |log g| x 5 = 27.7 <= 30
+    with pytest.raises(asag.ASAGUnsupported, match="log-odds offset"):
+        plan(2.0 ** -8, "all:6")                                  # 33.3 nats
+    with pytest.raises(asag.ASAGUnsupported, match="log-odds offset"):
+        plan(256.0, "all:6")
     assert plan(4.0, "all:2").token_active
     assert plan(0.5, "all:10", mode="independent_residual").token_active
+    # The route of auto is the earlier qualification region of the rewrite.
+    assert sem.rewrite_qualified([math.log(0.5), 0.0, math.log(4.0)])
+    assert not sem.rewrite_qualified([math.log(0.49)])
 
 
 def test_selective_rewrite_at_the_composed_floor_matches_dense_fp64():
@@ -497,8 +506,9 @@ def test_inline_grammar_spans_names_and_escapes():
 
 @pytest.mark.parametrize("text, match", [
     ("((a:2):3)", "nested"), ("(a (b:2):3)", "nested"), ("(cat)", "not an inline weight"),
-    ("(cat:)", "not an inline weight"), ("(cat:x)", "not an inline weight"), ("(cat:-1)", "not an inline weight"),
-    ("(cat:1e1)", "not an inline weight"), ("(cat:4.5)", "outside"), ("(cat:0.25)", "outside"),
+    ("(cat:)", "not an inline weight"), ("(cat:x)", "not an inline weight"), ("(cat:--1)", "not an inline weight"),
+    ("(cat:1e1)", "not an inline weight"), ("(cat:300)", "outside"), ("(cat:0.001)", "outside"),
+    ("(cat:-9)", "outside"), ("(cat:+8.5)", "outside"), ("(cat:0)", "outside"), ("(cat:+-1)", "not an inline weight"),
     ("(:2)", "empty phrase"), ("(  :2)", "empty phrase"), ("a)", "unbalanced"), ("(a:2", "unbalanced"),
     ("(a:2@bad name)", "not an inline weight"), ("(a:2@g) (b:3@g)", "different gains"),
     ("(a\\:2)", "not an inline weight"), ("(e:2)́", "combining character"),
@@ -581,14 +591,20 @@ def test_mass_policy_and_consolidation_validation():
         _multi(consolidation="approximate")
 
 
-def test_per_group_composed_floor_uses_each_groups_blocks():
+def test_per_group_composed_bound_uses_each_groups_blocks():
     ok = asag.ASAGConfig(strength=0.0, execution="partitioned", token_guidance=_multi(
         group_overrides=(sem.GroupOverride("c", blocks="0:1,1:0"),)))
     plan = ok.plan(2, "planner")
     assert plan.token_groups == ((1.0, 1.0, 1.0), (1.0, 1.0, 0.0)) and plan.token == (1.0, 1.0)
+    # 0.5 ** 1.5 is below the rewrite's region: accepted (recombination route), not rejected.
+    assert asag.ASAGConfig(strength=0.0, execution="partitioned", token_guidance=_multi(
+        group_overrides=(sem.GroupOverride("c", blocks="0:1.5,1:0"),))).plan(2, "planner").token_active
+    groups = (("a", (1, 2), 2.0), ("b", (4,), 2.0), ("c", (6, 7), 2.0 ** -8), ("d", (9,), 1.0))
     with pytest.raises(asag.ASAGUnsupported, match="'c'"):
         asag.ASAGConfig(strength=0.0, execution="partitioned", token_guidance=_multi(
-            group_overrides=(sem.GroupOverride("c", blocks="0:1.5,1:0"),))).plan(2, "planner")
+            groups=groups, group_overrides=(sem.GroupOverride("c", blocks="0:6,1:0"),))).plan(2, "planner")  # 6x8 ln2 > 30
+    assert asag.ASAGConfig(strength=0.0, execution="partitioned", token_guidance=_multi(
+        groups=groups, group_overrides=(sem.GroupOverride("c", blocks="0:5,1:0"),))).plan(2, "planner").token_active
 
 
 def _union_parts(q, kt, vt, classes):
@@ -659,7 +675,7 @@ class _PartitionOwner:
 
     def __init__(self, token):
         self._token = token
-        self._token_groups = tuple((n, torch.tensor(r), math.log(g)) for n, r, g in token.active_groups)
+        self._token_groups = tuple((n, torch.tensor(r), token.parameter(g)) for n, r, g in token.active_groups)
         self._device_context, self._token_plans = {}, {}
 
     def token_rows(self, device):

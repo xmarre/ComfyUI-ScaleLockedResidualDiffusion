@@ -52,12 +52,16 @@ on:
       - "semantic_nodes.py"
       - "krea2_response_probe.py"
       - "tests/test_krea2_semantic.py"
+      - "tests/test_krea2_extended_guidance.py"
+      - "tests/test_krea2_wildcard_targets.py"
+      - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
       - "tests/companion_krea2_semantic_modeexplorer.py"
       - "workflows/krea2-semantic-guidance.api.json"
       - "docs/krea2-semantic-guidance.md"
       - "docs/krea2-prompt-weighting.md"
       - "workflows/krea2-prompt-weighting.api.json"
+      - "workflows/krea2-wildcard-targets.api.json"
       - "js/**"
       - ".github/workflows/krea2-tests.yml"
   push:
@@ -112,12 +116,16 @@ on:
       - "semantic_nodes.py"
       - "krea2_response_probe.py"
       - "tests/test_krea2_semantic.py"
+      - "tests/test_krea2_extended_guidance.py"
+      - "tests/test_krea2_wildcard_targets.py"
+      - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
       - "tests/companion_krea2_semantic_modeexplorer.py"
       - "workflows/krea2-semantic-guidance.api.json"
       - "docs/krea2-semantic-guidance.md"
       - "docs/krea2-prompt-weighting.md"
       - "workflows/krea2-prompt-weighting.api.json"
+      - "workflows/krea2-wildcard-targets.api.json"
       - "js/**"
       - ".github/workflows/krea2-tests.yml"
 
@@ -139,11 +147,18 @@ jobs:
           python -m pip install triton==3.9.0
       - name: Compile changed Python
         run: python -m py_compile tools/benchmark_spark_asag.py krea2_spark_attention.py krea2_nag.py krea2_asag.py krea2_guidance_ops.py asag_nodes.py krea2_resolution_probe.py krea2_semantic.py semantic_nodes.py krea2_response_probe.py auto_refinement.py krea2_flow.py spectral_progressive.py nodes.py slrd_runtime.py slrd_core.py resolution.py diagnostic_load.py latent_upscale.py
+      - name: Check out Impact Pack with wildcard expansion records (companion integration)
+        uses: actions/checkout@v4
+        with:
+          repository: xmarre/ComfyUI-Impact-Pack
+          ref: 8043b6296005bedc5f05490d69c6fc4a3ebd03f5
+          path: _impact
       - name: Validate nested-noise coupling
         working-directory: tests
         env:
           ASAG_REQUIRE_TRITON_TESTS: "1"
-        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py test_krea2_asag_resolution.py test_krea2_asag_stage_policy.py test_krea2_semantic.py test_krea2_spark_attention.py
+          IMPACT_PACK_DIR: ${{ github.workspace }}/_impact
+        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py test_krea2_asag_resolution.py test_krea2_asag_stage_policy.py test_krea2_semantic.py test_krea2_spark_attention.py test_krea2_extended_guidance.py test_krea2_wildcard_targets.py
 
   native-krea2-cpu:
     runs-on: ubuntu-latest

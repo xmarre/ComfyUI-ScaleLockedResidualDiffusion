@@ -24,15 +24,27 @@ text partition; g_k the group gain after the schedule and block weights):
       L'_T = L_T + log(1 + sum_k (g_k - 1) r_k)
            = logsumexp(L_Hk + log g_k ..., L_O)          (O: other text keys)
       T'   = (T + sum_k (g_k - 1) r_k H_k) / (1 + sum_k (g_k - 1) r_k)
+           = exp(L_O - L'_T) H_O + sum_k exp(L_Hk + log g_k - L'_T) H_k
 
   T', L'_T replace T, L_T before ASAG: the global text gain, resolution
   compensation and every ASAG contrast then act on the reweighted text
-  partition (each applied once).
+  partition (each applied once). Two exact evaluations (``selective_route``):
+  the rewrite of the first lines (``rewrite``: the native text partition and
+  the group partitions; it subtracts a group's share for g_k < 1 and loses
+  relative precision as (1 - g) / g when the group holds most of the text
+  mass) and the log-space recombination of the last line (``logsumexp``: the
+  complement partition O and the group partitions, every term non-negative).
+  ``auto`` evaluates a block with the rewrite while every effective gain is
+  at least ``REWRITE_MIN_EFFECTIVE_GAIN`` and with the recombination
+  otherwise.
 
 * ``independent_residual``: the ASAG output is computed unchanged, then::
 
-      C   = sum_k (g_k - 1) m_Hk (H_k - I),   m_Hk = r_k * m
+      C   = sum_k c_k m_Hk (H_k - I),   m_Hk = r_k * m
       out = A_ASAG + bound(C)
+
+  with c_k = g_k - 1 (``residual_parameterization=gain``; c_k > -1) or a
+  signed coefficient c_k (``signed_coefficient``; neutral 0, either sign)
 
   with m the text mass after the global gain and compensation
   (``mass_basis=adjusted``) or the native text mass (``native``). C has its
@@ -63,6 +75,9 @@ except ImportError:  # standalone (tests)
 METADATA_KEY = "krea2_semantic"
 COUNTERFACTUAL_KEY = "krea2_semantic_counterfactual"
 METADATA_VERSION = 2
+# Wildcard expansion provenance consumed by wildcard target references (format of the producer's record).
+WILDCARD_PROVENANCE_FORMAT = "wildcard_provenance"
+WILDCARD_PROVENANCE_VERSION = 1
 TOKENIZER_KEY = "qwen3vl_4b"
 # Qwen2 vocabulary: ids >= 151643 are special / added tokens (<|endoftext|>, <|im_start|>, ...).
 SPECIAL_ID_MIN = 151643
@@ -74,13 +89,21 @@ MASS_BASES = ("adjusted", "native")
 OCCURRENCES = ("all", "first")
 TOKEN_STAGE_SCOPES = ("inherit", "all", "planner_only", "refinement_only", "intermediate_only", "final_only",
                       "planner_and_intermediate")
-# Gain range. Selective gains below 1 subtract a group's share from the text
-# partition; the subtraction loses relative precision as (1 - g) / g for a
-# group that holds nearly all text mass, so gains stay >= 0.5.
-GAIN_RANGE = (0.5, 4.0)
-# Smallest composed gain g ** (schedule weight x block multiplier) of an attenuating selective_log_odds
-# group: the rewrite's denominator 1 + (g - 1) r is then >= 0.5 for every text share r.
-MIN_SELECTIVE_EFFECTIVE_GAIN = 0.5
+# Attention-odds gain g (1 = neutral) and its signed strength s = log2(g) (0 = neutral). Both
+# selective evaluations are exact for every positive gain; the range bounds the requested value
+# (2 ** -8 reduces a group's attention odds 256-fold, 2 ** 8 raises them 256-fold). The composed
+# offset |log g| x block multiplier is bounded separately (krea2_asag.MAX_LOG_ODDS_OFFSET).
+STRENGTH_RANGE = (-8.0, 8.0)
+GAIN_RANGE = (2.0 ** STRENGTH_RANGE[0], 2.0 ** STRENGTH_RANGE[1])
+# Smallest effective gain g ** (schedule weight x block multiplier) that selective_route=auto evaluates
+# with the subtraction rewrite: its denominator 1 + (g - 1) r is then >= 0.5 for every text share r
+# (the configurations accepted before the log-space recombination existed keep their exact output).
+REWRITE_MIN_EFFECTIVE_GAIN = 0.5
+MIN_SELECTIVE_EFFECTIVE_GAIN = REWRITE_MIN_EFFECTIVE_GAIN  # former name
+SELECTIVE_ROUTES = ("auto", "logsumexp")
+# independent_residual coefficient of each group: g - 1 (gain) or a signed coefficient (neutral 0).
+RESIDUAL_PARAMETERIZATIONS = ("gain", "signed_coefficient")
+RESIDUAL_COEFFICIENT_RANGE = (-8.0, 8.0)
 RETENTION_RANGE = (0.0, 4.0)
 PARTITION_CHUNK_MB = 256
 PARTITION_CHUNK_RANGE = (0, 65536)
@@ -94,7 +117,7 @@ MASS_POLICIES = ("coupled", "preserve_text_mass", "mass_only")
 # partition per distinct effective log gain over the union of its groups' keys (exact_equal_gain).
 CONSOLIDATIONS = ("exact_equal_gain", "off")
 PROVENANCE_MODES = ("off", "log", "log_and_file")
-GROUP_OVERRIDE_KEYS = ("gain", "stage", "sigma_start", "sigma_end", "schedule", "blocks")
+GROUP_OVERRIDE_KEYS = ("gain", "strength", "coefficient", "stage", "sigma_start", "sigma_end", "schedule", "blocks")
 _NAME = re.compile(r"^[A-Za-z0-9_\-]+$")
 
 
@@ -145,7 +168,40 @@ def parse_targets(text: str) -> tuple:
 # Inline weighting syntax
 # ---------------------------------------------------------------------------
 _GAIN = re.compile(r"^(?:\d+(?:\.\d*)?|\.\d+)$")
+# A signed value (explicit + or -) is a signed strength s, gain 2 ** s. Gains never carry a sign
+# in the inline grammar, so the two forms cannot be confused.
+_STRENGTH = re.compile(r"^[+-](?:\d+(?:\.\d*)?|\.\d+)$")
 _INLINE_ESCAPES = {"(": "(", ")": ")", ":": ":"}
+
+
+def gain_of_strength(strength: float, label: str = "strength") -> float:
+    """Attention-odds gain ``2 ** strength`` of a signed strength (validated)."""
+    if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not math.isfinite(strength):
+        raise SemanticUnsupported(f"{label} must be a finite number")
+    if not STRENGTH_RANGE[0] <= strength <= STRENGTH_RANGE[1]:
+        raise SemanticUnsupported(
+            f"{label} {strength:g} is outside [{STRENGTH_RANGE[0]:g}, {STRENGTH_RANGE[1]:g}] "
+            f"(gain 2 ** strength in [{GAIN_RANGE[0]:g}, {GAIN_RANGE[1]:g}])")
+    return 2.0 ** float(strength)
+
+
+def check_gain(gain: float, label: str = "gain") -> float:
+    """A validated attention-odds gain (positive, within GAIN_RANGE)."""
+    if isinstance(gain, bool) or not isinstance(gain, (int, float)) or not math.isfinite(gain):
+        raise SemanticUnsupported(f"{label} must be a finite number")
+    if not GAIN_RANGE[0] <= gain <= GAIN_RANGE[1]:
+        raise SemanticUnsupported(
+            f"{label} {gain:g} is outside [{GAIN_RANGE[0]:g}, {GAIN_RANGE[1]:g}] (1 = neutral; for a signed "
+            f"strength use strength values in [{STRENGTH_RANGE[0]:g}, {STRENGTH_RANGE[1]:g}])")
+    return float(gain)
+
+
+def describe_request(request) -> str:
+    """``gain 1.5`` / ``strength -2 (gain 0.25)`` / ``coefficient -0.5`` of a ``(kind, value)`` request."""
+    kind, value = request
+    if kind == "strength":
+        return f"strength {value:+g} (gain {2.0 ** value:g})"
+    return f"{kind} {value:g}"
 
 
 @dataclass(frozen=True)
@@ -157,6 +213,7 @@ class Annotation:
     gain: float
     name: str               # group name: explicit (``@name``) or derived from the phrase
     explicit_name: bool
+    strength: Optional[float] = None   # the signed strength the gain was written as (None: written as a gain)
 
 
 @dataclass(frozen=True)
@@ -165,6 +222,15 @@ class InlinePrompt:
     annotated: str          # the received text (NFC)
     clean: str              # the text the tokenizer receives
     annotations: tuple
+    # Clean-text position of every annotated-text boundary 0..len(annotated) (maps character spans).
+    boundaries: tuple = ()
+
+    def requests(self) -> dict:
+        """``{group: ("gain", g) or ("strength", s)}``: each inline group's value as written."""
+        out = {}
+        for a in self.annotations:
+            out.setdefault(a.name, ("gain", a.gain) if a.strength is None else ("strength", a.strength))
+        return out
 
     def groups(self) -> tuple:
         """``(name, phrases, [(phrase, start, end), ...], gain)`` per group, in first-annotation order.
@@ -184,7 +250,7 @@ class InlinePrompt:
             if len(gains) != 1:
                 raise SemanticUnsupported(
                     f"inline group {name!r} is annotated with different gains ({', '.join(f'{g:g}' for g in sorted(gains))}); "
-                    "a group has one gain: use different group names")
+                    "a group has one gain (a signed strength s is gain 2 ** s): use different group names")
             phrases = tuple(dict.fromkeys(a.phrase for a in items))
             out.append((name, phrases, [(a.phrase, a.start, a.end) for a in items], items[0].gain))
         return tuple(out)
@@ -196,16 +262,24 @@ def _slug(phrase: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", ascii_text).strip("_").lower()[:40].strip("_")
 
 
-def parse_inline(text: str, reserved=()) -> InlinePrompt:
+def parse_inline(text: str, reserved=(), protected=()) -> InlinePrompt:
     """Parse inline attention weights.
 
     Grammar (the text is first normalized to Unicode NFC)::
 
         prompt     := ( literal | escape | annotation )*
         escape     := "\\(" | "\\)" | "\\:"          -> the literal character
-        annotation := "(" body ":" gain [ "@" name ] ")"
-        gain       := digits [ "." digits ] | "." digits
+        annotation := "(" body ":" value [ "@" name ] ")"
+        value      := gain | strength
+        gain       := number                          attention-odds gain (1 = neutral)
+        strength   := ("+" | "-") number              signed strength s: gain 2 ** s (0 = neutral)
+        number     := digits [ "." digits ] | "." digits
         name       := [A-Za-z0-9_-]+
+
+    ``protected`` character spans ``[start, end)`` of ``text`` (after NFC) are
+    data: their characters are literal text even where they would be syntax
+    (wildcard expansions; a ``(`` or ``:`` they contain neither opens an
+    annotation nor separates a value).
 
     ``body`` is any text without unescaped parentheses; it may contain ``:``
     (the gain is the text after the last unescaped ``:``). Leading and
@@ -223,12 +297,32 @@ def parse_inline(text: str, reserved=()) -> InlinePrompt:
         raise SemanticUnsupported("the prompt must be a string")
     text = _nfc(text)
     clean = []          # clean prompt characters
-    spans = []          # (phrase, start, end, gain, name or None)
+    spans = []          # (phrase, start, end, gain, name or None, strength or None)
     body = None         # characters of the open annotation: [(char, escaped), ...]
     opened = 0          # text index of the open '('
+    data = [False] * len(text)
+    for a, b in protected:
+        if not 0 <= a <= b <= len(text):
+            raise SemanticUnsupported("a protected span lies outside the prompt")
+        for k in range(a, b):
+            data[k] = True
+    # boundary[k]: clean position of text boundary k; body characters are placed when their
+    # annotation closes, so their boundaries are recorded relative to the body and fixed up then.
+    boundary = [None] * (len(text) + 1)
+    mid_escape = set()  # boundaries between an escape's backslash and its character (no clean position)
+    pending = []        # (text index, offset within the body) of the open annotation's characters
     i, n = 0, len(text)
     while i < n:
         c = text[i]
+        if data[i]:
+            char, escaped, i = c, True, i + 1
+            if body is not None:
+                pending.append((i - 1, len(body)))
+                body.append((char, escaped))
+            else:
+                boundary[i - 1] = len(clean)
+                clean.append(char)
+            continue
         if c == "\\" and i + 1 < n and text[i + 1] in _INLINE_ESCAPES:
             char, escaped, i = text[i + 1], True, i + 2
         elif c == "(":
@@ -242,44 +336,66 @@ def parse_inline(text: str, reserved=()) -> InlinePrompt:
             if body is None:
                 raise SemanticUnsupported(f"unbalanced ')' at character {i}; write a literal parenthesis as \\)")
             source = text[opened:i + 1]
-            # The gain follows the last unescaped ':'.
+            # The value follows the last unescaped ':'.
             split = max((k for k, (ch, esc) in enumerate(body) if ch == ":" and not esc), default=None)
             tail = "".join(ch for ch, _ in body[split + 1:]) if split is not None else ""
-            gain_text, at, name = tail.partition("@")
-            if split is None or not _GAIN.match(gain_text.strip()) or (at and not _NAME.match(name)):
+            value_text, at, name = tail.partition("@")
+            value_text = value_text.strip()
+            signed = bool(_STRENGTH.match(value_text))
+            if split is None or not (signed or _GAIN.match(value_text)) or (at and not _NAME.match(name)):
                 raise SemanticUnsupported(
-                    f"parenthesized text {source!r} is not an inline weight '(text:gain)' or "
-                    "'(text:gain@name)'; write literal parentheses as \\( and \\)")
-            gain = float(gain_text)
-            if not GAIN_RANGE[0] <= gain <= GAIN_RANGE[1]:
-                raise SemanticUnsupported(
-                    f"inline weight {source!r}: gain {gain:g} is outside [{GAIN_RANGE[0]:g}, {GAIN_RANGE[1]:g}]")
+                    f"parenthesized text {source!r} is not an inline weight '(text:gain)', '(text:+strength)' "
+                    "or '(text:value@name)'; write literal parentheses as \\( and \\)")
+            try:
+                if signed:
+                    strength = float(value_text)
+                    gain = gain_of_strength(strength, "strength")
+                else:
+                    strength = None
+                    gain = check_gain(float(value_text), "gain")
+            except SemanticUnsupported as exc:
+                raise SemanticUnsupported(f"inline weight {source!r}: {exc}") from None
             phrase_text = "".join(ch for ch, _ in body[:split])
             stripped = phrase_text.strip()
             if not stripped:
                 raise SemanticUnsupported(f"inline weight {source!r} has an empty phrase")
-            start = len(clean) + len(phrase_text) - len(phrase_text.lstrip())
+            base = len(clean)
+            for index, offset in pending:
+                if offset <= split:
+                    boundary[index] = base + offset
+            for k in range(opened, i + 1):
+                if boundary[k] is None and k not in mid_escape:
+                    boundary[k] = base + (len(phrase_text) if k > opened else 0)
+            pending = []
+            start = base + len(phrase_text) - len(phrase_text.lstrip())
             clean.extend(phrase_text)
-            spans.append((stripped, start, start + len(stripped), gain, name if at else None))
+            spans.append((stripped, start, start + len(stripped), gain, name if at else None, strength))
             body, i = None, i + 1
+            boundary[i] = len(clean)
             continue
         else:
             char, escaped, i = c, False, i + 1
+        first = i - (2 if escaped else 1)
+        if escaped:
+            mid_escape.add(first + 1)
         if body is not None:
+            pending.append((first, len(body)))
             body.append((char, escaped))
         else:
+            boundary[first] = len(clean)
             clean.append(char)
     if body is not None:
         raise SemanticUnsupported(f"unbalanced '(' at character {opened}; write a literal parenthesis as \\(")
     out = "".join(clean)
+    boundary[n] = len(out)
     annotations, used = [], {}
     # Every name in use: explicit @names, reserved names (explicit target groups) and every name
     # generated so far. A generated name never equals any of them; the per-base counters only find
     # the next free suffix.
     taken = {s[4] for s in spans if s[4] is not None} | set(reserved)
-    for phrase, start, end, gain, name in spans:
+    for phrase, start, end, gain, name, strength in spans:
         if name is not None:
-            annotations.append(Annotation(phrase, start, end, gain, name, True))
+            annotations.append(Annotation(phrase, start, end, gain, name, True, strength))
             continue
         base = _slug(phrase) or "weight"
         count = used.get(base, 0)
@@ -290,12 +406,197 @@ def parse_inline(text: str, reserved=()) -> InlinePrompt:
                 break
         used[base] = count
         taken.add(name)
-        annotations.append(Annotation(phrase, start, end, gain, name, False))
+        annotations.append(Annotation(phrase, start, end, gain, name, False, strength))
     if _nfc(out) != out:
         raise SemanticUnsupported(
             "removing the inline weights joins a combining character to a neighboring character (NFC changes "
             "the clean prompt); move the annotation boundary")
-    return InlinePrompt(text, out, tuple(annotations))
+    return InlinePrompt(text, out, tuple(annotations), tuple(boundary))
+
+
+# ---------------------------------------------------------------------------
+# Wildcard expansion provenance
+# ---------------------------------------------------------------------------
+# A target phrase that is exactly one wildcard reference ``__name__`` selects the tokens of that
+# wildcard's expansions in the prompt, located by the expansion record of the processor that produced
+# the prompt (format WILDCARD_PROVENANCE_FORMAT, version 1: for every expanded reference the character
+# span of its final expansion in the processed text, bound to that text by its SHA-256). Expansions are
+# never searched for by their text, and a wildcard is never expanded here.
+_WILDCARD = re.compile(r"^__([\w.\-+/*\\]+?)__$")
+
+
+def wildcard_key(phrase: str) -> Optional[str]:
+    """The normalized wildcard name of a phrase that is one reference ``__name__`` (None otherwise).
+
+    Normalized as wildcard processors look names up: lower case, ``\\`` as ``/``.
+    """
+    match = _WILDCARD.match(phrase.strip()) if isinstance(phrase, str) else None
+    if match is None:
+        return None
+    return match.group(1).lower().replace("\\", "/")
+
+
+@dataclass(frozen=True)
+class Expansion:
+    """One recorded wildcard expansion: span ``[start, end)`` of the processed prompt."""
+    id: int
+    parent: Optional[int]
+    token: str            # the reference as written
+    key: str              # normalized name of the written reference (wildcard_key)
+    start: int
+    end: int
+    text: str
+
+    def describe(self) -> dict:
+        return {"id": self.id, "parent": self.parent, "token": self.token, "start": self.start,
+                "end": self.end, "text": self.text}
+
+
+@dataclass(frozen=True)
+class WildcardProvenance:
+    """A verified expansion record of the exact prompt text it was checked against."""
+    sha256: str           # SHA-256 of the record (its JSON text as received)
+    text_sha256: str
+    provider: str
+    expansions: tuple     # Expansion, by start
+    untraceable: tuple    # (key, token, reason)
+
+    def of(self, key: str) -> tuple:
+        return tuple(e for e in self.expansions if e.key == key)
+
+    def describe(self) -> dict:
+        return {"record_sha256": self.sha256, "text_sha256": self.text_sha256, "provider": self.provider,
+                "expansions": [e.describe() for e in self.expansions],
+                "untraceable": [{"token": t, "reason": r} for _, t, r in self.untraceable]}
+
+
+def parse_wildcard_provenance(record, text: str) -> WildcardProvenance:
+    """Verify an expansion record against the prompt ``text`` it must describe.
+
+    Rejects a record of another text (stale or foreign provenance: a different expansion, a text
+    edited after the processor, another processor's output), a malformed record, and a record whose
+    spans do not hold their recorded expansions.
+    """
+    if not isinstance(record, str) or not record.strip():
+        raise SemanticUnsupported("wildcard_provenance is empty")
+    try:
+        data = json.loads(record)
+    except ValueError:
+        raise SemanticUnsupported("wildcard_provenance is not a JSON expansion record") from None
+    if not isinstance(data, dict) or data.get("format") != WILDCARD_PROVENANCE_FORMAT:
+        raise SemanticUnsupported("wildcard_provenance is not a wildcard expansion record "
+                                  f"(format {WILDCARD_PROVENANCE_FORMAT!r})")
+    if data.get("version") != WILDCARD_PROVENANCE_VERSION:
+        raise SemanticUnsupported(f"wildcard_provenance version {data.get('version')!r} is not supported "
+                                  f"(supported: {WILDCARD_PROVENANCE_VERSION})")
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if data.get("text_sha256") != digest or data.get("text_length") != len(text):
+        raise SemanticUnsupported(
+            "wildcard_provenance describes another text than the prompt this encoder received (stale or "
+            "foreign record, or the processed text was changed between the wildcard processor and this "
+            "encoder); connect the processed text and the wildcard_provenance output of the same wildcard "
+            "processor directly")
+    expansions, untraceable = [], []
+    try:
+        for item in data.get("expansions", ()):
+            start, end = int(item["start"]), int(item["end"])
+            token = str(item["token"])
+            if not 0 <= start <= end <= len(text) or text[start:end] != item["text"]:
+                raise SemanticUnsupported(f"wildcard_provenance: the span of {token} does not hold its "
+                                          "recorded expansion (corrupt record)")
+            key = wildcard_key(token)
+            if key is None:
+                raise SemanticUnsupported(f"wildcard_provenance: {token!r} is not a wildcard reference")
+            parent = item.get("parent")
+            expansions.append(Expansion(int(item["id"]), None if parent is None else int(parent), token, key,
+                                        start, end, str(item["text"])))
+        for item in data.get("untraceable", ()):
+            token = str(item["token"])
+            untraceable.append((wildcard_key(token) or token, token, str(item.get("reason", "untraceable"))))
+    except SemanticUnsupported:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise SemanticUnsupported("wildcard_provenance: malformed expansion entry") from None
+    ids = [e.id for e in expansions]
+    if len(set(ids)) != len(ids):
+        raise SemanticUnsupported("wildcard_provenance: duplicate expansion ids")
+    by_id = {e.id: e for e in expansions}
+    for e in expansions:
+        p = by_id.get(e.parent)
+        if p is not None and not (p.start <= e.start and e.end <= p.end):
+            raise SemanticUnsupported(f"wildcard_provenance: {e.token} lies outside its parent expansion")
+    return WildcardProvenance(hashlib.sha256(record.encode("utf-8")).hexdigest(), digest,
+                              str(data.get("provider", "")), tuple(sorted(expansions, key=lambda e: (e.start, -e.end))),
+                              tuple(untraceable))
+
+
+def _escape_boundaries(raw: str) -> tuple:
+    """``(tokenized text, map)``: ComfyUI's escape round trip of ``raw`` and the position of each raw boundary.
+
+    ``map[k]`` is None for the boundary between an escape's backslash and its parenthesis.
+    """
+    out, mapping, i = [], [], 0
+    while i < len(raw):
+        mapping.append(len(out))
+        if raw[i] == "\\" and i + 1 < len(raw) and raw[i + 1] in "()":
+            mapping.append(None)
+            out.append(raw[i + 1])
+            i += 2
+            continue
+        out.append(raw[i])
+        i += 1
+    mapping.append(len(out))
+    text = "".join(out)
+    if text != _escape_roundtrip(raw):
+        raise SemanticUnsupported("the prompt's escape sequences cannot be mapped to the tokenized text")
+    return text, mapping
+
+
+def _nfc_boundaries(text: str, positions) -> dict:
+    """NFC position of each of ``positions`` (boundaries of ``text``); rejects a boundary NFC moves."""
+    cuts = sorted(set(positions) | {0, len(text)})
+    pieces = [_nfc(text[a:b]) for a, b in zip(cuts, cuts[1:])]
+    if "".join(pieces) != _nfc(text):
+        raise SemanticUnsupported(
+            "a wildcard expansion boundary splits a character sequence that Unicode NFC normalization "
+            "combines; its tokens cannot be selected")
+    out, position = {0: 0}, 0
+    for b, piece in zip(cuts[1:], pieces):
+        position += len(piece)
+        out[b] = position
+    return out
+
+
+def _expansion_spans(user: str, provenance: WildcardProvenance, mapping, group, phrase: str, key: str,
+                     occurrences: str) -> list:
+    """(label, start, end, expansion) of the selected expansions of ``__key__`` in tokenized-text coordinates."""
+    found = provenance.of(key)
+    if not found:
+        lost = [r for k, _, r in provenance.untraceable if k == key]
+        if lost:
+            raise SemanticUnsupported(
+                f"wildcard target {phrase} (group {group!r}): its expansion cannot be located in the processed "
+                f"prompt ({lost[0]}); move the reference out of the enclosing syntax")
+        raise SemanticUnsupported(
+            f"wildcard target {phrase} (group {group!r}) has no expansion in the processed prompt: the prompt "
+            "does not reference it, or the connected wildcard_provenance is not the record of this prompt's "
+            "expansion")
+    if occurrences == "first":
+        found = found[:1]
+    spans = []
+    for e in found:
+        a, b = mapping(e.start), mapping(e.end)
+        if a is None or b is None:
+            raise SemanticUnsupported(f"wildcard target {phrase} (group {group!r}): the expansion of {e.token} "
+                                      "starts or ends inside inline-weight syntax or an escape sequence")
+        piece = user[a:b]
+        lead = len(piece) - len(piece.lstrip())
+        stripped = piece.strip()
+        if not stripped:
+            raise SemanticUnsupported(f"wildcard target {phrase} (group {group!r}): the selected expansion of "
+                                      f"{e.token} is empty")
+        spans.append((f"{phrase} -> {stripped!r}", a + lead, a + lead + len(stripped), e))
+    return spans
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +674,17 @@ class Occurrence:
     start: int            # character offsets in the tokenized prompt text (NFC, after escape handling)
     end: int
     rows: tuple           # conditioning rows of the tokens covering it
+    # The wildcard expansion this occurrence is (None: literal text): (token, expansion id, parent id,
+    # start, end) with the span in the processed prompt the wildcard processor produced.
+    wildcard: Optional[tuple] = None
+
+    def describe(self) -> dict:
+        out = {"phrase": self.phrase, "start": self.start, "end": self.end, "rows": list(self.rows)}
+        if self.wildcard is not None:
+            token, ident, parent, start, end = self.wildcard
+            out["wildcard"] = {"token": token, "expansion_id": ident, "parent_id": parent,
+                               "processed_start": start, "processed_end": end}
+        return out
 
 
 @dataclass(frozen=True)
@@ -386,14 +698,17 @@ class ResolvedGroup:
     # Default gain of an inline-weighted group (None: explicit target group without a gain of its own).
     gain: Optional[float] = None
     source: str = "explicit"   # "explicit" (targets) or "inline" (annotation in the prompt)
+    # The inline value as written: ("gain", g) or ("strength", s) (None: explicit target group).
+    request: Optional[tuple] = None
 
     def describe(self) -> dict:
         out = {"name": self.name, "source": self.source, "phrases": list(self.phrases), "rows": list(self.rows),
                "token_ids": list(self.token_ids), "pieces": list(self.pieces),
-               "occurrences": [{"phrase": o.phrase, "start": o.start, "end": o.end, "rows": list(o.rows)}
-                               for o in self.occurrences]}
+               "occurrences": [o.describe() for o in self.occurrences]}
         if self.gain is not None:
             out["gain"] = self.gain
+        if self.request is not None and self.request[0] == "strength":
+            out["strength"] = self.request[1]
         return out
 
 
@@ -421,6 +736,8 @@ class SemanticMetadata:
     # prompt, the annotated text it was parsed from.
     prompt: str = ""
     annotated_prompt: str = ""
+    # Verified wildcard expansion record of the processed prompt (None: no record connected).
+    wildcards: Optional[WildcardProvenance] = None
 
     def group(self, name: str) -> ResolvedGroup:
         for g in self.groups:
@@ -436,6 +753,7 @@ class SemanticMetadata:
                 "conditioning_rows": self.rows, "options": dict(self.options),
                 "fingerprints": list(self.fingerprints), "tokenizer": self.tokenizer,
                 "prompt": self.prompt, "annotated_prompt": self.annotated_prompt or None,
+                "wildcard_provenance": None if self.wildcards is None else self.wildcards.describe(),
                 "groups": [g.describe() for g in self.groups]}
 
     def default_gain(self, name: str) -> Optional[float]:
@@ -547,11 +865,47 @@ class _Alignment:
         return self.pieces[row + self.end].decode("utf-8", "replace")
 
 
-def _phrase_spans(user: str, group, *, case_sensitive: bool, whole_word: bool, occurrences: str) -> list:
-    """(phrase, start, end) of every selected occurrence of the phrases of an explicit target group."""
+def wildcard_mapping(processed: str, provenance: Optional[WildcardProvenance], inline_weights: bool,
+                     reserved=()):
+    """``(inline prompt or None, map)`` for a processed prompt with a verified expansion record.
+
+    ``map(position)`` gives the tokenized-text position of a processed-text boundary (None inside
+    syntax). With ``inline_weights`` the inline annotations are parsed with every expansion protected
+    as data, so an expansion's ``(``, ``)`` or ``:`` is literal text.
+    """
+    bounds = set()
+    if provenance is not None:
+        for e in provenance.expansions:
+            bounds.update((e.start, e.end))
+    if inline_weights:
+        nfc_map = _nfc_boundaries(processed, bounds)
+        protected = [(nfc_map[e.start], nfc_map[e.end]) for e in provenance.expansions] if provenance else ()
+        inline = parse_inline(processed, reserved=reserved, protected=protected)
+        return inline, lambda k: inline.boundaries[nfc_map[k]]
+    escaped, esc_map = _escape_boundaries(processed)
+    nfc_map = _nfc_boundaries(escaped, {esc_map[b] for b in bounds if esc_map[b] is not None})
+    return None, lambda k: None if esc_map[k] is None else nfc_map[esc_map[k]]
+
+
+def _phrase_spans(user: str, group, *, case_sensitive: bool, whole_word: bool, occurrences: str,
+                  wildcards=None, mapping=None) -> list:
+    """(label, start, end, expansion or None) of every selected occurrence of an explicit target group.
+
+    A phrase that is one wildcard reference selects that wildcard's recorded expansions (``wildcards``,
+    ``mapping``: the verified record and its position map); other phrases are matched as text.
+    """
     flags = 0 if case_sensitive else re.IGNORECASE
     spans = []
     for phrase in group.phrases:
+        key = wildcard_key(phrase)
+        if key is not None:
+            if wildcards is None:
+                raise SemanticUnsupported(
+                    f"target {phrase} (group {group.name!r}) is a wildcard reference: connect the "
+                    "wildcard_provenance output of the wildcard processor that produced the prompt (for example "
+                    "Impact Wildcard Processor), together with its processed text")
+            spans.extend(_expansion_spans(user, wildcards, mapping, group.name, phrase.strip(), key, occurrences))
+            continue
         target = _nfc(_escape_roundtrip(phrase))
         pattern = re.escape(target)
         if whole_word:
@@ -566,13 +920,13 @@ def _phrase_spans(user: str, group, *, case_sensitive: bool, whole_word: bool, o
                                       + (" as a whole word" if whole_word else ""))
         if occurrences == "first":
             matches = matches[:1]
-        spans.extend((phrase, m.start(), m.end()) for m in matches)
+        spans.extend((phrase, m.start(), m.end(), None) for m in matches)
     return spans
 
 
 def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool = True,
-            whole_word: bool = True, occurrences: str = "all", inline: Optional["InlinePrompt"] = None
-            ) -> SemanticMetadata:
+            whole_word: bool = True, occurrences: str = "all", inline: Optional["InlinePrompt"] = None,
+            wildcards: Optional[WildcardProvenance] = None, mapping=None) -> SemanticMetadata:
     """Resolve target groups of ``text`` to conditioning rows of ``tokens``.
 
     ``tokens`` is the output of ``clip.tokenize(text)``, the token sequence
@@ -581,10 +935,12 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
     ComfyUI's escape handling and the tokenizer's NFC normalization); targets
     are matched in the user turn only, and every selected token must lie in
     it. ``groups`` are explicit phrase groups (matched by text, with the
-    occurrence options); ``inline`` is a parsed inline-weighted prompt whose
-    clean text is ``text`` and whose annotations select their own character
-    spans. Explicit and inline groups share one disjointness check. Raises
-    ``SemanticUnsupported`` on any inconsistency.
+    occurrence options; a wildcard reference phrase selects its recorded
+    expansions from ``wildcards`` through ``mapping``, see ``wildcard_mapping``);
+    ``inline`` is a parsed inline-weighted prompt whose clean text is ``text``
+    and whose annotations select their own character spans. Explicit and inline
+    groups share one disjointness check. Raises ``SemanticUnsupported`` on any
+    inconsistency.
     """
     if occurrences not in OCCURRENCES:
         raise SemanticUnsupported(f"occurrences must be one of {', '.join(OCCURRENCES)}")
@@ -598,34 +954,52 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
         raise SemanticUnsupported(
             "inline weighting needs a prompt that the tokenizer receives unchanged (no \\( \\) sequences left "
             "after parsing, NFC text, no chat-template text of its own)")
-    # (name, phrases, [(label, start, end)], gain or None, source)
+    # Tokenized-text span of every recorded expansion (stripped): marks occurrences that are expansions.
+    expansion_at = {}
+    if wildcards is not None:
+        if mapping is None:
+            raise SemanticUnsupported("a wildcard expansion record needs its position map")
+        for e in wildcards.expansions:
+            a, b = mapping(e.start), mapping(e.end)
+            if a is None or b is None:
+                continue
+            piece = align.user[a:b]
+            lead = len(piece) - len(piece.lstrip())
+            expansion_at.setdefault((a + lead, a + lead + len(piece.strip())), e)
+    # (name, phrases, [(label, start, end, expansion or None)], gain or None, source, request)
     plans = [(g.name, g.phrases, _phrase_spans(align.user, g, case_sensitive=case_sensitive,
-                                                whole_word=whole_word, occurrences=occurrences), None, "explicit")
+                                                whole_word=whole_word, occurrences=occurrences,
+                                                wildcards=wildcards, mapping=mapping), None, "explicit", None)
              for g in groups]
     names = {g.name for g in groups}
+    requests = {} if inline is None else inline.requests()
     for name, phrases, spans, gain in inline_groups:
         if name in names:
             raise SemanticUnsupported(f"inline group name {name!r} is also an explicit target group")
         names.add(name)
-        plans.append((name, phrases, spans, gain, "inline"))
+        plans.append((name, phrases, [(label, a, b, None) for label, a, b in spans], gain, "inline",
+                      requests.get(name)))
     resolved, owner = [], {}
-    for name, phrases, spans, gain, source in plans:
+    for name, phrases, spans, gain, source, request in plans:
         rows, found = set(), []
-        for label, start, stop in spans:
+        for label, start, stop, expansion in spans:
             selected = align.rows(label, start, stop)
-            found.append(Occurrence(label, start, stop, selected))
+            origin = expansion if expansion is not None else expansion_at.get((start, stop))
+            found.append(Occurrence(label, start, stop, selected, None if origin is None else (
+                origin.token, origin.id, origin.parent, origin.start, origin.end)))
             rows.update(selected)
         for row in rows:
             if row in owner:
                 raise SemanticUnsupported(
                     f"target groups {owner[row]!r} and {name!r} share the token at conditioning row {row} "
-                    f"({align.piece(row)!r}); groups must be disjoint")
+                    f"({align.piece(row)!r}); groups must be disjoint (a wildcard expansion and a target "
+                    "inside it, such as a nested wildcard's expansion, are one region: target it in one group)")
             owner[row] = name
         ordered = tuple(sorted(rows))
         resolved.append(ResolvedGroup(
             name, tuple(phrases), ordered, tuple(align.ids[r + align.end] for r in ordered),
             tuple(align.piece(r) for r in ordered),
-            tuple(sorted(found, key=lambda o: (o.start, o.end))), gain=gain, source=source))
+            tuple(sorted(found, key=lambda o: (o.start, o.end))), gain=gain, source=source, request=request))
     ids = align.ids
     end = align.end
     ids_digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
@@ -637,7 +1011,7 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
         version=METADATA_VERSION, prompt_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
         ids_sha256=ids_digest, template_end=end, token_count=len(ids), rows=len(ids) - end,
         groups=tuple(resolved), options=tuple(options), tokenizer=type(align.hf).__name__, ids=tuple(ids[end:]),
-        prompt=text, annotated_prompt="" if inline is None else inline.annotated)
+        prompt=text, annotated_prompt="" if inline is None else inline.annotated, wildcards=wildcards)
 
 
 def empty_metadata(tokenizer, tokens: dict, text: str, annotated: str = "") -> SemanticMetadata:
@@ -832,16 +1206,31 @@ class GroupOverride:
 
 
 def parse_group_overrides(text: str) -> tuple:
-    """``(gains {name: gain}, (GroupOverride, ...))`` from one line per group: ``name: key=value ...``.
+    """``(gains {name: gain}, (GroupOverride, ...))``: ``parse_group_values`` with each gain or strength as a gain.
 
-    Keys: ``gain``, ``stage`` (a token stage scope), ``sigma_start``,
-    ``sigma_end``, ``schedule``, ``blocks`` (block selection syntax, no
-    spaces). Unknown keys, repeated keys or groups, and malformed values are
+    Coefficient values (``coefficient=``) are not gains and are not listed.
+    """
+    values, overrides = parse_group_values(text)
+    gains = {name: (value if kind == "gain" else 2.0 ** value)
+             for name, (kind, value) in values.items() if kind in ("gain", "strength")}
+    return gains, overrides
+
+
+def parse_group_values(text: str) -> tuple:
+    """``(values {name: (kind, value)}, (GroupOverride, ...))`` from one line per group: ``name: key=value ...``.
+
+    Keys: ``gain`` (attention-odds gain, 1 neutral), ``strength`` (signed
+    strength s, gain 2 ** s, 0 neutral), ``coefficient`` (signed residual
+    coefficient, 0 neutral; independent_residual with
+    residual_parameterization=signed_coefficient), ``stage`` (a token stage
+    scope), ``sigma_start``, ``sigma_end``, ``schedule``, ``blocks`` (block
+    selection syntax, no spaces). A group has at most one of gain, strength and
+    coefficient. Unknown keys, repeated keys or groups, and malformed values are
     rejected.
     """
     if not isinstance(text, str):
         raise SemanticUnsupported("group_overrides must be a string")
-    gains, overrides, seen = {}, [], set()
+    gains, overrides, seen = {}, [], set()   # gains: {name: (kind, value)}
     for number, line in enumerate((l.strip() for l in text.splitlines()), 1):
         if not line or line.startswith("#"):
             continue
@@ -864,13 +1253,19 @@ def parse_group_overrides(text: str) -> tuple:
         if not values:
             raise SemanticUnsupported(f"group_overrides {name!r}: no setting")
         try:
-            for key in ("gain", "sigma_start", "sigma_end"):
+            for key in ("gain", "strength", "coefficient", "sigma_start", "sigma_end"):
                 if key in values:
                     values[key] = float(values[key])
+                    if not math.isfinite(values[key]):
+                        raise ValueError
         except ValueError:
-            raise SemanticUnsupported(f"group_overrides {name!r}: {key} must be a number") from None
-        if "gain" in values:
-            gains[name] = values.pop("gain")
+            raise SemanticUnsupported(f"group_overrides {name!r}: {key} must be a finite number") from None
+        kinds = [k for k in ("gain", "strength", "coefficient") if k in values]
+        if len(kinds) > 1:
+            raise SemanticUnsupported(f"group_overrides {name!r}: give one of gain, strength and coefficient "
+                                      f"(given: {', '.join(kinds)})")
+        if kinds:
+            gains[name] = (kinds[0], values.pop(kinds[0]))
         if values:
             overrides.append(GroupOverride(name, stage_scope=values.get("stage"), sigma_start=values.get("sigma_start"),
                                            sigma_end=values.get("sigma_end"), schedule=values.get("schedule"),
@@ -966,6 +1361,15 @@ class TokenGuidanceConfig:
     consolidation: str = "off"
     # Experimental provenance record of each guided pass (PROVENANCE_MODES).
     provenance: str = "off"
+    # selective_log_odds evaluation (SELECTIVE_ROUTES): auto = the subtraction rewrite where every effective
+    # gain is >= REWRITE_MIN_EFFECTIVE_GAIN, the log-space recombination otherwise; logsumexp = always the latter.
+    selective_route: str = "auto"
+    # independent_residual coefficient per group: "gain" (c = g - 1; ``groups`` hold gains) or
+    # "signed_coefficient" (``groups`` hold signed coefficients c, neutral 0).
+    residual_parameterization: str = "gain"
+    # Each group's value as requested: ((name, kind, value), ...) with kind gain, strength or coefficient
+    # (diagnostics and provenance; groups without an entry were requested as their gain).
+    requests: tuple = ()
 
     def __post_init__(self):
         set_ = lambda n, v: object.__setattr__(self, n, v)  # noqa: E731
@@ -1017,12 +1421,30 @@ class TokenGuidanceConfig:
             ops.parse_block_spec(self.blocks)
         except ValueError as exc:
             raise SemanticUnsupported(str(exc)) from None
+        if self.selective_route not in SELECTIVE_ROUTES:
+            raise SemanticUnsupported(f"selective_route must be one of {', '.join(SELECTIVE_ROUTES)}")
+        if self.residual_parameterization not in RESIDUAL_PARAMETERIZATIONS:
+            raise SemanticUnsupported(
+                f"residual_parameterization must be one of {', '.join(RESIDUAL_PARAMETERIZATIONS)}")
+        coefficients = self.residual_parameterization == "signed_coefficient"
+        if coefficients and self.mode != "independent_residual":
+            raise SemanticUnsupported(
+                "residual_parameterization=signed_coefficient sets the coefficient of the token residual: it needs "
+                "mode=independent_residual (selective_log_odds is parameterized by attention-odds gains)")
+        set_("_neutral", 0.0 if coefficients else 1.0)
         seen, names, groups = set(), set(), []
         for name, rows, gain in self.groups:
-            if isinstance(gain, bool) or not isinstance(gain, (int, float)) or not math.isfinite(gain) \
+            if coefficients:
+                if isinstance(gain, bool) or not isinstance(gain, (int, float)) or not math.isfinite(gain) \
+                        or not RESIDUAL_COEFFICIENT_RANGE[0] <= gain <= RESIDUAL_COEFFICIENT_RANGE[1]:
+                    raise SemanticUnsupported(
+                        f"residual coefficient of group {name!r} must be in [{RESIDUAL_COEFFICIENT_RANGE[0]:g}, "
+                        f"{RESIDUAL_COEFFICIENT_RANGE[1]:g}] (0 = neutral)")
+            elif isinstance(gain, bool) or not isinstance(gain, (int, float)) or not math.isfinite(gain) \
                     or not GAIN_RANGE[0] <= gain <= GAIN_RANGE[1]:
                 raise SemanticUnsupported(
-                    f"gain of group {name!r} must be in [{GAIN_RANGE[0]:g}, {GAIN_RANGE[1]:g}]")
+                    f"gain of group {name!r} must be in [{GAIN_RANGE[0]:g}, {GAIN_RANGE[1]:g}] (1 = neutral; "
+                    f"signed strength s = log2(gain) in [{STRENGTH_RANGE[0]:g}, {STRENGTH_RANGE[1]:g}])")
             rows = tuple(int(r) for r in rows)
             if not rows or any(r < 0 or r >= self.metadata.rows for r in rows) or len(set(rows)) != len(rows):
                 raise SemanticUnsupported(f"group {name!r} has invalid conditioning rows")
@@ -1085,25 +1507,54 @@ class TokenGuidanceConfig:
         set_("_overrides", overrides)
         # Distinct sigma windows of the active groups ("slots"): one weight per slot and evaluation.
         slots, slot_of = [], []
+        neutral = self._neutral
         for (name, _, gain), sched in zip(groups, schedules):
-            if gain == 1.0:
+            if gain == neutral:
                 continue
             if sched.window not in slots:
                 slots.append(sched.window)
             slot_of.append(slots.index(sched.window))
-        active_schedules = [sc for (_, _, g), sc in zip(groups, schedules) if g != 1.0]
+        active_schedules = [sc for (_, _, g), sc in zip(groups, schedules) if g != neutral]
+        requested = {}
+        for item in self.requests:
+            if (not isinstance(item, tuple) or len(item) != 3 or item[0] not in names
+                    or item[1] not in ("gain", "strength", "coefficient")):
+                raise SemanticUnsupported("requests must hold (group, gain|strength|coefficient, value) entries")
+            requested[item[0]] = (item[1], float(item[2]))
+        set_("_requests", requested)
         set_("_slot_schedules", tuple(next(sc for sc in active_schedules if sc.window == w) for w in slots))
         set_("_slot_of", tuple(slot_of))
 
     # -- derived -------------------------------------------------------------
     @property
     def active_groups(self) -> tuple:
-        return tuple(g for g in self.groups if g[2] != 1.0)
+        """Groups whose value is not neutral (gain 1, or coefficient 0 with signed coefficients)."""
+        return tuple(g for g in self.groups if g[2] != self._neutral)
 
     @property
     def active_schedules(self) -> tuple:
         """GroupSchedule of each active group (same order as ``active_groups``)."""
-        return tuple(sc for g, sc in zip(self.groups, self._schedules) if g[2] != 1.0)
+        return tuple(sc for g, sc in zip(self.groups, self._schedules) if g[2] != self._neutral)
+
+    @property
+    def signed_coefficients(self) -> bool:
+        """The token residual's group coefficients are signed coefficients (not g - 1)."""
+        return self.residual_parameterization == "signed_coefficient"
+
+    def parameter(self, value: float) -> float:
+        """Canonical per-group parameter composed with schedule weight x block multiplier.
+
+        The natural log gain ``log g`` (gains), or the coefficient itself (signed coefficients); 0 is
+        neutral in both, and the effective parameter of a block is ``w x parameter``.
+        """
+        return value if self.signed_coefficients else math.log(value)
+
+    def request_of(self, name: str) -> tuple:
+        """The group's value as requested: (kind, value)."""
+        for g in self.groups:
+            if g[0] == name:
+                return self._requests.get(name, ("coefficient" if self.signed_coefficients else "gain", g[2]))
+        raise SemanticUnsupported(f"group {name!r} is not guided")
 
     def schedule_of(self, name: str) -> GroupSchedule:
         for g, sc in zip(self.groups, self._schedules):
@@ -1194,7 +1645,7 @@ class TokenGuidanceConfig:
         A new configuration; ``self`` is unchanged. Neutral groups are dropped.
         """
         keep = [g for g, sc in zip(self.groups, self._schedules)
-                if g[2] != 1.0 and _stage_enabled(sc.stage_scope, role, inherited)]
+                if g[2] != self._neutral and _stage_enabled(sc.stage_scope, role, inherited)]
         if not keep:
             return None
         if len(keep) == len(self.groups):
@@ -1202,7 +1653,8 @@ class TokenGuidanceConfig:
         names = {g[0] for g in keep}
         from dataclasses import replace as _replace
         return _replace(self, groups=tuple(keep),
-                        group_overrides=tuple(o for o in self.group_overrides if o.name in names))
+                        group_overrides=tuple(o for o in self.group_overrides if o.name in names),
+                        requests=tuple(r for r in self.requests if r[0] in names))
 
     @property
     def correction_spec(self) -> ops.CorrectionSpec:
@@ -1219,12 +1671,20 @@ class TokenGuidanceConfig:
         return min(total, max(step, fit // step * step))
 
     def describe(self) -> str:
-        groups = " ".join(f"{name}(rows={len(rows)},gain={gain:g})" for name, rows, gain in self.groups)
+        def value(name, gain):
+            kind, requested = self.request_of(name)
+            if kind == "strength":
+                return f"strength={requested:+g}(gain={gain:g})"
+            return f"{kind}={gain:g}"
+
+        groups = " ".join(f"{name}(rows={len(rows)},{value(name, gain)})" for name, rows, gain in self.groups)
         parts = [f"token_guidance mode={self.mode} groups=[{groups}]",
                  f"window=[{self.sigma_end:g}, {self.sigma_start:g}] schedule={self.schedule}",
                  f"stage_scope={self.stage_scope} blocks={self.blocks}"]
         if self.mode == "independent_residual":
             parts.append(f"mass_basis={self.mass_basis} budget={self.budget}")
+            if self.signed_coefficients:
+                parts.append("residual_parameterization=signed_coefficient")
             if self.budget == "independent":
                 parts.append(f"normalization={self.normalization} correction_limit={self.correction_limit:g}")
                 if self.projection:
@@ -1235,6 +1695,8 @@ class TokenGuidanceConfig:
             parts.append("overrides=[" + " ".join(o.describe() for o in self.group_overrides) + "]")
         if self.mode == "selective_log_odds" and self.mass_policy != "coupled":
             parts.append(f"mass_policy={self.mass_policy}")
+        if self.mode == "selective_log_odds" and self.selective_route != "auto":
+            parts.append(f"selective_route={self.selective_route}")
         parts.append(f"partition_chunk_mb={self.partition_chunk_mb} consolidation={self.consolidation}")
         if self.provenance != "off":
             parts.append(f"provenance={self.provenance}")
@@ -1276,6 +1738,51 @@ def selective_partition(text: torch.Tensor, lse_text: torch.Tensor, parts, polic
     return acc, lse_text + shift, shift
 
 
+def rewrite_qualified(log_gains) -> bool:
+    """Whether every effective log gain is in the subtraction rewrite's qualified range (selective_route=auto)."""
+    floor = math.log(REWRITE_MIN_EFFECTIVE_GAIN) - 1e-12
+    return all(value >= floor for value in log_gains)
+
+
+def selective_logsumexp(parts, complement=None, policy: str = "coupled", native: bool = False) -> tuple:
+    """``(text_out, lse_out, log_shift, text_native, lse_native)`` by log-space recombination (one query chunk).
+
+    ``parts = [(H_u, L_u, log g_u), ...]`` are the guided partitions and ``complement = (H_O, L_O)`` the
+    other text keys (None: every text key is guided; no complement exists). With every term non-negative::
+
+        L_T  = logsumexp(L_O, L_u ...)                 L'_T = logsumexp(L_O, L_u + log g_u ...)
+        T'   = exp(L_O - L'_T) H_O + sum_u exp(L_u + log g_u - L'_T) H_u
+
+    Policies as ``selective_partition``. ``text_native`` (T, FP32) is formed when ``native`` is set or the
+    policy needs it (mass_only), else None. Exact for every positive gain: no cancellation.
+    """
+    if policy not in MASS_POLICIES:
+        raise SemanticUnsupported(f"mass_policy must be one of {', '.join(MASS_POLICIES)}")
+    entries = ([] if complement is None else [(complement[0], complement[1], 0.0)]) + list(parts)
+    if not entries:
+        raise SemanticUnsupported("the selective recombination needs at least one partition")
+    native_lse = torch.logsumexp(torch.stack([l for _, l, _ in entries]), 0) if len(entries) > 1 \
+        else entries[0][1].clone()
+    shifted = [l + g if g else l for _, l, g in entries]
+    new_lse = torch.logsumexp(torch.stack(shifted), 0) if len(entries) > 1 else shifted[0].clone()
+
+    def mixture(logits, total):
+        acc = None
+        for (out, _, _), logit in zip(entries, logits):
+            weight = (logit - total).exp_().unsqueeze(-1)
+            acc = out.float() * weight if acc is None else acc.addcmul_(out.float(), weight)
+        return acc
+
+    shift = new_lse - native_lse
+    text_native = mixture([l for _, l, _ in entries], native_lse) if (native or policy == "mass_only") else None
+    if policy == "mass_only":
+        return text_native, new_lse, shift, text_native, native_lse
+    text_new = mixture(shifted, new_lse)
+    if policy == "preserve_text_mass":
+        return text_new, native_lse, shift, text_native, native_lse
+    return text_new, new_lse, shift, text_native, native_lse
+
+
 def selective_text(text: torch.Tensor, lse_text: torch.Tensor, parts) -> tuple:
     """``(T', L'_T)`` of the coupled selective rewrite (``selective_partition`` with ``policy="coupled"``)."""
     out, lse, _ = selective_partition(text, lse_text, parts, "coupled")
@@ -1283,16 +1790,18 @@ def selective_text(text: torch.Tensor, lse_text: torch.Tensor, parts) -> tuple:
 
 
 def residual_term(image: torch.Tensor, mass: torch.Tensor, lse_text: torch.Tensor, parts,
-                  diag: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """``sum_k (g_k - 1) r_k m (H_k - I)`` in FP32 (heads-first layout, one query chunk).
+                  diag: Optional[torch.Tensor] = None, linear: bool = False) -> torch.Tensor:
+    """``sum_k c_k r_k m (H_k - I)`` in FP32 (heads-first layout, one query chunk).
 
-    ``mass`` (B, H, L, 1) is the text mass the group masses are taken from;
-    ``image`` FP32 (B, H, L, D). With ``diag`` (token diagnostics) each group's
-    requested term ``||(g_k - 1) m_Hk (H_k - I)||^2`` is accumulated.
+    ``parts = [(H_k, L_k, p_k), ...]`` with the effective parameter p_k: a log gain (c_k = g_k - 1 =
+    expm1(p_k)) or, with ``linear``, the signed coefficient itself (c_k = p_k). ``mass`` (B, H, L, 1)
+    is the text mass the group masses are taken from; ``image`` FP32 (B, H, L, D). With ``diag``
+    (token diagnostics) each group's requested term ``||c_k m_Hk (H_k - I)||^2`` is accumulated.
     """
     term = None
-    for k, (out, lse, log_gain) in enumerate(parts):
-        weight = (lse - lse_text).exp_().mul_(math.expm1(log_gain)).unsqueeze(-1).mul_(mass)
+    for k, (out, lse, parameter) in enumerate(parts):
+        coefficient = parameter if linear else math.expm1(parameter)
+        weight = (lse - lse_text).exp_().mul_(coefficient).unsqueeze(-1).mul_(mass)
         piece = out.float().sub(image).mul_(weight)
         if diag is not None:
             diag[token_group_index(k, "requested_sq")] += ops.sq_sum(piece)

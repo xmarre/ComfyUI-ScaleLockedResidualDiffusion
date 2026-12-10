@@ -71,9 +71,27 @@ are multiplied by `g`:
 - `g = 1` is neutral. The group adds no partition, and its tokens behave exactly as
   unweighted text.
 - `g > 1` reinforces the group. `g < 1` attenuates it.
-- The supported range is `[0.5, 4]`. With `selective_log_odds`, the composed gain
-  `g^(block multiplier)` of an attenuating group must also stay at or above 0.5. Below that,
-  the rewrite loses precision by cancellation.
+- The supported gain range is `[2^-8, 2^8]` = `[0.00390625, 256]`. A gain is always
+  positive; `0` is not a gain (it would be an infinite logit offset) and is rejected.
+- The composed per-block log-odds offset `|w · m · log g|` is limited to 30 nats (the ASAG
+  log-odds cap), for example strength 8 with a block multiplier of at most 5.
+
+**Signed strength.** The same operator can be written as a signed strength `s`, with
+`g = 2^s`:
+
+| strength `s` | gain `g` | effect on the group's attention odds |
+| --- | --- | --- |
+| `0` | `1` | neutral |
+| `+1` | `2` | doubled |
+| `-1` | `0.5` | halved |
+| `+4` / `-4` | `16` / `0.0625` | ×16 / ÷16 |
+| `+8` / `-8` | `256` / `0.00390625` | the supported limits |
+
+Strengths range over `[-8, 8]`. Equal steps of strength are equal steps of log-odds in either
+direction, so `+2` and `-2` are symmetric. A strength is never read as a gain or the other way
+round: a gain is written without a sign, a strength always with one (`+2`, `-1.5`, `+0`).
+Diagnostics report each group's requested value as written, the canonical `log g` and the
+effective per-block log gain.
 
 Weights are relative within the text partition and coupled through the softmax. Raising one
 group lowers the share of every other text token, including unweighted ones. Text tokens are
@@ -89,14 +107,18 @@ The text is first normalized to Unicode NFC. Grammar:
 ```
 prompt     := ( literal | escape | annotation )*
 escape     := "\(" | "\)" | "\:"           -> the literal character
-annotation := "(" body ":" gain [ "@" name ] ")"
-gain       := digits [ "." digits ] | "." digits
+annotation := "(" body ":" value [ "@" name ] ")"
+value      := gain | strength
+gain       := number                       attention-odds gain, 1 = neutral
+strength   := ( "+" | "-" ) number         signed strength s, gain 2^s, 0 = neutral
+number     := digits [ "." digits ] | "." digits
 name       := letters, digits, "_" or "-"
 ```
 
-- **Gain.** The gain is the text after the last unescaped `:` of the body, so a phrase may
+- **Value.** The value is the text after the last unescaped `:` of the body, so a phrase may
   contain colons: `(ratio 16:9 frame:2)`. Write `\:` for a colon that must not separate a
-  gain.
+  value. `(cat:2)` is gain 2; `(cat:+2)` is strength +2 (gain 4); `(cat:-2)` is strength -2
+  (gain 0.25).
 - **Whitespace.** Leading and trailing whitespace inside the parentheses stays in the clean
   prompt but is not part of the weighted span.
 - **Occurrences.** Each annotation weights exactly the occurrence it encloses. In
@@ -111,8 +133,9 @@ name       := letters, digits, "_" or "-"
   - nested annotations;
   - unbalanced parentheses;
   - an empty phrase;
-  - a malformed gain or name, or a gain outside `[0.5, 4]`;
-  - one `@name` with two different gains;
+  - a malformed value or name, a gain outside `[2^-8, 256]` (including `0`), or a strength
+    outside `[-8, 8]`;
+  - one `@name` with two different gains (a strength `s` counts as gain `2^s`);
   - an annotation boundary that joins a combining character to its neighbour.
 - **Token boundaries.** Each annotated span must cover whole tokens of the real tokenizer;
   the parts of a covering token outside the span may only be whitespace. A span that cuts
@@ -123,6 +146,15 @@ name       := letters, digits, "_" or "-"
 Annotations are parsed from the text the node receives. Dynamic-prompt `{a|b}` choices and
 upstream wildcard or prompt-manager nodes have therefore already been expanded. A
 prompt-manager node can feed the `text` input directly.
+
+**Wildcards.** An annotation around a wildcard reference, such as
+`(__positions__:3@action)` in the wildcard template, weights exactly the expansion the
+wildcard processor wrote in its place. Connect the processor's `wildcard_provenance` output
+to the encoder's `wildcard_provenance` input, next to its processed text. With the record
+connected, the expansion's own characters are data: a `(`, `)` or `:` inside an expanded
+value is literal text, never annotation syntax. Without it, such characters are parsed as
+syntax and usually rejected. See
+[Wildcard targets](krea2-semantic-guidance.md#wildcard-targets).
 
 ## Groups, gains and precedence
 
@@ -151,13 +183,13 @@ established matching:
 Explicit and inline groups may be combined, but must be disjoint: a token selected by both is
 rejected.
 
-The gain of a group comes from exactly one source, in this order:
+The value of a group comes from exactly one source, in this order:
 
-1. An explicit group control. That is `group_gains` (Token Guidance) or a `gain=` key in
-   `group_overrides`. Naming a group in both is rejected.
-2. The group's inline annotation gain.
-3. The Token Guidance node's `gain`, for explicit target groups without one of the above.
-   Prompt Weighting uses 1.
+1. An explicit group control: `group_gains` or `group_strengths` (Token Guidance), or a
+   `gain=` or `strength=` key in `group_overrides`. A group may be named in only one of them.
+2. The group's inline annotation, as written (gain or strength).
+3. The Token Guidance node's default: `strength` when it is not 0, else `gain`. Setting both
+   `gain` other than 1 and `strength` other than 0 is rejected. Prompt Weighting uses 1.
 
 ## Per-group schedules, stages and blocks
 
@@ -170,11 +202,14 @@ skin: stage=refinement_only
 framing: sigma_start=1 sigma_end=0.6
 facial_detail: schedule=linear_rise blocks=14-27
 identity: gain=3
+hair: strength=-2
 ```
 
 **Keys.**
 
-- `gain`.
+- `gain`, or `strength` (one of them per group).
+- `coefficient`: the signed residual coefficient, only with `mode = independent_residual`
+  and `residual_parameterization = signed_coefficient` (Token Guidance).
 - `stage`: a token stage scope. `inherit` means ASAG's `stage_scope`.
 - `sigma_start`, `sigma_end`: absolute flow sigmas, the same domain as ASAG's window.
 - `schedule`: one of ASAG's sigma schedules.
@@ -563,10 +598,30 @@ prompt are listed in `targets_json` and in the provenance record.
   `mass_policy = coupled`, `consolidation = off`, `provenance = off`, no overrides.
   - Prompt Weighting, a new node, uses `consolidation = exact_equal_gain` by default. It is
     an advanced optional input; set `off` there for the per-group execution.
+- **Extended range, strengths and routes.** Token Guidance gains optional widgets after
+  `provenance`: `strength`, `group_strengths`, `selective_route` (advanced),
+  `residual_parameterization` (advanced), `residual_coefficient` (advanced) and
+  `group_coefficients` (advanced). Prompt Weighting gains the advanced `selective_route`.
+  Weighted Prompt Encode and Semantic Text Encode gain the optional `wildcard_provenance`
+  input. All default to the established behaviour:
+  - Every gain value that was valid before (`[0.5, 4]`) means the same operator; numeric
+    gains are never reinterpreted as strengths. Signed values in the inline grammar were
+    rejected before, so no existing prompt changes meaning.
+  - `selective_route = auto` evaluates every block whose effective gains are all at least
+    0.5 with the established subtraction rewrite, bitwise unchanged. Only blocks with a
+    smaller effective gain, which were rejected before, use log-space recombination.
+  - `residual_parameterization = gain` keeps `c = g - 1`.
+  - A text target that is exactly one `__name__` reference is now a wildcard target and
+    needs the wildcard record; a literal `__name__` in the prompt is targeted by any phrase
+    that is not only that reference.
 - **Inactive stored values (Token Guidance).** Some stored values have no effect in the
   selected mode:
   - `projection = true` outside `independent_residual` with `budget = independent`;
-  - a `mass_policy` other than `coupled` outside `selective_log_odds`.
+  - a `mass_policy` other than `coupled`, or `selective_route = logsumexp`, outside
+    `selective_log_odds`;
+  - `residual_parameterization = signed_coefficient` outside `independent_residual`;
+  - `residual_coefficient` / `group_coefficients` without `signed_coefficient`, and `gain`,
+    `strength`, `group_gains` / `group_strengths` with it.
 
   These values are inactive rather than rejected. The node keeps them, logs them as inactive,
   and applies them again when the mode uses them. The frontend greys them out. Configurations
@@ -717,8 +772,22 @@ Without such a signal, adaptive guidance is deferred. No production heuristic is
 tokenizer, and the real ComfyUI Krea 2 transformer at tiny size with a stand-in text
 encoder.
 
-- **Inline grammar.** Spans, names, escapes, decimal gains and NFC; every rejection listed
-  above.
+- **Inline grammar.** Spans, names, escapes, decimal gains, signed strengths and NFC; every
+  rejection listed above.
+- **Extended range.** Log-space recombination equals dense FP64 attention with additive key
+  bias for gains `2^-8` to `2^8`, several groups, batches and heads, every mass policy,
+  BF16/FP16/FP32 partition outputs, query chunks, empty complements and joint text-image
+  outputs; equal-gain unions agree. On a fixture where the guided keys hold nearly all text
+  mass, the subtraction rewrite's error grows with attenuation (above 1 at gain `2^-8` with
+  BF16 partition outputs, non-finite at an effective log offset of -30) while log-space
+  recombination stays at partition-dtype rounding. On the real Krea 2 transformer (tiny, CPU)
+  strengths -6/+3, a composed log offset of -20.8 and the forced route match dense FP64
+  attention to 1e-5, with one complement launch per guided block.
+- **Strengths and coefficients.** `2^s` mapping, bounds, inline and override forms, request
+  reporting; the signed residual coefficient against its formula, `c = g - 1` against the
+  gain form (also on the native runtime), zero coefficient bitwise neutral.
+- **Wildcard targets.** See
+  [Wildcard targets](krea2-semantic-guidance.md#wildcard-targets).
 - **Real-tokenizer resolution.** Equivalence of the clean prompt with native encoding.
   Occurrence-specific spans for repeated phrases with different gains. Unicode and escape
   handling. Mid-token spans rejected. Inline/explicit coexistence and overlap rejection.
@@ -771,6 +840,10 @@ encoder.
 - GPU runtime and memory of consolidated versus per-group execution, and of refinement-stage
   weighting at production resolutions.
 - `partitioned_int8` together with token guidance on GPU.
+- GPU runtime of the log-space route (one complement launch replaces the full text launch;
+  the per-chunk recombination adds a `logsumexp` over the partitions and one weighted sum).
+- Any image-quality effect of strengths beyond the former `[0.5, 4]` range or of signed
+  residual coefficients.
 - Any image-quality effect of the mass policies, per-group stages or consolidation. The
   protocol above defines the tests.
 - Behaviour of the frontend helper that greys out inapplicable Token Guidance controls, in a

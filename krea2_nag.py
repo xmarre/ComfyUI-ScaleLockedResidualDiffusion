@@ -490,6 +490,14 @@ class NAGStats:
     token_execution_partitions: int = 0
     token_query_spans: int = 0
     token_span_bytes_max: int = 0
+    # selective_log_odds evaluation per guided block: the subtraction rewrite (native text partition and
+    # group partitions) or the log-space recombination (complement partition and group partitions;
+    # token_complement_calls complement attention invocations, token_empty_complements blocks whose
+    # guided groups cover every text key, so no complement exists and none is evaluated).
+    token_rewrite_blocks: int = 0
+    token_logsumexp_blocks: int = 0
+    token_complement_calls: int = 0
+    token_empty_complements: int = 0
     # Generation provenance (provenance != off): the pass's sampler sigmas and token counts, read once
     # at its first native forward; and (sigma, token schedule-slot weights) of every native forward.
     provenance: dict = field(default_factory=dict)
@@ -978,9 +986,10 @@ class Krea2NAG:
             set_(self, "_spec", cfg.correction_spec)
             token = cfg.token_guidance if plan.token_active else None
             set_(self, "_token", token)
+            # (name, rows, canonical parameter): natural log gain, or the signed residual coefficient.
             set_(self, "_token_groups", () if token is None else tuple(
-                (name, torch.tensor(rows, dtype=torch.long), math.log(gain))
-                for name, rows, gain in token.active_groups))
+                (name, torch.tensor(rows, dtype=torch.long), token.parameter(value))
+                for name, rows, value in token.active_groups))
         if plan is not None and plan.compensation and reference_tokens is None:
             raise Krea2NAGUnsupported("ASAG resolution compensation needs its reference image-token count")
         set_(self, "plan", plan)
@@ -1186,6 +1195,23 @@ class Krea2NAG:
             plans.clear()
         plans[key] = out
         return out
+
+    def token_complement(self, parts: tuple, text_rows: int, device):
+        """Text rows outside the execution partitions ``parts`` (sorted, on ``device``); None when empty.
+
+        Cached per partition membership: the complement of a block depends only on which groups act.
+        """
+        members = tuple(sorted(k for _, _, ks in parts for k in ks))
+        key = ("token_complement", members, text_rows, str(device))
+        cached = self._device_context.get(key)
+        if cached is None:
+            guided = set()
+            for k in members:
+                guided.update(int(r) for r in self._token_groups[k][1].tolist())
+            rest = [r for r in range(text_rows) if r not in guided]
+            cached = (torch.tensor(rest, dtype=torch.long, device=device),) if rest else (None,)
+            self._device_context[key] = cached
+        return cached[0]
 
     def _evaluation(self, options: dict):
         """(active, sigma or None, weight) of one model evaluation.
@@ -1438,6 +1464,10 @@ class Krea2NAG:
                         f" token_query_spans={s.token_query_spans}"
                         f" token_kernel_calls={s.token_kernel_calls}"
                         f" token_span_bytes_max={s.token_span_bytes_max}"
+                        f" token_rewrite_blocks={s.token_rewrite_blocks}"
+                        f" token_logsumexp_blocks={s.token_logsumexp_blocks}"
+                        f" token_complement_calls={s.token_complement_calls}"
+                        f" token_empty_complements={s.token_empty_complements}"
                         if self.asag.token_guidance is not None else "")
                      + f" execution={'+'.join(s.executions) or 'none'}"
                      f" routes={' | '.join(s.routes) or 'none'}{weights}"
@@ -2653,8 +2683,7 @@ class _AttentionOverride:
                       image_kernel.name, i, kernel.name)
         elif image_kernel is not kernel:
             stats.quantized_partition_calls += 1
-        text, lse_text = ops.attention_lse(kernel, qi, k[:, :, :p], v[:, :, :p], scale)
-        stats.partition_attention_calls += 2
+        stats.partition_attention_calls += 1
         # Token guidance: one exact partition per execution partition (a group, or the union of groups
         # with equal effective log gain) over its text keys (image queries only). Partitions are computed
         # over spans of ``token_span`` queries, a multiple of the FP32 correction chunk sized by
@@ -2674,6 +2703,29 @@ class _AttentionOverride:
         selective = token is not None and token.mode == "selective_log_odds"
         policy = token.mass_policy if selective else "coupled"
         token_residual = token is not None and not selective
+        # Native text partition: the positive text keys (T, L_T), or, for a selective block evaluated by
+        # log-space recombination, the complement of the guided keys (H_O, L_O); T and L_T are then exact
+        # recombinations per chunk (no subtraction). The route is a host decision from the block's effective
+        # log gains (no device read).
+        stable = selective and (token.selective_route == "logsumexp"
+                                or not semantic.rewrite_qualified(g for _, g, _ in token_parts))
+        complement = text = lse_text = None
+        if stable:
+            stats.token_logsumexp_blocks += 1
+            rows_o = owner.token_complement(token_parts, p, q.device)
+            if rows_o is None:
+                stats.token_empty_complements += 1
+            else:
+                complement = ops.attention_lse(kernel, qi, k[:, :, :p].index_select(2, rows_o),
+                                               v[:, :, :p].index_select(2, rows_o), scale)
+                stats.partition_attention_calls += 1
+                stats.token_complement_calls += 1
+            del rows_o
+        else:
+            if selective:
+                stats.token_rewrite_blocks += 1
+            text, lse_text = ops.attention_lse(kernel, qi, k[:, :, :p], v[:, :, :p], scale)
+            stats.partition_attention_calls += 1
         token_diag = token_bound = None
         if token is not None and token.diagnostics:
             key = (len(stats.evaluations) - 1, block)
@@ -2809,8 +2861,11 @@ class _AttentionOverride:
             img_c = image[:, :, s:e].float()
             lse_i = lse_image[:, :, s:e]
             # Positive text partition of this chunk: native, or reweighted by the selective token gains.
-            text_s, lse_s = text[:, :, s:e], lse_text[:, :, s:e]
-            chunk_parts = shift = None
+            # text_nat / lse_nat: the native partition (T, L_T) of the chunk.
+            chunk_parts = shift = text_nat = lse_nat = None
+            if not stable:
+                text_s, lse_s = text[:, :, s:e], lse_text[:, :, s:e]
+                text_nat, lse_nat = text_s, lse_s
             if token_keys is not None:
                 if token_cache is None or e > token_cache[1]:
                     # Release the previous span's outputs before allocating the next (the chunk slices of the
@@ -2827,13 +2882,18 @@ class _AttentionOverride:
                     stats.token_span_bytes_max = max(stats.token_span_bytes_max, (span_end - s) * per_query)
                 lo, hi = s - token_cache[0], e - token_cache[0]
                 chunk_parts = [(o[:, :, lo:hi], l[:, :, lo:hi], g) for o, l, g in token_cache[2]]
-                if selective:
+                if stable:
+                    comp = None if complement is None else (complement[0][:, :, s:e], complement[1][:, :, s:e])
+                    text_s, lse_s, shift, text_nat, lse_nat = semantic.selective_logsumexp(
+                        chunk_parts, comp, policy, native=diag is not None or token_diag is not None)
+                    del comp
+                elif selective:
                     text_s, lse_s, shift = semantic.selective_partition(text_s, lse_s, chunk_parts, policy)
             mass = ops.text_mass(lse_s, lse_i, log_gain).unsqueeze(-1)
             if record is not None:
                 # Resolution records describe the native text partition (log_gain applied by the record);
                 # selective token gains are not part of them.
-                record.accumulate(block, lse_text[:, :, s:e], lse_i, log_gain, slice(s, e),
+                record.accumulate(block, lse_nat, lse_i, log_gain, slice(s, e),
                                   {kind: lse_ref[:, :, s:e] for kind, _, _, lse_ref in references
                                    if lse_ref is not None})
             direction = None
@@ -2852,24 +2912,24 @@ class _AttentionOverride:
             native_base = None
             if diag is not None or token_diag is not None:
                 # Native attention of these rows: original text partition, no text-key offset.
-                native = ops.text_mass(lse_text[:, :, s:e], lse_i)
+                native = ops.text_mass(lse_nat, lse_i)
                 if diag is not None:
                     ops.diag_baseline(diag, base, b * (e - s))
                     diag[ops.DIAG["text_mass_native"]] += native.double().sum()
                     diag[ops.DIAG["text_mass_adjusted"]] += mass.double().sum()
                     diag[ops.DIAG["mass_samples"]] += native.numel()
                 if log_gain or selective or token_diag is not None:
-                    native_base = torch.addcmul(img_c, native.unsqueeze(-1), text[:, :, s:e].float() - img_c)
+                    native_base = torch.addcmul(img_c, native.unsqueeze(-1), text_nat.float() - img_c)
                     if diag is not None:
                         diag[ops.DIAG["rebalanced_elements"]] += native_base.numel()
                         diag[ops.DIAG["rebalance_sq"]] += ops.sq_sum(base - native_base)
                         diag[ops.DIAG["native_sq"]] += ops.sq_sum(native_base)
                 if token_diag is not None:
-                    lse_sel = None if not selective else lse_text[:, :, s:e] + shift
-                    semantic.diag_masses(token_diag, lse_text[:, :, s:e], lse_sel, lse_i, log_gain, chunk_parts,
+                    lse_sel = None if not selective else lse_nat + shift
+                    semantic.diag_masses(token_diag, lse_nat, lse_sel, lse_i, log_gain, chunk_parts,
                                          native, policy)
-                    semantic.diag_text_partition(token_diag, lse_text[:, :, s:e], lse_s, lse_i, log_gain, native,
-                                                 shift, text[:, :, s:e], text_s)
+                    semantic.diag_text_partition(token_diag, lse_nat, lse_s, lse_i, log_gain, native,
+                                                 shift, text_nat, text_s)
                     del lse_sel
                 del native
             correction = None
@@ -2948,7 +3008,8 @@ class _AttentionOverride:
             if token_residual:
                 # C = sum_k (g_k - 1) m_Hk (H_k - I), m_Hk = r_k m (adjusted or native text mass m).
                 basis = mass if token.mass_basis == "adjusted" else ops.text_mass(lse_s, lse_i).unsqueeze(-1)
-                token_term = _heads_last(semantic.residual_term(img_c, basis, lse_s, chunk_parts, token_diag))
+                token_term = _heads_last(semantic.residual_term(img_c, basis, lse_s, chunk_parts, token_diag,
+                                                                linear=token.signed_coefficients))
                 del basis
                 if token.budget == "shared_with_asag":
                     if token_diag is not None:
@@ -2991,6 +3052,7 @@ class _AttentionOverride:
                 token_diag[semantic.TOKEN_DIAG["total_sq"]] += ops.sq_sum(result - _heads_last(native_base))
             out[:, p + s:p + e] = result.to(out.dtype)
             del base, correction, result, native_base, components, token_term, text_s, lse_s, chunk_parts, shift
+            del text_nat, lse_nat
         return out
 
 
@@ -3116,7 +3178,11 @@ def report_token_guidance(owner: "Krea2NAG", label: str, stats: Optional[NAGStat
                          "token_execution_partitions": s.token_execution_partitions,
                          "token_query_spans": s.token_query_spans,
                          "token_kernel_calls": s.token_kernel_calls,
-                         "token_span_bytes_max": s.token_span_bytes_max}
+                         "token_span_bytes_max": s.token_span_bytes_max,
+                         "token_rewrite_blocks": s.token_rewrite_blocks,
+                         "token_logsumexp_blocks": s.token_logsumexp_blocks,
+                         "token_complement_calls": s.token_complement_calls,
+                         "token_empty_complements": s.token_empty_complements}
     _LOGGER.info("Krea 2 token guidance diagnostics %s: %s; overall %s; per block %s", label, token.describe(),
                  summary["overall"], summary["per_block"])
     _LOGGER.debug("Krea 2 token guidance diagnostics %s per evaluation: %s", label, summary["per_evaluation"])
@@ -3281,7 +3347,11 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
     groups = []
     if token is not None:
         for (name, rows, gain), schedule in zip(token.active_groups, token.active_schedules):
-            groups.append({"name": name, "gain": gain, "rows": list(rows), "stage_scope": schedule.stage_scope,
+            kind, requested = token.request_of(name)
+            value = ({"coefficient": gain} if token.signed_coefficients
+                     else {"gain": gain, "log_gain": math.log(gain), "strength": math.log2(gain)})
+            groups.append({"name": name, **value, "requested": {"kind": kind, "value": requested},
+                           "rows": list(rows), "stage_scope": schedule.stage_scope,
                            "sigma_start": schedule.sigma_start, "sigma_end": schedule.sigma_end,
                            "schedule": schedule.schedule, "blocks": schedule.blocks})
     slots = [] if token is None else [{"sigma_start": sc.sigma_start, "sigma_end": sc.sigma_end,
@@ -3293,6 +3363,7 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
         "asag_sigma_window": [owner.settings.sigma_end, owner.settings.sigma_start],
         "token_guidance": None if token is None else {
             "mode": token.mode, "mass_policy": token.mass_policy, "consolidation": token.consolidation,
+            "selective_route": token.selective_route, "residual_parameterization": token.residual_parameterization,
             "active_groups": groups, "schedule_slots": slots,
             "group_of_slot": [list(n for (n, _, _), k in zip(token.active_groups, token.slot_of) if k == i)
                               for i in range(token.slots)]},
@@ -3317,7 +3388,11 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
                    "token_guided_calls": s.token_guided_calls, "token_partition_calls": s.token_partition_calls,
                    "token_execution_partitions": s.token_execution_partitions,
                    "token_query_spans": s.token_query_spans, "token_kernel_calls": s.token_kernel_calls,
-                   "token_span_bytes_max": s.token_span_bytes_max},
+                   "token_span_bytes_max": s.token_span_bytes_max,
+                   "token_rewrite_blocks": s.token_rewrite_blocks,
+                   "token_logsumexp_blocks": s.token_logsumexp_blocks,
+                   "token_complement_calls": s.token_complement_calls,
+                   "token_empty_complements": s.token_empty_complements},
     }
 
 

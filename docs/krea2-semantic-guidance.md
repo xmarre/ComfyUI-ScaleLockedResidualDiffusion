@@ -83,6 +83,96 @@ tokens. So joint-sequence text row `j` is conditioning row `j`.
 The `targets_json` output lists each group's rows, subword pieces and occurrence spans.
 The same information is logged when the node runs.
 
+### Wildcard targets
+
+A target phrase that is exactly one wildcard reference selects the tokens that wildcard
+expanded to in this prompt:
+
+```
+action: __positions__ | __gestures__ | relaxed posture
+shoes: __footwear/boots__
+```
+
+The prompt is the processed text of a wildcard processor. The expansion is located from the
+processor's own record of that expansion, never by searching for its text and never by
+expanding the wildcard again. A literal copy of the expanded text elsewhere in the prompt is
+not selected; two references to the same wildcard are two occurrences, each with its own
+value.
+
+**Connections.** Connect the wildcard processor's processed text to `text` and its
+`wildcard_provenance` output to the encoder's `wildcard_provenance` input:
+
+```
+Impact Wildcard Processor ──processed text──────▶ Krea 2 Semantic Text Encode.text
+                          └─wildcard_provenance─▶ Krea 2 Semantic Text Encode.wildcard_provenance
+```
+
+A prompt manager (such as the DoRA State Manager) that feeds the wildcard processor's
+template stays upstream of the processor; the record describes the processor's output.
+Weighted Prompt Encode takes the same input.
+The example API workflow
+[`workflows/krea2-wildcard-targets.api.json`](../workflows/krea2-wildcard-targets.api.json)
+combines an explicit wildcard target with inline weights on references; its model, LoRA and
+wildcard names are placeholders.
+
+**Matching rules.**
+
+- The reference is normalized as wildcard names are: case-insensitive, `\` as `/`.
+  `__Scene\Outdoor__` is `__scene/outdoor__`. The written reference is matched, so a
+  reference resolved through a fallback (`__name__` found as `__*/name__`) is targeted as
+  `__name__`.
+- `occurrences = first` selects the first expansion of the reference; `case_sensitive` and
+  `whole_word` apply only to literal phrases.
+- Leading and trailing whitespace of an expanded value is not selected.
+- A nested expansion (`__outer__` whose value contains `__colors__`) can be targeted on
+  either level, but not on both in different groups: the inner value's tokens belong to the
+  outer region, and overlapping groups are rejected. Sibling references inside one parent
+  are disjoint.
+- Expanded values are data. Commas, colons, pipes, parentheses and Unicode inside them are
+  ordinary text; with inline weights on, they are never annotation syntax. Token boundaries
+  are checked as for any target: a value that merges into one token with neighbouring text
+  is rejected.
+- Inline weights on a reference, `(__positions__:3@action)` in the template, weight the
+  expansion that replaced it.
+
+**Verification.** The record carries the SHA-256 and length of the processed text it
+describes. The encoder rejects, with the reason:
+
+- a wildcard target without a connected record;
+- a record of another text: a stale record of another queue item, a foreign processor's
+  record, or a text edited between the processor and the encoder;
+- a malformed or corrupt record (unknown format or version, a span that does not hold its
+  recorded value, duplicate ids, a child outside its parent);
+- a reference with no expansion in the prompt;
+- a reference the processor could not locate as one span (listed as untraceable with its
+  reason, for example values chosen by `{2$$__name__}` option syntax or a span cut by a
+  comment line).
+
+Because the record is an output of the same node execution as the text, it follows that
+execution through queues, seeds, caching and replays: a cached processor returns its cached
+record with its cached text, and a re-run with another seed produces a new record with the
+new text. There is no shared state between generations.
+
+**Record format** (`wildcard_provenance`, version 1, JSON text; any processor can produce
+it):
+
+```json
+{"format": "wildcard_provenance", "version": 1, "provider": "comfyui-impact-pack",
+ "text_sha256": "<sha256 of the processed text, UTF-8>", "text_length": 123,
+ "source_sha256": "<sha256 of the template>", "seed": 42,
+ "expansions": [{"id": 0, "parent": null, "token": "__positions__", "key": "positions",
+                 "start": 10, "end": 31, "text": "sitting cross-legged"}],
+ "untraceable": [{"id": 1, "parent": null, "token": "__colors__", "key": "colors",
+                  "reason": "..."}]}
+```
+
+`start`/`end` are Python string indices (code points) of the final value in the processed
+text; `parent` is the id of the innermost expansion containing it.
+
+**Impact Pack.** Impact Wildcard Processor provides this record as its second output
+(`wildcard_provenance`) in the Impact Pack revision that adds it. Wildcard expansion and
+the processor's random draws are unchanged by recording.
+
 ### Provenance
 
 The metadata records:
@@ -128,14 +218,50 @@ The notation is per guided block, for image queries:
 
 ### `selective_log_odds`
 
-This mode adds `log g_k` to the logits of the group-`k` keys. It is computed without the
-complement partition:
+This mode adds `log g_k` to the logits of the group-`k` keys. With `O` the text keys outside
+every guided group (`H_O`, `L_O`), the exact result is
 
 ```
-s    = Σ_k (g_k − 1) r_k
-T'   = (T + Σ_k (g_k − 1) r_k H_k) / (1 + s)
-L'_T = L_T + log1p(s)                    ( = logsumexp(L_Hk + log g_k, …, L_O) )
+L'_T = logsumexp(L_O, L_Hk + log g_k, …)
+T'   = exp(L_O − L'_T) H_O + Σ_k exp(L_Hk + log g_k − L'_T) H_k
 ```
+
+It is evaluated in one of two equivalent ways, chosen per block:
+
+- **Rewrite** (no complement partition):
+
+  ```
+  s    = Σ_k (g_k − 1) r_k
+  T'   = (T + Σ_k (g_k − 1) r_k H_k) / (1 + s)
+  L'_T = L_T + log1p(s)
+  ```
+
+- **Log-space recombination**: one attention over the complement keys `O` replaces the one
+  over all text keys, and `T'`, `L'_T` are formed as above. The native `T` and `L_T` (needed
+  by the resolution record, the mass diagnostics and `mass_only`) are recombined exactly as
+  `logsumexp(L_O, L_Hk, …)` and the corresponding mixture. Every weight is a non-negative
+  `exp(·)` of a log-space difference: nothing is subtracted. When the guided groups cover
+  every text key, there is no complement partition and none is invented.
+
+`selective_route` chooses between them:
+
+- `auto` (default): the rewrite when every effective gain of the block is at least 0.5, else
+  log-space recombination. Configurations that were valid before therefore run the same
+  arithmetic, bitwise.
+- `logsumexp`: log-space recombination in every guided block.
+
+The route is decided on the host from the block's effective log gains, which are fixed per
+configuration, sigma-schedule weight and block multiplier. No device value is read.
+Both routes launch the same number of attentions per block: the complement launch replaces
+the full text launch.
+
+Why two routes: for attenuating gains, `1 + s` approaches `g + (1 − r)` when a group holds
+almost all of the text mass. The rewrite then divides the rounding error of `T` (in the
+kernel's output dtype) and of `r` by a small number. On a fixture where the guided keys hold
+nearly all of the text mass, with BF16 partition outputs, its error exceeds 1 at gain `2^-8`
+and the result is non-finite at an effective log offset of -30. Log-space recombination stays
+at partition-dtype rounding over the whole range. Above an effective gain of 0.5 the rewrite
+is accurate, and it is kept there for bitwise continuity.
 
 `T'` and `L'_T` replace `T` and `L_T` before ASAG composes anything. Everything that follows
 acts on the reweighted text partition, each step once:
@@ -150,25 +276,42 @@ and projection, then the ASAG bound.
 A uniform `text_attention_gain` cannot do this. It scales every text key by the same factor,
 so the relative weights inside the text partition stay unchanged.
 
-Gains range over `[0.5, 4.0]`. `1 + s` stays positive for every gain above 0 because the
-groups are disjoint subsets of the text keys. For attenuating gains, `1 + s` approaches the
-effective gain when a group holds almost all of the text mass, and the rewrite then loses
-precision by cancellation. The bound therefore applies to the composed gain,
-`g^(block multiplier)`, not only to the widget value: an attenuating `selective_log_odds`
-group whose composed gain falls below 0.5 in any block (for example `gain = 0.5` with
-`blocks = all:2`) is rejected at plan time. The sigma-schedule weight is at most 1, so it
-cannot lower the composed gain further. Reinforcing gains have no cancellation, and
-`independent_residual` has no denominator; both are limited only by the ASAG log-odds cap on
-the per-block `|log g|`.
+Gains range over `[2^-8, 2^8]`, equivalently signed strengths `s ∈ [-8, 8]` with `g = 2^s`
+(see [What a weight means](krea2-prompt-weighting.md#what-a-weight-means)). The per-block
+composed offset `|m · log g|` is limited by the ASAG log-odds cap of 30 nats in both
+directions; the sigma-schedule weight is at most 1 and cannot raise it.
+
+Numerics of the extended range: at the most extreme per-block offset, `exp(-30) ≈ 9e-14` of
+a group's FP32 mass survives, which FP32 represents (its normal range extends to `1e-38`).
+The log-space weights are formed relative to `L'_T`, so no `exp` overflows and none of the
+partition weights loses precision except by its own rounding. Within `[2^-8, 2^8]`, a
+group's attention odds change by at most 256× per block, enough to remove or saturate a
+concept's attention while keeping one composed block far from the cap.
 
 ### `independent_residual` (node default)
 
 The ASAG output `A_ASAG` is computed unchanged. Then:
 
 ```
-C   = Σ_k (g_k − 1) m_Hk (H_k − I),     m_Hk = r_k · m
+C   = Σ_k c_k m_Hk (H_k − I),     m_Hk = r_k · m
 out = A_ASAG + bound(C)
 ```
+
+The coefficient `c_k` has two parameterizations (`residual_parameterization`):
+
+- `gain` (default): `c_k = g_k − 1` from the group's attention-odds gain or strength, as
+  before. A strength `s` is `c = 2^s − 1`, so `-8 ≤ s` gives `c > −1`.
+- `signed_coefficient`: `c_k` is given directly (`residual_coefficient`,
+  `group_coefficients`, or `coefficient=` in `group_overrides`), in `[-8, 8]`, neutral 0.
+  Negative values subtract the group's contribution relative to the image partition beyond
+  what any positive gain can express. With a block multiplier `m(b)` and schedule weight `w`
+  the effective coefficient is `w · m(b) · c_k`; its magnitude is limited to 32 per block.
+  Gains and strengths do not apply in this parameterization (stored widget values are
+  inactive, a `gain=`/`strength=` override is rejected), and inline annotation values are
+  reported as inactive.
+
+The operator is the same in both; only the coefficient's source differs. Diagnostics report
+the requested term `‖C‖`, its projected and bounded parts and the delivered term.
 
 `m` is the joint text mass:
 
@@ -199,7 +342,8 @@ contributions to the image token where ASAG put them.
 
 ### Neutral settings
 
-A gain of exactly 1 for every selected group makes the configuration an identity. The plan
+A gain of exactly 1 (strength 0; coefficient 0 with `signed_coefficient`) for every selected
+group makes the configuration an identity. The plan
 then carries no token operator and the pass runs the path of the same ASAG configuration
 without token guidance. The same holds with `enabled = false` and outside the token stage
 scope.
@@ -336,6 +480,9 @@ reports three counters:
 - `token_guided_calls`: guided blocks;
 - `token_partition_calls`: logical group partitions, groups × guided blocks;
 - `token_kernel_calls`: actual attention launches.
+- `token_rewrite_blocks` / `token_logsumexp_blocks`: selective blocks per route;
+  `token_complement_calls`: complement launches; `token_empty_complements`: log-space blocks
+  whose groups cover every text key.
 
 All group launches are also counted in `partition_attention_calls`.
 
@@ -346,8 +493,10 @@ Unsupported combinations are rejected before sampling:
   `correction_budget = independent`;
 - a stale or foreign positive;
 - unknown group names in `groups` / `group_gains`;
-- gains outside `[0.5, 4]`;
-- `selective_log_odds` attenuation whose composed gain falls below 0.5;
+- gains outside `[2^-8, 2^8]`, strengths outside `[-8, 8]`, coefficients outside `[-8, 8]`;
+- a composed per-block log-odds offset beyond 30 nats, or a composed residual coefficient
+  beyond 32;
+- a wildcard target without a matching expansion record (see [Wildcard targets](#wildcard-targets));
 - token `projection` other than with `independent_residual` and `budget = independent`;
 - per-block log gains beyond the cap;
 - a matched counterfactual whose tensor or source positive does not match its record;
@@ -547,7 +696,7 @@ LoRA or DoRA. Tests cover:
   This is not a comparison against an earlier release. `execution = auto` outside the token
   window resolves its route without token guidance; this is checked on the execution
   resolver.
-- The composed attenuation floor, the per-group diagnostics and their availability markers,
+- The composed log-odds bound, the per-group diagnostics and their availability markers,
   the separately bounded ASAG contrasts (bitwise against the unmeasured arithmetic, exact
   delivered attribution), streamed group partitions (equal to one launch per group, with
   launch counts), the probe's role-specific installation, and counterfactual provenance
@@ -559,6 +708,19 @@ LoRA or DoRA. Tests cover:
   - case and whole-word matching;
   - rejection of neighbour-merged, special and template tokens;
   - rejection of stale prompts, tensors and lengths.
+- Wildcard targets, on a byte-level test tokenizer with the Krea 2 template, from records built
+  directly and from the real Impact Pack wildcard engine (when its checkout is available):
+  the expansion and not an identical literal copy, repeated references and `first`,
+  mixed literal and wildcard phrases, namespaced and case-variant references, nested
+  expansions and overlap rejection, values with commas, colons, pipes, parentheses, escapes
+  and non-Latin text, inline weights on a reference (`(__positions__:3@action)`) with the
+  value's own syntax characters kept as text, stale, foreign, edited and corrupt records,
+  untraceable and missing references, counterfactual edits of the expansion only, and over
+  40 seeds of the real engine: the targets are the recorded expansion, and a re-expansion
+  under another random state gives another prompt whose text the record rejects. On the
+  real Krea 2 tokenizer: the expansion's rows and not those of the identical literal text.
+- Log-space selective recombination and signed residual coefficients; see
+  [What is and is not verified](krea2-prompt-weighting.md#what-is-and-is-not-verified).
 - Counterfactual edits, stage-scope composition in the Scale-Locked sampler, probe execution
   and call counts, edit-aware alignment with a repeated trigger, and the example workflow's
   inputs against the node schemas.
