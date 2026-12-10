@@ -76,6 +76,7 @@ def _sibling(name):
 ops = _sibling("krea2_guidance_ops")
 asag_config = _sibling("krea2_asag")
 semantic = _sibling("krea2_semantic")
+spark = _sibling("krea2_spark_attention")
 
 API_VERSION = 1
 MODE_EXPLORER_NAG_API = 1
@@ -611,15 +612,21 @@ def is_core_attention_backend(override):
     return getattr(override, "container_function", None) is getattr(backend, "container_function", None)
 
 
+def _dense_override(override):
+    return is_core_attention_backend(override) or is_kj_loader_sage(override)
+
+
 def attention_override_supported(override):
     return (override is None or getattr(override, "_sol_krea2_owner", None) is not None
-            or is_core_attention_backend(override) or is_kj_loader_sage(override))
+            or _dense_override(override) or spark.spark_owner(override, _dense_override) is not None)
 
 
 def is_core_sparse_override(override) -> bool:
-    """ComfyUI's Model Sparse Attention (BlockSparseAttention) override."""
+    """Unqualified core or standalone Model Sparse Attention dispatcher."""
     module = getattr(override, "__module__", None) or ""
-    return module.endswith("nodes_sparse_attention") and getattr(override, "__name__", "") == "override"
+    candidate = module.endswith("nodes_sparse_attention") or spark.sparse_provider(override) is not None
+    return (candidate and getattr(override, "__name__", "") == "override"
+            and spark.spark_owner(override, _dense_override) is None)
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +681,9 @@ ROUTE_CAPABILITIES = {
     "kj_sage": (True, True, False, False, False),
     # Standalone Sol-Krea2 sparse override.
     "sol_krea2": (False, True, False, False, True),
+    # Generic Spark is square-only and order-sensitive. Partitioned ASAG
+    # can explicitly replace it on guided blocks; it has no LSE or key bias.
+    "spark_attn": (False, True, False, False, True),
     # Global SageAttention.
     "sage": (True, True, False, False, False),
     # Other dense global functions (basic, split, sub-quadratic, xformers, flash):
@@ -722,6 +732,8 @@ def override_route(override) -> Route:
         return _route("Sol-Krea2 sparse override", "override", "sol_krea2")
     if is_kj_loader_sage(override):
         return _route("KJ Sage override", "override", "kj_sage")
+    if spark.spark_owner(override, _dense_override) is not None:
+        return _route("Spark-Attn sparse override", "override", "spark_attn")
     return _route("unverified override " + getattr(override, "__qualname__", type(override).__name__),
                   "override", "unknown")
 
@@ -786,18 +798,18 @@ def _verified_mode_explorer(model_options, registered=None):
             and module.supports_nag_composition(model_options, registered))
 
 
-def _check_patcher(model_patcher) -> None:
+def _check_patcher(model_patcher, model_options=None) -> None:
     """Patcher-level compositions that are known to be unsupported."""
     if model_patcher is None:
         return
-    callbacks = getattr(model_patcher, "callbacks", None) or {}
-    prepare = callbacks.get("on_prepare_state", {}) if isinstance(callbacks, dict) else {}
-    if isinstance(prepare, dict) and prepare.get("block_sparse_attention"):
+    if model_options is None:
+        model_options = getattr(model_patcher, "model_options", {}) or {}
+    trans = model_options.get("transformer_options", {}) or {}
+    if not spark.spark_callbacks_match(model_patcher, trans, _dense_override):
         raise Krea2NAGUnsupported(
-            "Krea 2 NAG/ASAG cannot be combined with Model Sparse Attention (BlockSparseAttention): it "
-            "re-installs its own attention override at every sampling step (even when its token threshold "
-            "keeps every call dense), replacing the dispatcher that was verified before sampling. Bypass or "
-            "remove that node; Sol-Krea2 with a supported configuration or a dense backend remain available"
+            "Krea 2 NAG/ASAG cannot verify Model Sparse Attention (BlockSparseAttention) callback ownership. "
+            "Apply one spark-attn patch after the dense backend selector; other sparse modes, stacked "
+            "sparse overrides and mismatched prepare/cleanup callbacks are not qualified."
         )
     extra = getattr(model_patcher, "get_additional_models_with_key", None)
     if callable(extra):
@@ -818,7 +830,7 @@ def _check_transformer_options(model_options: dict, registered=None, model_patch
         raise Krea2NAGUnsupported("malformed transformer options")
     if OPTIONS_KEY in trans:
         raise Krea2NAGUnsupported("Krea 2 NAG is already installed on this model branch")
-    _check_patcher(model_patcher)
+    _check_patcher(model_patcher, model_options)
     _check_companions(model_options, registered)
 
 
@@ -859,6 +871,9 @@ def _check_companions(model_options: dict, registered=None, own_post_input=None)
             if isinstance(owners, dict) and "diffaid_krea2_text_residual" in owners:
                 raise Krea2NAGUnsupported("Krea 2 NAG cannot be combined with Diff-Aid text residual patches")
     override = trans.get("optimized_attention_override")
+    if (spark.spark_owner(override, _dense_override) is not None
+            and spark.spark_options_owner(trans, _dense_override) is None):
+        raise Krea2NAGUnsupported("Krea 2 NAG/ASAG: Spark-Attn chunked override has a different owner")
     if is_core_sparse_override(override):
         raise Krea2NAGUnsupported(
             "Krea 2 NAG/ASAG cannot be combined with Model Sparse Attention (BlockSparseAttention): its "
@@ -870,7 +885,7 @@ def _check_companions(model_options: dict, registered=None, own_post_input=None)
             "Krea 2 NAG cannot verify attention override "
             + getattr(override, "__module__", type(override).__module__) + "."
             + getattr(override, "__qualname__", type(override).__qualname__)
-            + "; supported overrides: ComfyUI PyTorch/Comfy Kitchen INT8, KJ Sage and Sol-Krea2"
+            + "; supported overrides: ComfyUI PyTorch/Comfy Kitchen INT8, KJ Sage, Sol-Krea2 and Spark-Attn"
         )
 
 
@@ -1568,7 +1583,9 @@ class _PostInput:
         if negative.shape[0] != txt.shape[0] or negative.shape[2] != img.shape[2]:
             raise RuntimeError("Krea 2 NAG negative text features do not match the image stream")
         previous = options.get("optimized_attention_override")
-        if not attention_override_supported(previous):
+        if (not attention_override_supported(previous) or
+                (spark.spark_owner(previous, _dense_override) is not None
+                 and spark.spark_options_owner(options, _dense_override) is None)):
             raise Krea2NAGUnsupported("Krea 2 NAG attention override changed to an unverified dispatcher")
         routes = block_routes(owner.inner, previous)
         call = _Call(owner, txt.shape[1], img.shape[1], negative.shape[1], routes=routes)
@@ -1631,7 +1648,9 @@ class _PostInput:
         if img.ndim != 3 or txt.ndim != 3 or img.shape[0] != txt.shape[0]:
             raise RuntimeError("Krea 2 ASAG received an unexpected native input layout")
         previous = options.get("optimized_attention_override")
-        if not attention_override_supported(previous):
+        if (not attention_override_supported(previous) or
+                (spark.spark_owner(previous, _dense_override) is not None
+                 and spark.spark_options_owner(options, _dense_override) is None)):
             raise Krea2NAGUnsupported("Krea 2 ASAG attention override changed to an unverified dispatcher")
         routes = block_routes(owner.inner, previous)
         # Execution follows the operators of this evaluation: outside the token window the plan
@@ -3472,9 +3491,9 @@ def check_runtime_composition(model_patcher, model_options=None, owner: Optional
     only qualified companions (verified ModeExplorer, supported attention
     overrides), whose routes must still satisfy the operator.
     """
-    _check_patcher(model_patcher)
     if model_options is None:
         model_options = getattr(model_patcher, "model_options", {}) or {}
+    _check_patcher(model_patcher, model_options)
     override = _override(model_options)
     if is_core_sparse_override(override):
         raise Krea2NAGUnsupported(

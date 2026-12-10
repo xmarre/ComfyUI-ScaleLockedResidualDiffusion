@@ -800,6 +800,7 @@ them; the log reports each route and its blocks.
 | Comfy Kitchen Sol (per block) | no | yes | no | no |
 | KJ Sage, global Sage | yes | yes | no | no |
 | Sol-Krea2 override | no | yes | no | no |
+| Spark-Attn override | no | yes | no | no |
 | Other dense global functions | yes | no | no | no |
 | Unrecognized per-block methods | no | yes | no | no |
 
@@ -930,9 +931,15 @@ context, so `B - R_g` equals `p (T - I)` only up to the backend's error.
 
 **Unsupported compositions** are rejected before sampling:
 
-- ComfyUI's Model Sparse Attention (BlockSparseAttention) node, in either
-  order with ASAG or NAG and with any token threshold: it re-installs its own
-  attention override at every sampling step. Bypass the node.
+- Model Sparse Attention (core or standalone) modes other than `spark-attn`,
+  stacked sparse overrides, or mismatched callback ownership. Select the dense
+  fallback first and apply one Spark-Attn patch. In native Krea 2 its generic
+  dispatcher does not use the chunked producer's cross-step statistics.
+  Spark serves square backend contexts and ordinary calls at its own eligibility
+  thresholds. ASAG operators requiring LSE (including token log-odds guidance)
+  use their existing partitioned execution on guided blocks; this explicitly
+  replaces Spark there, rather than approximating the guidance or silently
+  ignoring it. `backend_key_bias` remains unsupported with Spark.
 - Sol-Krea2 with `image_only` references, concept guidance, `partitioned`
   or `partitioned_int8` execution, rebalancing or decomposition, or a zero reference without a
   snapshotted length (the native Apply node has no positive prompt at
@@ -1314,8 +1321,8 @@ prompts) is not supported by the analysis.
   (`zero_conditioning` or `provided_conditioning`), no concept guidance, no
   rebalancing or decomposition. `image_only` (the default preset's reference)
   is rejected.
-- Model Sparse Attention (BlockSparseAttention) and multi-GPU work splitting
-  are rejected (see [Execution](#execution-and-backends)).
+- Only verified spark-attn mode is qualified from Model Sparse Attention;
+  other sparse modes and multi-GPU work splitting are rejected (see [Execution](#execution-and-backends)).
 - Batches are guided per row with one sigma weight; references are broadcast
   to the batch.
 
@@ -1339,8 +1346,8 @@ prompts) is not supported by the analysis.
 - *"... exceeds the supported effective strength"* / *"log-odds offset"*: a
   composed coefficient of the named block is too large; lower the strength,
   block multiplier or `refinement_strength_scale`.
-- *"cannot be combined with Model Sparse Attention"*: bypass the
-  BlockSparseAttention node.
+- *"cannot verify Model Sparse Attention"*: select the dense fallback first,
+  then one spark-attn patch; other sparse modes and stacked overrides remain unsupported.
 - *"partitioned execution is unavailable on ..."*: no fused log-sum-exp
   kernel passed the self-check for that device and dtype; use
   `execution = backend` and `text_attention_gain = 1`.
