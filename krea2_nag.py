@@ -2204,6 +2204,22 @@ def _capture_partition(call, block, q, k, v, parts, scale, log_gain, strength):
     _LOGGER.info("Captured Krea 2 %s block %d attention fixture", role, block)
 
 
+# Explicit diagnostic only (krea2_spark_shadow.py). Each Spark block also runs
+# its dense image-key kernel and synchronizes; never time a shadowed run.
+_SHADOW = os.getenv("SLRD_SPARK_SHADOW", "")
+
+
+def _shadow_partition(call, block, q, k, v, scale, spark_result, dense_kernel):
+    """Record Spark against the image-key kernel the block uses without Spark."""
+    with torch.no_grad():
+        dense = ops.attention_lse(dense_kernel, q, k, v, scale)
+    owner = call.owner
+    _sibling("krea2_spark_shadow").record(
+        _SHADOW, spark_result, dense, stage=owner.stage_role, tokens=int(call.image_tokens),
+        evaluation=int(owner.stats.spark_partition_evaluations), block=int(block),
+        spark=call.spark_image_kernel.name, dense=dense_kernel.name, dtype=str(q.dtype), heads=int(q.shape[1]))
+
+
 def _spark_tensor_reason(q, k, v):
     if (q.shape != k.shape or q.shape != v.shape or q.device != k.device or q.device != v.device
             or q.dtype not in (torch.float16, torch.bfloat16) or q.dtype != k.dtype or q.dtype != v.dtype):
@@ -2765,6 +2781,8 @@ class _AttentionOverride:
         before_basis = read_basis() if callable(read_basis) else None
         with profile_range(owner.stage_role, q.device, f"image_key/{image_kernel.name}"):
             image, lse_image = ops.attention_lse(image_kernel, qi, ki, vi, scale)
+        if _SHADOW and image_kernel is call.spark_image_kernel:
+            _shadow_partition(call, block, qi, ki, vi, scale, (image, lse_image), call.image_kernel or kernel)
         if call.execution == "partitioned_spark":
             realized = "spark" if image_kernel is call.spark_image_kernel else "dense"
             if before_basis and before_basis.get("version") == 1:

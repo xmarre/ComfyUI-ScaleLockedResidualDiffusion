@@ -1772,6 +1772,33 @@ propagate. A missing provider reports its rejection reasons. The first call
 of each arm may reuse earlier provider qualification and compilation.
 Allocator peaks include history, and unavailable allocation counters are null.
 
+A fixture qualifies one block of one evaluation. To measure every Spark
+block of a real generation, set a shadow record path before a separate
+launch.
+
+```bash
+export SLRD_SPARK_SHADOW="$HOME/krea-spark-shadow.jsonl"
+```
+
+Each block that realizes Spark also runs the image-key kernel the same block
+uses without Spark, on the same tensors, and appends one line: stage role,
+image tokens, evaluation, block, Spark minus dense LSE quantiles over all
+rows and heads, `mass_bound_p99` (a quarter of the p99 absolute LSE error,
+which bounds the change of either ASAG text mass for those rows) and the
+image output relative RMS. The image keeps the Spark result. The extra
+dense call synchronizes and holds one more image output, so unset the
+variable and restart before measuring time or memory. Summarize per stage
+and block; `outlier_blocks` lists blocks whose median error is at least
+three times the stage median.
+
+```bash
+python krea2_spark_shadow.py "$HOME/krea-spark-shadow.jsonl"
+```
+
+Compare a stage newly admitted by a lower `min_tokens` with a stage that
+already uses Spark at the same keep fraction. The newly admitted stage
+should show no larger LSE error or output error, and no outlier block.
+
 The eager correction step divides a 2²⁴-element budget by four full-width
 vectors per token. For batch one and 48 heads of width 128 this gives 682
 queries, about 16 MiB per full-width FP32 temporary. Multiple temporaries

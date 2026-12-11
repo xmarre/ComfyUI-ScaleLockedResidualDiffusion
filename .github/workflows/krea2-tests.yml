@@ -26,6 +26,7 @@ on:
       - "tests/smoke_krea2_native.py"
       - "krea2_nag.py"
       - "krea2_spark_attention.py"
+      - "krea2_spark_shadow.py"
       - "tests/test_asag_widget_rounding.py"
       - "tests/test_krea2_spark_attention.py"
       - "tools/benchmark_spark_asag.py"
@@ -96,6 +97,7 @@ on:
       - "tests/smoke_krea2_native.py"
       - "krea2_nag.py"
       - "krea2_spark_attention.py"
+      - "krea2_spark_shadow.py"
       - "tests/test_asag_widget_rounding.py"
       - "tests/test_krea2_spark_attention.py"
       - "tools/benchmark_spark_asag.py"
@@ -158,7 +160,7 @@ jobs:
           # Triton runs the LSE-only reference kernel tests in its CPU interpreter.
           python -m pip install triton==3.9.0
       - name: Compile changed Python
-        run: python -m py_compile tools/benchmark_spark_asag.py krea2_spark_attention.py krea2_nag.py krea2_asag.py krea2_guidance_ops.py asag_nodes.py krea2_resolution_probe.py krea2_semantic.py semantic_nodes.py krea2_response_probe.py auto_refinement.py krea2_flow.py spectral_progressive.py nodes.py slrd_runtime.py slrd_core.py resolution.py diagnostic_load.py latent_upscale.py
+        run: python -m py_compile tools/benchmark_spark_asag.py krea2_spark_attention.py krea2_spark_shadow.py krea2_nag.py krea2_asag.py krea2_guidance_ops.py asag_nodes.py krea2_resolution_probe.py krea2_semantic.py semantic_nodes.py krea2_response_probe.py auto_refinement.py krea2_flow.py spectral_progressive.py nodes.py slrd_runtime.py slrd_core.py resolution.py diagnostic_load.py latent_upscale.py
       - name: Check out Impact Pack with wildcard expansion records (companion integration)
         uses: actions/checkout@v4
         with:

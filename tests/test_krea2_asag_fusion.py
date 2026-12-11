@@ -263,3 +263,45 @@ def test_span_layout_rejection_reports_partition(caplog):
     assert caplog.text.count("full span ineligible: text[0]") == 1
     assert "stride=" in caplog.text
     fused._dispatch_note.cache_clear()
+
+
+@pytest.mark.parametrize("eligible", [True, False])
+def test_spark_shadow_records_realized_blocks_only(eligible, monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace as NS
+    import krea2_nag as nag
+
+    shift = .01
+
+    def partition(q, k, v, scale):
+        out, lse = ops.attention_lse_math(q, k, v, scale)
+        return out * 1.5, lse + shift
+
+    def run(path):
+        monkeypatch.setattr(nag, "_SHADOW", path)
+        stats = nag.NAGStats(spark_partition_realized=[None], spark_partition_plan=("spark",),
+                             spark_partition_evaluations=3)
+        owner = NS(stage_role="intermediate", stats=stats, _spec=ops.CorrectionSpec(),
+                   plan=NS(independent_budget=False),
+                   asag=NS(diagnostics=False, anchored_fast_path="off", shared_direction_requested=False))
+        call = nag._Call(owner, 2, 64, 0, kernel=ops.LSEKernel("math", ops.attention_lse_math),
+                         spark_image_kernel=ops.LSEKernel("spark", partition), execution="partitioned_spark",
+                         spark_ineligible=(None if eligible else "dense block",))
+        gen = torch.Generator(device=DEVICE).manual_seed(5)
+        x = torch.randn(1, 2, 66, 16, generator=gen, device=DEVICE).half()
+        return nag._AttentionOverride(call, None)._asag_partitioned(
+            None, x, x, x, 2, {}, {}, 0, NS(kind="math", rectangular=False), 0., 0., 0.)
+
+    path = tmp_path / "shadow.jsonl"
+    control = run("")
+    assert torch.equal(run(str(path)), control)  # the Spark result is used unchanged
+    if not eligible:
+        assert not path.exists()
+        return
+    (record,) = [json.loads(line) for line in path.read_text().splitlines()]
+    assert (record["stage"], record["tokens"], record["evaluation"], record["block"]) == ("intermediate", 64, 3, 0)
+    assert (record["spark"], record["dense"], record["heads"]) == ("spark", "math", 2)
+    assert record["lse_err"]["min"] == pytest.approx(shift, abs=1e-6)
+    assert record["lse_err"]["max"] == pytest.approx(shift, abs=1e-6)
+    assert record["mass_bound_p99"] == pytest.approx(shift / 4, abs=1e-6)
+    assert record["out_rrms"] == pytest.approx(.5, rel=1e-3)

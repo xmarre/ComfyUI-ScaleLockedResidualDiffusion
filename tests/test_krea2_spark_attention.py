@@ -363,3 +363,37 @@ def test_trace_associates_delayed_kernels_by_process_and_launch():
     assert kernel["scope"] == "SLRD/final/fused_asag"
     assert kernel["launches"] == 1 and kernel["kernel_ms"] == .001
     assert data["ranges"][0]["sync_apis"] == 1
+
+
+def test_spark_shadow_compare_and_summary():
+    import json
+    import torch
+
+    spec = importlib.util.spec_from_file_location(
+        "slrd_spark_shadow_test", Path(__file__).resolve().parents[1] / "krea2_spark_shadow.py")
+    shadow = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shadow)
+    gen = torch.Generator().manual_seed(3)
+    out = torch.randn(1, 3, 100, 8, generator=gen)
+    lse = torch.randn(1, 3, 100, generator=gen)
+    error = torch.linspace(-.2, .2, 300).view(1, 3, 100)
+    result = shadow.compare((out * 1.1, lse + error), (out, lse), rows=10)
+    assert result["output_rows"] == 10
+    assert result["out_rrms"] == pytest.approx(.1, rel=1e-4)
+    assert result["abs_lse_err"]["max"] == pytest.approx(.2, rel=1e-5)
+    assert result["mass_bound_p99"] == pytest.approx(.25 * result["abs_lse_err"]["p99"])
+    assert shadow.compare((out, lse + float("nan")), (out, lse)) == {"nonfinite": True}
+
+    def line(stage, block, rrms):
+        dist = {"p99": rrms}
+        return json.dumps({"stage": stage, "tokens": 100, "block": block, "out_rrms": rrms,
+                           "abs_lse_err": dist, "mass_bound_p99": rrms / 4})
+
+    lines = [line("final", b, .01) for b in range(2, 8)] + [line("final", 9, .05), line("final", 9, .04),
+                                                            json.dumps({"stage": "final", "tokens": 100,
+                                                                        "nonfinite": True})]
+    summary = shadow.summarize(lines)["final:100"]
+    assert summary["calls"] == 9 and summary["nonfinite"] == 1 and summary["blocks"] == 7
+    assert summary["outlier_blocks"] == ["9"]
+    assert summary["block_out_rrms_median"]["9"] == pytest.approx(.045)
+    assert summary["out_rrms_max"] == .05
