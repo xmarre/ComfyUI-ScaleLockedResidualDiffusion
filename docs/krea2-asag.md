@@ -1825,3 +1825,19 @@ python tools/summarize_krea2_trace.py capture.sqlite > krea2-summary.json
 Compare process and launch correlations, kernel counts, host synchronization
 and summed GPU durations for each stage. Overlap and launch gaps require
 separate elapsed-time measurements. Share only the summary for attribution.
+
+
+
+### Correction execution policy
+
+The optional ASAG Settings `fusion_policy` selects the correction implementation independently of the attention partition route (`execution`).
+
+| Policy | Requested implementation |
+| --- | --- |
+| `inherit` (default) | Startup default from `SLRD_ASAG_FUSION` (`bound` or `full`); eager when unset. |
+| `eager` | Eager correction arithmetic only. |
+| `bound` | Fused correction bound when supported, otherwise eager. |
+| `full` | Full correction fusion when supported, otherwise fused bound or eager. |
+| `auto` | The currently qualified full/bound/eager dispatch cascade. |
+
+The choice belongs to the immutable ASAG settings and also applies to an independently bounded token correction. Explicit choices override the startup default without altering any process-global setting. Existing saved/API workflows that omit the optional field retain their startup-default behavior. The selection never changes the attention kernel, correction coefficients, projection, or reference propagation. Backend, operand, diagnostics, gradient, and capture guards remain in force; selecting a fused implementation does not guarantee that it will execute. Pass provenance includes the requested policy and the resolved fusion request; the fused-span counter records realized full-fusion dispatch. For reproducible comparisons, choose an explicit policy and check the realized execution.
