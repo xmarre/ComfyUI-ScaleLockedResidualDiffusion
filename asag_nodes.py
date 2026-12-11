@@ -48,7 +48,7 @@ class Krea2ASAGSettings:
                                "rebalancing, projection, concept or text residual. advanced: every widget applies."}),
                 "enabled": ("BOOLEAN", {"default": True,
                     "tooltip": "Off outputs a disabled configuration: the sampler runs without ASAG."}),
-                "strength": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 30.0, "step": 0.05,
+                "strength": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 30.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Global contrast strength lambda: correction = lambda * (A - A_ref) before the "
                                "bound. With legacy_nag normalization this is NAG's phi."}),
                 "reference_mode": (list(krea2_asag.REFERENCE_MODES), {"default": "image_only",
@@ -63,15 +63,15 @@ class Krea2ASAGSettings:
                                "||A|| / ||C||) per image token over all heads; A keeps coefficient 1. legacy_nag: "
                                "NAG's bound of the whole guided vector (nag_tau, nag_alpha). none: unbounded "
                                "A + C (can be unstable at high strength)."}),
-                "correction_limit": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 10.0, "step": 0.01,
+                "correction_limit": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 10.0, "step": 0.01, "round": 0.001,
                     "tooltip": "Maximum norm of the injected correction relative to the native attention norm of "
                                "the same token (correction_l1/l2 only). Independent of strength: strength sets the "
                                "correction, this clips it."}),
-                "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.05,
+                "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.05, "round": 0.01,
                     "tooltip": "legacy_nag normalization only: bound of ||A + C||_1 / ||A||_1."}),
-                "nag_alpha": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01,
+                "nag_alpha": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01, "round": 0.001,
                     "tooltip": "legacy_nag normalization only: blend toward the normalized guided attention."}),
-                "text_attention_gain": ("FLOAT", {"default": 1.0, "min": 0.05, "max": 20.0, "step": 0.05,
+                "text_attention_gain": ("FLOAT", {"default": 1.0, "min": 0.05, "max": 20.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Multiplies the odds of an image query attending to text: adds log(gain) to every "
                                "image-to-text logit, p' = g p / (1 - p + g p). 1 is native. Needs partitioned "
                                "execution (exact, PyTorch kernels; or partitioned_int8) or backend_key_bias (Comfy Kitchen INT8). "
@@ -96,25 +96,25 @@ class Krea2ASAGSettings:
                 "projection_enabled": ("BOOLEAN", {"default": False,
                     "tooltip": "Split the correction into components parallel and orthogonal to the native "
                                "attention vector of each token before the bound."}),
-                "orthogonal_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                "orthogonal_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Multiplier of the orthogonal component (projection only)."}),
-                "parallel_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                "parallel_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Multiplier of the parallel component (projection only). All retentions 1: the "
                                "projection has no effect."}),
-                "concept_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 30.0, "step": 0.05,
+                "concept_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 30.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Strength of A - A_concept, where A_concept uses concept_conditioning (e.g. the "
                                "prompt with the emphasized attribute omitted). 0 costs nothing; > 0 needs "
                                "concept_conditioning connected (otherwise an error)."}),
                 "text_residual_enabled": ("BOOLEAN", {"default": False,
                     "tooltip": "Scale each selected block's attention residual update of the positive text "
                                "tokens by (1 + text_residual_strength)."}),
-                "text_residual_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                "text_residual_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01, "round": 0.001,
                     "tooltip": "Text residual amplification (0 to 1); multiplied by the sigma and stage weights."}),
                 "text_residual_blocks": ("STRING", {"default": "all",
                     "tooltip": "Blocks for text residual guidance (same syntax as block_selection)."}),
-                "sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                "sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "round": 0.001,
                     "tooltip": "Largest evaluated denoiser sigma that is guided (inclusive, compared in FP32)."}),
-                "sigma_end": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01,
+                "sigma_end": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01, "round": 0.001,
                     "tooltip": "Smallest evaluated denoiser sigma that is guided (inclusive, compared in FP32)."}),
                 "sigma_schedule": (list(ops.SIGMA_SCHEDULES), {"default": "constant",
                     "tooltip": "Strength over the window, u = (sigma - sigma_end) / (sigma_start - sigma_end): "
@@ -123,7 +123,7 @@ class Krea2ASAGSettings:
                     "tooltip": "Select all, planner only, all refinement, intermediate resolution only, "
                                "planner plus intermediate, or final output resolution only. "
                                "Latent-only enlargement and fully locked steps evaluate no model."}),
-                "refinement_strength_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                "refinement_strength_scale": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Multiplier of every ASAG strength (and log gain) in high-resolution passes."}),
                 "block_selection": ("STRING", {"default": "all",
                     "tooltip": "Zero-based native blocks that receive the correction, with optional multipliers: "
@@ -133,21 +133,21 @@ class Krea2ASAGSettings:
                 "diagnostics": ("BOOLEAN", {"default": False,
                     "tooltip": "Accumulate compact on-device statistics and log them once per pass. Adds small "
                                "reductions; never adds model evaluations."}),
-                "expansive_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                "expansive_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Projection only: multiplier of the parallel component when it points along the "
                                "baseline (k = <C, B> / ||B||^2 > 0, lengthens the token's attention vector). "
                                "Composes with parallel_retention."}),
-                "contractive_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                "contractive_retention": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Projection only: multiplier of the parallel component when it points against the "
                                "baseline (k < 0, shortens the token's attention vector). Composes with "
                                "parallel_retention."}),
-                "content_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                "content_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Weight of the content part of the global text-reference contrast (what the image "
                                "reads from text at a fixed text mass; also the concept contrast with "
                                "concept_decomposition=inherit): m (T - R), m = (p + q) / 2, in the symmetric "
                                "basis; q (T - R) in the positive_anchored basis. Not 1: partitioned execution; "
                                "image_only references are not decomposed."}),
-                "competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                "competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Weight of the competition part of the global text-reference contrast (how much "
                                "more the image attends to text; also the concept contrast with "
                                "concept_decomposition=inherit): (p - q) ((T + R) / 2 - I) in the symmetric basis; "
@@ -178,20 +178,20 @@ class Krea2ASAGSettings:
                 "concept_competition_basis": (list(krea2_asag.COMPETITION_BASES), {"default": "symmetric",
                     "tooltip": "concept_decomposition=independent only: decomposition basis of the concept "
                                "contrast (see competition_basis)."}),
-                "concept_content_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                "concept_content_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "round": 0.01,
                     "tooltip": "concept_decomposition=independent only: weight of the concept contrast's content "
                                "part, in concept_competition_basis. Concept weights other than (1, 1) need partitioned "
                                "execution."}),
-                "concept_competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05,
+                "concept_competition_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "round": 0.01,
                     "tooltip": "concept_decomposition=independent only: weight of the concept contrast's "
                                "competition part. Both concept weights 1: the undecomposed concept contrast."}),
-                "competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.0001,
+                "competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.0001, "round": 0.00001,
                     "tooltip": "competition_basis=continuous only: the coefficient a of the competition feature "
                                "a T + (1 - a) R - I and of the content mass (1 - a) p + a q (an algebraic "
                                "coefficient, not a percentage of any visual effect). 0.5: symmetric; 1: "
                                "positive_anchored. Anchored strength u plus symmetric strength v on the same "
                                "reference equal strength u + v at a = (u + v / 2) / (u + v)."}),
-                "concept_competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.0001,
+                "concept_competition_anchor": ("FLOAT", {"default": 0.75, "min": 0.5, "max": 1.0, "step": 0.0001, "round": 0.00001,
                     "tooltip": "concept_decomposition=independent and concept_competition_basis=continuous only: "
                                "the concept contrast's continuous coefficient a (see competition_anchor)."}),
                 "anchored_fast_path": (list(krea2_asag.ANCHORED_FAST_PATHS), {"default": "off",
@@ -202,7 +202,7 @@ class Krea2ASAGSettings:
                                "qualified kernel exists, else the full-output partition (logged), and the competition "
                                "term reuses the baseline's T - I. required: auto, but fail instead of falling back. "
                                "lse_only / arithmetic_only: each optimization alone (A/B testing)."}),
-                "resolution_compensation": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05,
+                "resolution_compensation": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Exponent beta of image-token cardinality compensation: every image-query/text-key "
                                "logit (positive prompt and text references alike) gets beta * log(N / N_ref), N "
                                "the evaluation's image-token count. beta = 1 exactly cancels the log(N) growth of "
@@ -304,7 +304,7 @@ class Krea2ASAGStageOverride:
     @classmethod
     def INPUT_TYPES(cls):
         ramp = lambda name, edge: ("FLOAT", {"default": -1.0, "min": -1.0, "max": krea2_asag.RAMP_RANGE[1],  # noqa: E731
-                                              "step": 0.05,
+                                              "step": 0.05, "round": 0.01,
             "tooltip": f"Multiplier of the {name} at the {edge} of the ramp (see ramp_domain); -1 inherits. "
                        "Set both edges or neither. Equal edges give a constant multiplier. A ramp of an "
                        "operator that is off in the role's stage has no effect. Different ramp multipliers "
@@ -318,31 +318,31 @@ class Krea2ASAGStageOverride:
                            "selected even if stage_scope excludes it. A later override node for the same role "
                            "replaces this node's override for that role entirely; fields it leaves at inherit "
                            "take the shared ASAG Settings value, never an earlier override's value."}),
-            "sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
+            "sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "round": 0.001,
                 "tooltip": "Largest guided denoiser sigma of these passes (inclusive, FP32). Ignored with "
                            "sigma_window=inherit."}),
-            "sigma_end": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
+            "sigma_end": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01, "round": 0.001,
                 "tooltip": "Smallest guided denoiser sigma of these passes (inclusive, FP32). Ignored with "
                            "sigma_window=inherit."}),
-            "strength_scale": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 4.0, "step": 0.05,
+            "strength_scale": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 4.0, "step": 0.05, "round": 0.01,
                 "tooltip": "Replaces refinement_strength_scale for these passes: the stage multiplier of the "
                            "global and concept strengths, the log of text_attention_gain and the text residual "
                            "(not of resolution compensation). -1 inherits it. Refinement roles only."}),
-            "resolution_compensation": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 2.0, "step": 0.05,
+            "resolution_compensation": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 2.0, "step": 0.05, "round": 0.01,
                 "tooltip": "Replaces resolution_compensation (beta) for these passes; -1 inherits it."}),
         }, "optional": {
             # Appended widgets: optional, so saved workflows without them keep the previous behavior.
             "sigma_window": (["replace", "inherit"], {"default": "replace",
                 "tooltip": "replace (previous behavior): sigma_start/sigma_end replace the role's window. "
                            "inherit: the role keeps the shared window."}),
-            "strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 30.0, "step": 0.05,
+            "strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 30.0, "step": 0.05, "round": 0.01,
                 "tooltip": "Absolute global contrast strength of these passes (replaces the shared strength; "
                            "strength_scale still multiplies it in refinement passes). -1 inherits; 0 disables "
                            "the global contrast in these passes."}),
-            "concept_strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 30.0, "step": 0.05,
+            "concept_strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 30.0, "step": 0.05, "round": 0.01,
                 "tooltip": "Absolute concept contrast strength of these passes; needs concept_conditioning on "
                            "the ASAG Settings node when > 0. -1 inherits; 0 disables the concept contrast here."}),
-            "text_attention_gain": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 20.0, "step": 0.05,
+            "text_attention_gain": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 20.0, "step": 0.05, "round": 0.01,
                 "tooltip": "Absolute text attention gain of these passes (>= 0.05; 1 is native). -1 inherits."}),
             "sigma_schedule": ([cls.INHERIT_CHOICE] + list(ops.SIGMA_SCHEDULES), {"default": cls.INHERIT_CHOICE,
                 "tooltip": "Shared sigma schedule of these passes (all operators except resolution "

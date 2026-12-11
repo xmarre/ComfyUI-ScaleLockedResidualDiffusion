@@ -26,6 +26,7 @@ on:
       - "tests/smoke_krea2_native.py"
       - "krea2_nag.py"
       - "krea2_spark_attention.py"
+      - "tests/test_asag_widget_rounding.py"
       - "tests/test_krea2_spark_attention.py"
       - "tools/benchmark_spark_asag.py"
       - "tools/summarize_krea2_trace.py"
@@ -95,6 +96,7 @@ on:
       - "tests/smoke_krea2_native.py"
       - "krea2_nag.py"
       - "krea2_spark_attention.py"
+      - "tests/test_asag_widget_rounding.py"
       - "tests/test_krea2_spark_attention.py"
       - "tools/benchmark_spark_asag.py"
       - "tools/summarize_krea2_trace.py"
@@ -173,7 +175,7 @@ jobs:
         env:
           ASAG_REQUIRE_TRITON_TESTS: "1"
           IMPACT_PACK_DIR: ${{ github.workspace }}/_impact
-        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py test_krea2_asag_fusion.py test_krea2_asag_resolution.py test_krea2_asag_stage_policy.py test_krea2_semantic.py test_krea2_spark_attention.py test_krea2_extended_guidance.py test_krea2_wildcard_targets.py
+        run: python -m pytest -q --rootdir=. --confcutdir=. test_krea2_flow.py test_krea2_composition_lock.py test_krea2_controls.py test_diagnostic_load.py test_latent_upscale.py test_spectral_progressive.py test_auto_refinement.py test_krea2_nag_math.py test_krea2_asag_math.py test_krea2_asag_operators.py test_krea2_asag_int8.py test_krea2_asag_reference_operators.py test_krea2_asag_continuous_anchor.py test_krea2_asag_lse_only.py test_krea2_asag_fusion.py test_krea2_asag_resolution.py test_krea2_asag_stage_policy.py test_krea2_semantic.py test_krea2_spark_attention.py test_krea2_extended_guidance.py test_krea2_wildcard_targets.py test_asag_widget_rounding.py
 
   native-krea2-cpu:
     runs-on: ubuntu-latest

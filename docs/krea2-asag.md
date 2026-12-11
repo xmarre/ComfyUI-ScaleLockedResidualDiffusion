@@ -1780,6 +1780,13 @@ and rounds down to eager steps with a one-step minimum. Full fusion uses
 the resulting span directly. A projection miss logs round-trip retention
 values because any enabled non-unit retention changes the operator.
 
+Every ASAG float widget declares a `round` grid, so the frontend snaps
+stepped and dragged values to exact decimals. Values saved before the grid
+existed, or set through the API, are used exactly as stored: a retention of
+`0.9999999999999999` is not an identity projection and disables full fusion.
+Re-enter the value in the widget, or disable the projection when every
+retention is meant to be 1, to restore the identity route.
+
 For a separate trace, enable `SLRD_NVTX=all` and `CK_SPARK_NVTX=1`.
 A compatible model overlay can add `COMFY_KREA2_NVTX=1`. Summarize a
 warm Nsight Systems SQLite export with the following command.
