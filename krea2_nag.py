@@ -491,6 +491,8 @@ class NAGStats:
     # Of reference_attention_calls with a text reference (anchored_fast_path):
     reference_lse_only_calls: int = 0    # image-query reference partitions evaluated as LSE only
     reference_full_output_calls: int = 0  # image-query reference partitions with their value output
+    fused_spans: int = 0
+    fused_queries: int = 0
     shared_direction_terms: int = 0      # anchored competition terms formed from the baseline's T - I
     # Token guidance (krea2_semantic): guided blocks; logical group partitions (active groups per guided
     # block); executed partitions (equal-gain unions count once); query spans; attention invocations
@@ -1492,6 +1494,7 @@ class Krea2NAG:
                      f" extra_backend_attention_calls={s.backend_attention_calls}"
                      f" partition_attention_calls={s.partition_attention_calls}"
                      f" quantized_partition_calls={s.quantized_partition_calls}"
+                     f" fused_spans={s.fused_spans} fused_queries={s.fused_queries}"
                      f" spark_partition_calls={s.spark_partition_calls}"
                      f" spark_partition_fallbacks={s.spark_partition_fallbacks}"
                      f" positive_text_backends={s.positive_text_backends}"
@@ -2916,16 +2919,17 @@ class _AttentionOverride:
         if token_keys is not None:
             per_query = len(token_keys) * b * h * (d * q.element_size() + 4)
             token_span = token.partition_queries(per_query, step, i)
-        for s in range(0, i, step):
+        # Reuse the exact attention span (including budget rounding) as
+        # the fused unit. No attention call is repeated on a dispatch miss.
+        fusion = None
+        if (ops.FUSION == "full" and shared_refs == len(references) == 1 and not token_residual
+                and diag is None and token_diag is None and record is None and not independent
+                and spec.projection_identity and policy in ("coupled", "preserve_text_mass")
+                and len(token_parts) <= 2):
+            fusion = ops.fusion_backend(image, spec)
+        s = 0
+        while s < i:
             e = min(i, s + step)
-            img_c = image[:, :, s:e].float()
-            lse_i = lse_image[:, :, s:e]
-            # Positive text partition of this chunk: native, or reweighted by the selective token gains.
-            # text_nat / lse_nat: the native partition (T, L_T) of the chunk.
-            chunk_parts = shift = text_nat = lse_nat = None
-            if not stable:
-                text_s, lse_s = text[:, :, s:e], lse_text[:, :, s:e]
-                text_nat, lse_nat = text_s, lse_s
             if token_keys is not None:
                 if token_cache is None or e > token_cache[1]:
                     # Release the previous span's outputs before allocating the next (the chunk slices of the
@@ -2941,6 +2945,30 @@ class _AttentionOverride:
                     stats.token_kernel_calls += len(token_keys)
                     stats.token_query_spans += 1
                     stats.token_span_bytes_max = max(stats.token_span_bytes_max, (span_end - s) * per_query)
+            if fusion is not None:
+                stop = i if token_cache is None else token_cache[1]
+                kind, coef, _, lr = references[0]
+                with profile_range(owner.stage_role, q.device, "fused_asag"):
+                    done = fusion.try_span(
+                        image, lse_image, lr, text, lse_text, complement,
+                        () if token_cache is None else token_cache[2], out[:, p+s:p+stop],
+                        s, stop, stable, policy, log_gain, plan.operator(kind).competition,
+                        coef, spec)
+                if done:
+                    stats.fused_spans += 1
+                    stats.fused_queries += stop - s
+                    s = stop
+                    continue
+                fusion = None
+            img_c = image[:, :, s:e].float()
+            lse_i = lse_image[:, :, s:e]
+            # Positive text partition of this chunk: native, or reweighted by the selective token gains.
+            # text_nat / lse_nat: the native partition (T, L_T) of the chunk.
+            chunk_parts = shift = text_nat = lse_nat = None
+            if not stable:
+                text_s, lse_s = text[:, :, s:e], lse_text[:, :, s:e]
+                text_nat, lse_nat = text_s, lse_s
+            if token_keys is not None:
                 lo, hi = s - token_cache[0], e - token_cache[0]
                 chunk_parts = [(o[:, :, lo:hi], l[:, :, lo:hi], g) for o, l, g in token_cache[2]]
                 if stable:
@@ -3119,6 +3147,7 @@ class _AttentionOverride:
                 out[:, p + s:p + e] = result.to(out.dtype)
             del base, correction, result, native_base, components, token_term, text_s, lse_s, chunk_parts, shift
             del text_nat, lse_nat
+            s = e
         return out
 
 
@@ -3245,7 +3274,7 @@ def report_token_guidance(owner: "Krea2NAG", label: str, stats: Optional[NAGStat
                          "token_query_spans": s.token_query_spans,
                          "token_kernel_calls": s.token_kernel_calls,
                          "token_span_bytes_max": s.token_span_bytes_max,
-                         "token_rewrite_blocks": s.token_rewrite_blocks,
+                         "fused_spans": s.fused_spans, "fused_queries": s.fused_queries, "token_rewrite_blocks": s.token_rewrite_blocks,
                          "token_logsumexp_blocks": s.token_logsumexp_blocks,
                          "token_complement_calls": s.token_complement_calls,
                          "token_empty_complements": s.token_empty_complements}
@@ -3309,7 +3338,7 @@ def implementation_identity() -> dict:
     except (OSError, IndexError):
         revision = None
     digest = hashlib.sha256()
-    for name in ("krea2_semantic.py", "krea2_nag.py", "krea2_asag.py", "krea2_guidance_ops.py", "semantic_nodes.py"):
+    for name in ("krea2_semantic.py", "krea2_nag.py", "krea2_asag.py", "krea2_guidance_ops.py", "krea2_asag_triton.py", "semantic_nodes.py"):
         try:
             with open(os.path.join(root, name), "rb") as handle:
                 digest.update(name.encode() + b"\0" + handle.read())
@@ -3455,7 +3484,7 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
                    "token_execution_partitions": s.token_execution_partitions,
                    "token_query_spans": s.token_query_spans, "token_kernel_calls": s.token_kernel_calls,
                    "token_span_bytes_max": s.token_span_bytes_max,
-                   "token_rewrite_blocks": s.token_rewrite_blocks,
+                   "fused_spans": s.fused_spans, "fused_queries": s.fused_queries, "token_rewrite_blocks": s.token_rewrite_blocks,
                    "token_logsumexp_blocks": s.token_logsumexp_blocks,
                    "token_complement_calls": s.token_complement_calls,
                    "token_empty_complements": s.token_empty_complements},

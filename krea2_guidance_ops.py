@@ -20,7 +20,11 @@ Arithmetic is FP32 in bounded token chunks.
 from __future__ import annotations
 
 import contextlib
+from functools import lru_cache
+import importlib
 import inspect
+import logging
+import os
 import math
 import struct
 from dataclasses import dataclass
@@ -1418,6 +1422,34 @@ def sq_sum(x: torch.Tensor) -> torch.Tensor:
     return torch.linalg.vector_norm(x, dim=-1).double().square().sum()
 
 
+# Inference-only qualification switch. Existing workflows stay on eager
+# arithmetic unless explicitly enabled before the process starts.
+FUSION = os.environ.get("SLRD_ASAG_FUSION", "off").lower()
+
+
+@lru_cache(maxsize=1)
+def _load_fusion():
+    try:
+        mod = importlib.import_module(f"{__package__}.krea2_asag_triton" if __package__ else "krea2_asag_triton")
+        if mod.supported():
+            return mod
+    except (ImportError, OSError) as exc:
+        logging.warning("ASAG fusion unavailable: %s", exc)
+    return None
+
+
+def fusion_backend(x, spec):
+    if (FUSION not in ("bound", "full") or x.device.type != "cuda" or torch.version.hip
+            or torch.is_grad_enabled() or torch.are_deterministic_algorithms_enabled()
+            or spec.normalization not in ("correction_l1", "correction_l2")
+            or not 0.01 <= spec.limit <= 10.0 or torch.compiler.is_compiling()):
+        return None
+    with torch.cuda.device(x.device):
+        if torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(x.device)[0] < 8:
+            return None
+        return _load_fusion()
+
+
 def _norm(x: torch.Tensor, order: int) -> torch.Tensor:
     return torch.linalg.vector_norm(x, ord=order, dim=-1, keepdim=True)
 
@@ -1567,6 +1599,12 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
         bounded = correction
     else:
         order = 1 if norm == "correction_l1" else 2
+        if FUSION in ("bound", "full") and diag is None:
+            backend = fusion_backend(base, spec)
+            if backend is not None:
+                result = backend.try_bound(base, correction, order, spec.limit)
+                if result is not None:
+                    return result
         factor = _bound_factor(base, correction, order, spec.limit)
         bounded = correction.mul_(factor)
     # The addition is performed in place below (same operations as without
