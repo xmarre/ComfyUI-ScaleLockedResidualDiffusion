@@ -2946,11 +2946,25 @@ class _AttentionOverride:
         # Reuse the exact attention span (including budget rounding) as
         # the fused unit. No attention call is repeated on a dispatch miss.
         fusion = None
-        if (ops.FUSION == "full" and shared_refs == len(references) == 1 and not token_residual
-                and diag is None and token_diag is None and record is None and not independent
-                and spec.projection_identity and policy in ("coupled", "preserve_text_mass")
-                and len(token_parts) <= 2):
-            fusion = ops.fusion_backend(image, spec)
+        if ops.FUSION == "full":
+            if (shared_refs == len(references) == 1 and not token_residual
+                    and diag is None and token_diag is None and record is None and not independent
+                    and spec.projection_identity and policy in ("coupled", "preserve_text_mass")
+                    and len(token_parts) <= 2):
+                fusion = ops.fusion_backend(image, spec)
+                if fusion is None:
+                    _log_once(owner, ("fusion_backend_miss",),
+                              "Krea 2 ASAG full fusion (%s): backend unavailable", owner.stage_role)
+            else:
+                key = (shared_refs, len(references), token_residual, diag is not None,
+                       token_diag is not None, record is not None, independent,
+                       spec.projection_identity, policy, len(token_parts))
+                _log_once(owner, ("fusion_operator_miss", key),
+                          "Krea 2 ASAG full fusion (%s): operator ineligible "
+                          "shared_refs=%d references=%d token_residual=%s diagnostics=%s "
+                          "token_diagnostics=%s measurement=%s independent=%s "
+                          "projection_identity=%s policy=%s execution_partitions=%d",
+                          owner.stage_role, *key)
         s = 0
         while s < i:
             e = min(i, s + step)
@@ -2979,10 +2993,15 @@ class _AttentionOverride:
                         s, stop, stable, policy, log_gain, plan.operator(kind).competition,
                         coef, spec)
                 if done:
+                    _log_once(owner, ("fusion_span_success",),
+                              "Krea 2 ASAG full fusion (%s): dispatched", owner.stage_role)
                     stats.fused_spans += 1
                     stats.fused_queries += stop - s
                     s = stop
                     continue
+                _log_once(owner, ("fusion_span_miss",),
+                          "Krea 2 ASAG full fusion (%s): span dispatch rejected; using eager composition",
+                          owner.stage_role)
                 fusion = None
             img_c = image[:, :, s:e].float()
             lse_i = lse_image[:, :, s:e]

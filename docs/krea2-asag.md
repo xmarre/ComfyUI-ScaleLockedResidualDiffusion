@@ -1669,7 +1669,10 @@ five executions per arm by median and spread. Verify fresh sampling logs,
 `spark_partition_calls`, `spark_batched_solves`, `spark_basis_fallbacks`,
 `quantized_partition_calls`, `reference_propagations`, `token_kernel_calls`,
 `fused_spans` and `fused_queries`. Fusion eligibility is per operator and
-block. A fallback is not evidence of candidate performance.
+block. A fallback is not evidence of candidate performance. With fusion
+requested, INFO messages identify operator, backend and span eligibility
+misses and standalone bound dispatch. Tensor-layout messages use metadata
+only; they do not inspect device values or synchronize CUDA.
 Use ordinary execution for end-to-end generation latency. Separately enable
 `stage_profiling` for synchronized planner, intermediate and final timings
 and allocated peaks. Compare sampling sums, elapsed generation, and energy

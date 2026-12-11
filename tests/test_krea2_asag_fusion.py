@@ -233,3 +233,33 @@ def test_full_row_against_fp64_key_bias(mode, coupled):
     factor = (.15 * base.norm(dim=-1) / raw.norm(dim=-1)).clamp_max(1)
     oracle = base + raw * factor[..., None]
     torch.testing.assert_close(out.double(), oracle, rtol=5e-6, atol=3e-6)
+
+
+def test_fusion_backend_rejection_logged_once(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(ops, "FUSION", "full")
+    ops._fusion_backend_rejection.cache_clear()
+    with caplog.at_level(logging.INFO):
+        for _ in range(2):
+            assert ops.fusion_backend(torch.zeros(5), ops.CorrectionSpec()) is None
+    assert caplog.text.count("requires NVIDIA CUDA") == 1
+    ops._fusion_backend_rejection.cache_clear()
+
+
+def test_span_layout_rejection_reports_partition(caplog):
+    import logging
+
+    image = torch.zeros(1, 2, 5, 16)
+    li = torch.zeros(1, 2, 5)
+    text = torch.zeros(1, 2, 16, 5).transpose(-1, -2)
+    out = torch.empty(1, 5, 32)
+    fused._dispatch_note.cache_clear()
+    with caplog.at_level(logging.INFO):
+        for _ in range(2):
+            assert not fused.try_span(image, li, li, text, li, None, (), out,
+                                      0, 5, False, "preserve_text_mass", 0., 1., 1.,
+                                      ops.CorrectionSpec("correction_l2", 1.))
+    assert caplog.text.count("full span ineligible: text[0]") == 1
+    assert "stride=" in caplog.text
+    fused._dispatch_note.cache_clear()

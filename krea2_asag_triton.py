@@ -4,7 +4,9 @@ Stats address [B,H,T] LSE views independently, including sliced queries.
 The write kernel reduces one whole token across H*D and never spills a
 reconstructed FP32 text partition, baseline or contrast to global tensors.
 """
+import logging
 import math
+from functools import lru_cache
 
 import torch
 import triton
@@ -198,16 +200,28 @@ def supported():
             and os.environ.get("TRITON_INTERPRET") != "1")
 
 
+@lru_cache(maxsize=32)
+def _dispatch_note(message):
+    logging.info("ASAG Triton: %s", message)
+
+
+def _tensor_metadata(x):
+    return f"shape={tuple(x.shape)} stride={x.stride()} dtype={x.dtype} device={x.device}"
+
+
 def try_bound(base, correction, order, limit):
     if (base.dtype != torch.float32 or correction.dtype != torch.float32
             or base.device != correction.device or base.shape != correction.shape
             or not base.is_contiguous() or not correction.is_contiguous()
             or not base.numel() or not 16 <= base.shape[-1] <= 8192
             or base.numel() // base.shape[-1] >= 2**31):
+        _dispatch_note("standalone bound ineligible: unsupported shape, dtype, device or layout")
         return None
     try:
         with torch.cuda.device(base.device):
-            return bound(base, correction, order, limit)
+            result = bound(base, correction, order, limit)
+        _dispatch_note("standalone bound dispatched")
+        return result
     except triton.errors.TritonError as exc:
         _warn(str(exc))
         return None
@@ -227,11 +241,17 @@ def try_span(image, li, lr, text, lt, complement, parts, out, start, end, stable
     if (not 1 <= len(entries) <= 3 or not 16 <= h*d <= 8192 or not t or b*h*t >= 2**28
             or out.shape != (b, t, h*d) or out.device != image.device or out.stride(-1) != 1
             or out.dtype not in (torch.float32, torch.float16, torch.bfloat16)):
+        _dispatch_note(f"full span ineligible: entries={len(entries)} "
+                       f"image({_tensor_metadata(image)}) out({_tensor_metadata(out)})")
         return False
-    for x, l, _ in [*entries, (image, li, 0.), (image, lr, 0.)]:
+    labels = [*(f"text[{j}]" for j in range(len(entries))), "image", "reference_lse"]
+    for label, (x, l, _) in zip(labels, [*entries, (image, li, 0.), (image, lr, 0.)]):
         if (x.shape != image.shape or x.device != image.device or x.stride(-1) != 1
                 or x.dtype not in (torch.float32, torch.float16, torch.bfloat16)
                 or l.shape != image.shape[:3] or l.dtype != torch.float32 or l.device != image.device):
+            _dispatch_note(f"full span ineligible: {label} "
+                           f"value({_tensor_metadata(x)}) lse({_tensor_metadata(l)}) "
+                           f"expected image({_tensor_metadata(image)})")
             return False
     mode = 2 if stable else int(bool(parts))
     order = 1 if spec.normalization == "correction_l1" else 2

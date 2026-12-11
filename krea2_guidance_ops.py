@@ -1438,16 +1438,39 @@ def _load_fusion():
     return None
 
 
+@lru_cache(maxsize=32)
+def _fusion_backend_rejection(reason):
+    logging.info("ASAG fusion backend unavailable: %s", reason)
+
+
 def fusion_backend(x, spec):
-    if (FUSION not in ("bound", "full") or x.device.type != "cuda" or torch.version.hip
-            or torch.is_grad_enabled() or torch.are_deterministic_algorithms_enabled()
-            or spec.normalization not in ("correction_l1", "correction_l2")
-            or not 0.01 <= spec.limit <= 10.0 or torch.compiler.is_compiling()):
+    if FUSION not in ("bound", "full"):
         return None
-    with torch.cuda.device(x.device):
-        if torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(x.device)[0] < 8:
-            return None
-        return _load_fusion()
+    if x.device.type != "cuda" or torch.version.hip:
+        reason = "requires NVIDIA CUDA"
+    elif torch.is_grad_enabled():
+        reason = "gradient recording enabled"
+    elif torch.are_deterministic_algorithms_enabled():
+        reason = "deterministic algorithms enabled"
+    elif spec.normalization not in ("correction_l1", "correction_l2"):
+        reason = "unsupported normalization"
+    elif not 0.01 <= spec.limit <= 10.0:
+        reason = "correction limit outside supported range"
+    elif torch.compiler.is_compiling():
+        reason = "torch compiler active"
+    else:
+        with torch.cuda.device(x.device):
+            if torch.cuda.is_current_stream_capturing():
+                reason = "CUDA graph capture active"
+            elif torch.cuda.get_device_capability(x.device)[0] < 8:
+                reason = "requires SM80 or newer"
+            else:
+                backend = _load_fusion()
+                if backend is not None:
+                    return backend
+                reason = "Triton backend import or version qualification failed"
+    _fusion_backend_rejection(reason)
+    return None
 
 
 def _norm(x: torch.Tensor, order: int) -> torch.Tensor:
