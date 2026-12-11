@@ -1690,3 +1690,104 @@ the same top invariant subspace, and the grouping, budget and exact
 attention over retained keys are unchanged. The counters are provenance
 for benchmark arms; a nonzero `spark_basis_fallbacks` means the arm did not
 measure the batched solver.
+
+## Matched intermediate Spark qualification
+
+Keep a qualified batched solver and full fusion enabled in both arms. Set
+`CK_SPARK_EIGH=batched`, `SLRD_ASAG_FUSION=full` and
+`SLRD_BENCH_REEXECUTE=1` before starting ComfyUI. Change only the Spark
+selector's `min_tokens` between arms. It compares the unpadded image length.
+The sigma window and dense exceptions still apply.
+
+For a 28-block model with dense blocks 0, 1 and 27, the following counts
+assume 12, 4 and 2 native predictions respectively, all eligible by sigma,
+and one active reference. Each pair is grouped Spark / dense INT8.
+
+| Image tokens | Minimum 32768 | Minimum 16384 | Fused spans and reference propagations per arm |
+| --- | --- | --- | --- |
+| 7776 | 0 / 336 | 0 / 336 | 336 each |
+| 23940 | 0 / 112 | 100 / 12 | 112 each |
+| 73926 | 50 / 6 | 50 / 6 | 56 each |
+
+Use realized native predictions to interpret the counts. Forecasts skip
+block execution. Require one batched solve per Spark call and zero basis
+fallbacks for this timing comparison. Keep the keep ratio fixed. A 5% budget
+selects 19 of 375 tiles at 23940 and 58 of 1156 at 73926 before forced
+diagonal coverage. Tail representatives and a partially filled last tile
+make realized exact coverage vary. Compare warmed same-seed repeats in
+alternating order. Use the stage log and a separate `stage_profiling` run
+for synchronized times and process-wide peak allocated and reserved GiB.
+Check intermediate reconstruction and final image quality against repeat
+variation in the dense control before lowering a production threshold.
+
+The benchmark fingerprint is a JSON string. Each new server submission
+drops the benchmark sampler's previous `is_changed` memo on a copy if a
+history prompt includes it. Direct executor callers must provide a fresh
+prompt without that memo. Unset only `SLRD_BENCH_REEXECUTE` and restart
+for ordinary caching with the optimized solver and guidance still enabled.
+
+### Isolating attention costs
+
+Run from the extension directory. Substitute the configured keep fraction.
+Start at the intermediate length. Only bracket a crossover where the result
+would change routing. For example, these commands measure a synthetic
+refinement layout and a separate reference comparison.
+
+```bash
+CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --tokens 23940 --keep .05 --routes --repeats 7 > intermediate.jsonl
+CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --tokens 23940 73926 --keep .05 --compare-reference > reference.jsonl
+```
+
+For a planner with a single union, supply its active rows and effective
+gain with `--groups` and its own `--strength`. Synthetic runs use random
+queries and expanded GQA keys and values. They can identify timing cliffs.
+Use real activations to assess approximation. A single optional capture
+requires full fusion eligibility, a single global reference, continuous
+unit-anchor competition with strength one, a unit correction L2 limit and
+the preserve-text-mass selective rewrite. Set this before a separate launch.
+
+```bash
+export SLRD_SPARK_FIXTURE="intermediate:2:$HOME/krea-intermediate-b2.pt"
+```
+
+The first qualifying call writes private prompt-derived tensors to a new
+file and synchronizes the device. Existing files are skipped. Keep the
+file local. Unset the variable and restart before measuring generation.
+Use a trusted local fixture with the matching Kitchen build.
+
+```bash
+CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --fixture "$HOME/krea-intermediate-b2.pt" --keep .05 --routes --compare-reference > block.jsonl
+```
+
+The captured scale, effective gains, text and reference lengths and strength
+override synthetic defaults. Both image arms include preparation and LSE.
+`batched_qualified` requires v1 counters for the first call, both warmups
+and every measured call. Check `matches_timed_sample` before interpreting
+the untimed routing replay. FP64 image attention uses sampled original
+queries across all keys. The guided comparison shares exact text providers.
+`--compare-reference` times full and qualified LSE-only reference calls
+alone and with the fused writer over fixed dense image and token partitions.
+It measures coefficient and output differences. Reference text rows still
+propagate. A missing provider reports its rejection reasons. The first call
+of each arm may reuse earlier provider qualification and compilation.
+Allocator peaks include history, and unavailable allocation counters are null.
+
+The eager correction step divides a 2²⁴-element budget by four full-width
+vectors per token. For batch one and 48 heads of width 128 this gives 682
+queries, about 16 MiB per full-width FP32 temporary. Multiple temporaries
+can coexist. The partition budget separately counts output and LSE bytes
+and rounds down to eager steps with a one-step minimum. Full fusion uses
+the resulting span directly. A projection miss logs round-trip retention
+values because any enabled non-unit retention changes the operator.
+
+For a separate trace, enable `SLRD_NVTX=all` and `CK_SPARK_NVTX=1`.
+A compatible model overlay can add `COMFY_KREA2_NVTX=1`. Summarize a
+warm Nsight Systems SQLite export with the following command.
+
+```bash
+python tools/summarize_krea2_trace.py capture.sqlite > krea2-summary.json
+```
+
+Compare process and launch correlations, kernel counts, host synchronization
+and summed GPU durations for each stage. Overlap and launch gaps require
+separate elapsed-time measurements. Share only the summary for attribution.

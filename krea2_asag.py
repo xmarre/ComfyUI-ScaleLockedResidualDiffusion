@@ -778,8 +778,8 @@ class ASAGConfig:
             parts.append(f"nag_tau={self.nag_tau:g} nag_alpha={self.nag_alpha:g}")
         parts.append(f"text_attention_gain={self.text_attention_gain:g}")
         if self.projection_enabled:
-            parts.append(f"projection(orthogonal={self.orthogonal_retention:g}, parallel={self.parallel_retention:g}, "
-                         f"expansive={self.expansive_retention:g}, contractive={self.contractive_retention:g})")
+            parts.append(f"projection(orthogonal={self.orthogonal_retention!r}, parallel={self.parallel_retention!r}, "
+                         f"expansive={self.expansive_retention!r}, contractive={self.contractive_retention!r})")
         if self.decomposes or self.competition_basis != "symmetric":
             parts.append(f"content_strength={self.content_strength:g} competition_strength={self.competition_strength:g}"
                          f" competition_basis={self.competition_basis}"

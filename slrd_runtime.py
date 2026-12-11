@@ -1387,8 +1387,9 @@ def _cuda_reset_peak(device) -> None:
     torch.cuda.reset_peak_memory_stats(device)
 
 
-def _cuda_peak_gib(device) -> float:
-    return torch.cuda.max_memory_allocated(device) / 2 ** 30
+def _cuda_peak_gib(device) -> tuple[float, float]:
+    return (torch.cuda.max_memory_allocated(device) / 2 ** 30,
+            torch.cuda.max_memory_reserved(device) / 2 ** 30)
 
 
 class _StageClock:
@@ -1422,7 +1423,8 @@ class _StageClock:
     def report(self, label: str, stage_start: float, call_start: float, call_end: float) -> None:
         end = self.mark()
         if self.device is not None:
-            clock = f"cuda_synchronized peak_allocated_gib={_cuda_peak_gib(self.device):.2f}"
+            allocated, reserved = _cuda_peak_gib(self.device)
+            clock = f"cuda_synchronized peak_allocated_gib={allocated:.2f} peak_reserved_gib={reserved:.2f}"
         else:
             clock = "host"
         _LOGGER.info("Scale-Locked stage timing: %s sampling_call_seconds=%.3f stage_seconds=%.3f clock=%s",

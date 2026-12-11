@@ -706,7 +706,7 @@ class Krea2TurboFlowAlignedRegenerate:
                     "tooltip": "Off (default): per-stage timing in the log uses the host clock only, without "
                                "device synchronization; queued GPU work may finish after the reported time. "
                                "On: synchronize the CUDA device at every stage timing mark and report each "
-                               "stage's CUDA peak allocation (resets the process-wide CUDA peak statistics). "
+                               "stage's peak allocated and reserved GiB (resets process-wide CUDA peak statistics). "
                                "Profiling adds synchronization points; use it only for measurements."}),
                 "restart_noise": (["coupled", "independent"], {"default": "coupled",
                     "tooltip": "Forward noise of completed-latent restart stages (every trajectory stage after the "
@@ -1232,9 +1232,29 @@ class Krea2TurboFlowAlignedRegenerate:
 
 
 if os.getenv("SLRD_BENCH_REEXECUTE") == "1":
+    from uuid import uuid4
+
     def _rerun_krea2_sampler(cls, **kwargs):
         """Invalidate only this sampler and its dependents for same-seed timing."""
-        return float("nan")
+        return uuid4().hex
+
+    def _fresh_benchmark_prompt(request):
+        # IsChangedCache trusts the memo on a replayed history prompt.
+        # Discard only that sampler's previous result, before key construction.
+        prompt = request.get("prompt")
+        if not isinstance(prompt, dict):
+            return request
+        changes = {key: {k: v for k, v in node.items() if k != "is_changed"}
+                   for key, node in prompt.items() if isinstance(node, dict)
+                   and node.get("class_type") == "Krea2TurboFlowAlignedRegenerate"
+                   and "is_changed" in node}
+        return {**request, "prompt": {**prompt, **changes}} if changes else request
+
+    # Standalone execution may have no PromptServer.
+    import sys
+    _server = getattr(getattr(sys.modules.get("server"), "PromptServer", None), "instance", None)
+    if hasattr(_server, "add_on_prompt_handler"):
+        _server.add_on_prompt_handler(_fresh_benchmark_prompt)
 
     Krea2TurboFlowAlignedRegenerate.IS_CHANGED = classmethod(_rerun_krea2_sampler)
 

@@ -672,7 +672,7 @@ def main():
     runtime._profiling_device = lambda: (hooks.__setitem__("device", hooks["device"] + 1), fake_cuda)[1]
     runtime._cuda_synchronize = lambda device: (hooks.__setitem__("sync", hooks["sync"] + 1), None)[1]
     runtime._cuda_reset_peak = lambda device: (hooks.__setitem__("reset", hooks["reset"] + 1), None)[1]
-    runtime._cuda_peak_gib = lambda device: (hooks.__setitem__("peak", hooks["peak"] + 1), 1.25)[1]
+    runtime._cuda_peak_gib = lambda device: (hooks.__setitem__("peak", hooks["peak"] + 1), (1.25, 2.5))[1]
     try:
         default_lines = logged(lambda: arm("sa_solver_pece", "sa_solver", **ladder))
         default_hooks = dict(hooks)
@@ -686,7 +686,7 @@ def main():
     assert len(timing) == len(profiled) == 3, (timing, profiled)  # planner, intermediate, final
     assert all("clock=host" in line and "sampling_call_seconds=" in line and "stage_seconds=" in line
                for line in timing), timing
-    assert all("clock=cuda_synchronized peak_allocated_gib=1.25" in line for line in profiled), profiled
+    assert all("clock=cuda_synchronized peak_allocated_gib=1.25 peak_reserved_gib=2.50" in line for line in profiled), profiled
     # One device lookup per run; each stage resets/reads the peak once and
     # synchronizes at stage start, call start, call end and stage end
     # (the planner's stage and call start coincide).

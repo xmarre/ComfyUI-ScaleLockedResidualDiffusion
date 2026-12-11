@@ -232,10 +232,14 @@ def test_spark_partition_mode_native_eligible_dispatch(caplog, spark_model, scal
     settings = replace(settings, asag=replace(settings.asag, execution="partitioned_spark", token_guidance=token))
     calls = []
 
+    basis = dict(version=1, requested="batched", fallback=0, batched=0)
+
     def eligible(options, previous, image_tokens, device, dtype, blocks):
         def run(q, k, v, scale):
             calls.append(q.shape)
+            basis["fallback"] += 1
             return nag.ops._flash_cpu(q, k, v, scale)
+        run.basis_stats = basis.copy
         return nag.ops.LSEKernel("instrumented_spark_cpu", run), (None,) * len(blocks)
 
     monkeypatch.setattr(nag, "_spark_partitions", eligible)
@@ -249,6 +253,7 @@ def test_spark_partition_mode_native_eligible_dispatch(caplog, spark_model, scal
     assert counts["spark_partition_calls"] == len(calls) > 0
     assert counts["spark_runtime_fallbacks"] == 0
     assert counts["quantized_partition_calls"] == 0
+    assert request.owners[0].stats.spark_basis_fallbacks == len(calls)
     assert report["forecast"] > 0
 
 
@@ -279,3 +284,32 @@ def test_native_core_spark_late_dense_selector(caplog, model, scale_locked):
     assert report["fallback"] is None
     assert trans["optimized_attention_override"] is original
     assert late.model_options["transformer_options"]["optimized_attention_override"] is dense
+
+
+def test_real_selector_stage_crossover(spark_model, scale_locked, monkeypatch):
+    """Actual SparseAttnPatch policy, only the CUDA capability is simulated."""
+    import comfy_kitchen
+    from types import SimpleNamespace
+    _, nag, _, _, _ = scale_locked
+    trans = spark_model.model_options["transformer_options"]
+    previous = trans["optimized_attention_override"]
+    patch = nag.spark.spark_owner(previous, nag._dense_override)
+    monkeypatch.setattr(comfy_kitchen, "spark_attention_with_lse", lambda *a: None, raising=False)
+    monkeypatch.setattr(comfy_kitchen, "spark_attention_lse_is_available", lambda d, w: True, raising=False)
+    patch.dense_blocks = {0, 1, 27}
+    patch.topk_ratio = .05
+    blocks = [SimpleNamespace(attn=SimpleNamespace(headdim=128)) for _ in range(28)]
+
+    def eligible(n, sigma):
+        options = dict(trans, sigmas=torch.tensor([sigma]))
+        _, reasons = nag._spark_partitions(options, previous, n, torch.device("cuda"), torch.float16, blocks)
+        return [i for i, why in enumerate(reasons) if why is None]
+
+    window = (patch.sigma_start + patch.sigma_end) / 2
+    sparse = list(range(2, 27))
+    for threshold in (32768, 16384):
+        patch.min_tokens = threshold
+        assert eligible(7776, window) == eligible(threshold - 1, window) == []
+        assert eligible(threshold, window) == eligible(73926, window) == sparse
+        assert eligible(23940, window) == (sparse if threshold == 16384 else [])
+        assert eligible(73926, patch.sigma_start + 1.) == []
