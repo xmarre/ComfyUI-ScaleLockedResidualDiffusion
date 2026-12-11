@@ -166,3 +166,69 @@ def test_partitioned_runtime_spans(monkeypatch, stable, fail_after_first):
     assert torch.equal(actual[:, :p], expected[:, :p])
     assert torch.equal(actual[:, -r:], expected[:, -r:])
     torch.testing.assert_close(actual, expected, rtol=5e-6, atol=3e-6)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_spark_basis_forecast_witness(fallback):
+    from types import SimpleNamespace as NS
+    import krea2_nag as nag
+
+    counters = dict(version=1, requested="batched", batched=5, fallback=4)
+
+    def partition(*args):
+        counters["fallback" if fallback else "batched"] += 1
+        return ops.attention_lse_math(*args)
+
+    partition.basis_stats = counters.copy
+    stats = nag.NAGStats(spark_partition_realized=[None], spark_partition_plan=("spark",))
+    owner = NS(stage_role="final", stats=stats, _spec=ops.CorrectionSpec(),
+               plan=NS(independent_budget=False),
+               asag=NS(diagnostics=False, anchored_fast_path="off", shared_direction_requested=False))
+    kernel = ops.LSEKernel("math", ops.attention_lse_math)
+    call = nag._Call(owner, 2, 64, 0, kernel=kernel, spark_image_kernel=ops.LSEKernel("spark", partition),
+                     execution="partitioned_spark", spark_ineligible=(None,))
+    override = nag._AttentionOverride(call, None)
+    x = torch.zeros(1, 2, 66, 16, dtype=torch.float16, device=DEVICE)
+    out = override._asag_partitioned(None, x, x, x, 2, {}, {}, 0, NS(kind="math", rectangular=False),
+                                     0., 0., 0.)
+    assert out.shape == (1, 66, 32)
+    _, plan, expected, actual, realized = nag.Krea2NAG.spark_partition_witness(owner)
+    assert expected == actual == 1
+    assert (realized == plan) is (not fallback)
+    assert stats.spark_batched_solves == int(not fallback)
+    assert stats.spark_basis_fallbacks == int(fallback)
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+@pytest.mark.parametrize("coupled", [False, True])
+def test_full_row_against_fp64_key_bias(mode, coupled):
+    # All 6144 features participate in one correction budget. Build the
+    # oracle from logits over individual keys, without partition arithmetic.
+    gen = torch.Generator(device=DEVICE).manual_seed(765)
+    b, h, t, d = 1, 48, 3, 128
+    logits = torch.randn(b, h, t, 14, generator=gen, device=DEVICE, dtype=torch.float64)
+    values = torch.randn(b, h, 14, d, generator=gen, device=DEVICE, dtype=torch.float64)
+
+    def attention(start, end):
+        a = logits[..., start:end]
+        return a.softmax(-1) @ values[:, :, start:end], a.logsumexp(-1)
+
+    image, li = attention(0, 5)
+    _, lr = attention(11, 14)
+    low = -.4 if mode == 1 else -18.
+    entries = [(*attention(5 if mode == 1 else 9, 11), 0.),
+               (*attention(5, 7), low), (*attention(7, 9), 1.2)]
+    out = torch.empty(b, t, h*d, device=DEVICE)
+    offset = math.log(.35)
+    fused.launch(image.float(), li.float(), lr.float(), [(x.float(), l.float(), g) for x, l, g in entries],
+                 out, mode, coupled, offset, 1.5, 2.1, 2, .15)
+    txt = logits[..., 5:11]
+    biased = txt + txt.new_tensor([low, low, 1.2, 1.2, 0., 0.])
+    direction = biased.softmax(-1) @ values[:, :, 5:11] - image
+    p = ((biased if coupled else txt).logsumexp(-1) - li + offset).sigmoid()
+    q = (lr - li + offset).sigmoid()
+    base = (image + p[..., None] * direction).transpose(1, 2).flatten(2)
+    raw = (3.15 * (p-q)[..., None] * direction).transpose(1, 2).flatten(2)
+    factor = (.15 * base.norm(dim=-1) / raw.norm(dim=-1)).clamp_max(1)
+    oracle = base + raw * factor[..., None]
+    torch.testing.assert_close(out.double(), oracle, rtol=5e-6, atol=3e-6)

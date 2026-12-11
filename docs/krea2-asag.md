@@ -1679,3 +1679,9 @@ each arm. Check replay variability within A before comparing latent deltas,
 composition, identity, anatomy, texture and prompt attributes across arms.
 Keep the existing threshold, dense blocks and reference-LSE policy until
 measured throughput, numerical agreement and real images support a change.
+
+When the v1 Kitchen counters report a requested batched basis that did
+not complete exactly once, the block still returns Spark attention.
+The realized route differs from the predicted mask so Spectrum excludes
+the evaluation from its forecast anchors. Check for this case when
+comparing native evaluation counts.

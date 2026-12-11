@@ -2731,12 +2731,20 @@ class _AttentionOverride:
         with profile_range(owner.stage_role, q.device, f"image_key/{image_kernel.name}"):
             image, lse_image = ops.attention_lse(image_kernel, qi, ki, vi, scale)
         if call.execution == "partitioned_spark":
-            self._note_spark_block(block, "spark" if image_kernel is call.spark_image_kernel else "dense")
-        if image_kernel is call.spark_image_kernel:
+            realized = "spark" if image_kernel is call.spark_image_kernel else "dense"
             if before_basis and before_basis.get("version") == 1:
                 after_basis = read_basis()
-                stats.spark_batched_solves += after_basis["batched"] - before_basis["batched"]
-                stats.spark_basis_fallbacks += after_basis["fallback"] - before_basis["fallback"]
+                solved = after_basis["batched"] - before_basis["batched"]
+                fallback = after_basis["fallback"] - before_basis["fallback"]
+                stats.spark_batched_solves += solved
+                stats.spark_basis_fallbacks += fallback
+                # A changed grouping algorithm can change exact key sets.
+                # Preserve the valid attention, but fail the predicted mask
+                # check before Spectrum admits this evaluation as an anchor.
+                if before_basis.get("requested") == "batched" and (solved != 1 or fallback):
+                    realized = "spark_basis_fallback"
+            self._note_spark_block(block, realized)
+        if image_kernel is call.spark_image_kernel:
             stats.spark_partition_calls += 1
             _log_once(owner, ("spark_partition_executed", i),
                       "Krea 2 ASAG used %s for %d image tokens; text-key and reference partitions use %s",
