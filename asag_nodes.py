@@ -235,6 +235,12 @@ class Krea2ASAGSettings:
                                "projects and bounds each relative to the baseline on its own and adds the bounded "
                                "corrections (their sum can reach twice correction_limit). Needs partitioned, "
                                "partitioned_int8 or auto execution. Experimental."}),
+                "fusion_policy": (list(ops.FUSION_POLICIES), {"default": "inherit",
+                    "tooltip": "Correction implementation only. inherit: startup default (legacy "
+                               "SLRD_ASAG_FUSION, otherwise eager). eager: no Triton correction fusion. "
+                               "bound: eligible fused correction bound. full: eligible full partition "
+                               "correction fusion, then bound or eager fallback. auto: selects the "
+                               "currently qualified full/bound/eager cascade. All runtime guards remain active."}),
             },
         }
 
@@ -249,7 +255,7 @@ class Krea2ASAGSettings:
               concept_content_strength=1.0, concept_competition_strength=1.0, competition_anchor=0.75,
               concept_competition_anchor=0.75, anchored_fast_path="off", resolution_compensation=0.0,
               resolution_reference="planner", resolution_reference_tokens=4096, resolution_diagnostics=False,
-              resolution_diagnostics_path="", correction_budget="shared"):
+              resolution_diagnostics_path="", correction_budget="shared", fusion_policy="inherit"):
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         if not enabled:
@@ -270,7 +276,8 @@ class Krea2ASAGSettings:
             anchored_fast_path=anchored_fast_path, resolution_compensation=resolution_compensation,
             resolution_reference=resolution_reference, resolution_reference_tokens=resolution_reference_tokens,
             resolution_diagnostics=resolution_diagnostics, resolution_diagnostics_path=resolution_diagnostics_path,
-            correction_budget=correction_budget, text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
+            correction_budget=correction_budget, fusion_policy=fusion_policy,
+            text_residual_enabled=text_residual_enabled, text_residual_strength=text_residual_strength,
             text_residual_blocks=text_residual_blocks, sigma_schedule=sigma_schedule,
             refinement_strength_scale=refinement_strength_scale, block_selection=block_selection,
             diagnostics=diagnostics, reference_conditioning=reference_conditioning,
