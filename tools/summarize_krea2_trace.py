@@ -5,7 +5,7 @@ once per device. Scope/API attribution is exclusive to the innermost range on
 the runtime launch thread. Block attribution requires an enclosing block range.
 """
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 from pathlib import Path
 import re
@@ -13,6 +13,7 @@ import sqlite3
 
 
 _BLOCK = re.compile(r"/block_(\d+)$")
+_NATIVE_FORWARD = "Krea2/native_forward"
 
 
 class KernelTime:
@@ -44,6 +45,7 @@ def summarize(db):
     launches = {}
     ranges = defaultdict(lambda: [0, 0, 0, 0])
     roots_by_stage = defaultdict(list)
+    native_per_prediction = defaultdict(list)
     kernels = defaultdict(lambda: [0, 0])
     stage_gpu = defaultdict(KernelTime)
     scope_gpu = defaultdict(KernelTime)
@@ -68,6 +70,7 @@ def summarize(db):
                 stage = name.split("/")[1]
                 roots.append((a, b))
                 roots_by_stage[stage].append((a, b))
+                native_per_prediction[stage].append(0)
             elif not stack:
                 continue
             if stack and stack[-1][0] < b:
@@ -75,6 +78,8 @@ def summarize(db):
             match = _BLOCK.search(name)
             block = int(match.group(1)) if match else (stack[-1][2] if stack else None)
             scope = (stage, _BLOCK.sub("/block", name))
+            if name == _NATIVE_FORWARD:
+                native_per_prediction[stage][-1] += 1
             ranges[scope][0] += 1
             ranges[scope][1] += b - a
             stack.append((b, scope, block))
@@ -148,7 +153,14 @@ def summarize(db):
                                runtime_launch_apis=runtime_launch_counts[stage],
                                matched_runtime_launch_apis=matched_counts[stage]))
     return {
-        "schema_version": 2,
+        "schema_version": 3,
+        # No markers in older or partially instrumented captures. Keep the
+        # observed histogram separate from the count of sampler requests.
+        "native_forward_markers": [
+            dict(stage=stage, markers=sum(counts),
+                 predictions_by_marker_count=dict(sorted(Counter(counts).items())))
+            for stage, counts in sorted(native_per_prediction.items()) if any(counts)
+        ],
         "stages": stage_rows,
         "stage_gpu": [dict(stage=s, device=gpu, **timing.report())
                       for (s, gpu), timing in stage_gpu.items()],

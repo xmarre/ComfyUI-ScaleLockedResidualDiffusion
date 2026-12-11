@@ -36,6 +36,20 @@ class TraceSummaryTests(unittest.TestCase):
         self.db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (self.pid if pid is None else pid,cid,device,3,3,1,1,1,32,1,1,16,a,b))
 
+    def test_native_entries_are_counted_per_prediction(self):
+        for start in (0, 100, 200):
+            self.span(start, start + 80, "SLRD/planner/model_prediction")
+        self.span(5, 35, "Krea2/native_forward")
+        self.span(40, 70, "Krea2/native_forward")
+        self.span(110, 150, "Krea2/native_forward")
+        self.span(300, 330, "Krea2/native_forward")  # outside any prediction
+        self.api(12, 1)
+        self.kernel(1, 200, 300)
+        result = module.summarize(self.db)
+        self.assertEqual(result["native_forward_markers"], [
+            {"stage": "planner", "markers": 3, "predictions_by_marker_count": {0: 1, 1: 1, 2: 1}}
+        ])
+
     def test_overlap_block_and_empty_ranges(self):
         self.span(0,100,"SLRD/final/model_prediction")
         self.span(10,50,key=4)

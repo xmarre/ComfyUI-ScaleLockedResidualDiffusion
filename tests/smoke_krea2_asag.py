@@ -11,6 +11,7 @@ GPU backends or speed.
 """
 import argparse
 import importlib.util
+import inspect
 import json
 import math
 from pathlib import Path
@@ -1280,7 +1281,7 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
                                         "anchored_fast_path", "resolution_compensation",
                                         "resolution_reference", "resolution_reference_tokens",
                                         "resolution_diagnostics", "resolution_diagnostics_path",
-                                        "correction_budget"]
+                                        "correction_budget", "fusion_policy"]
     operator_kwargs = dict(preset="advanced", reference_mode="zero_conditioning", content_strength=0.0,
                            competition_strength=1.0, strength=1.0, stage_scope="all", sigma_end=0.0,
                            execution="partitioned")
@@ -1496,9 +1497,12 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     import comfy_extras.nodes_sparse_attention as sparse_nodes
 
     def sparse(source, min_tokens):
-        return sparse_nodes.apply_block_sparse_attention(
+        apply_sparse = sparse_nodes.apply_block_sparse_attention
+        kwargs = {"spark_attn": False} if "spark_attn" in inspect.signature(apply_sparse).parameters else {}
+        return apply_sparse(
             source, tau=1.3, topk_ratio=0.0, vsa=False, start_percent=0.2, end_percent=1.0,
-            min_tokens=min_tokens, dense_blocks=set(), sink_conditioning="off", extra_tokens=0, verbose=False)
+            min_tokens=min_tokens, dense_blocks=set(), sink_conditioning="off", extra_tokens=0,
+            verbose=False, **kwargs)
 
     direct = build(preset="direct_semantic", sigma_end=0.0)
     legacy_settings = nag.NAGSettings(scale=2.0, tau=3.0, alpha=0.25)

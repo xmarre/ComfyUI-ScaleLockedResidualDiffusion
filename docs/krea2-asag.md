@@ -1822,6 +1822,12 @@ warm Nsight Systems SQLite export with the following command.
 python tools/summarize_krea2_trace.py capture.sqlite > krea2-summary.json
 ```
 
+With a native Krea 2 forward range available, `native_forward_markers` reports
+how many such entries occurred inside each sampler prediction. A prediction
+can contain zero native entries when served by a forecast, or multiple
+entries when the guider evaluates several branches. Missing instrumentation
+produces no marker summary for that stage.
+
 Compare process and launch correlations, kernel counts, host synchronization
 and summed GPU durations for each stage. Overlap and launch gaps require
 separate elapsed-time measurements. Share only the summary for attribution.
