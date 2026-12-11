@@ -114,3 +114,55 @@ def test_reference_selection(monkeypatch):
     monkeypatch.setattr(ops, "FUSION", "full")
     assert ops.fusion_backend(torch.zeros(5), ops.CorrectionSpec()) is None
     assert fused.try_bound(torch.zeros(32, 32).T, torch.ones(32, 32), 1, 1.) is None
+
+
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("fail_after_first", [False, True])
+def test_partitioned_runtime_spans(monkeypatch, stable, fail_after_first):
+    """Real attention partitions, partial spans, unchanged propagation and retry."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+    import krea2_nag as nag
+
+    p, i, r = 5, 11, 3
+    h, d = 2, 16
+    g = torch.Generator(device=DEVICE).manual_seed(778)
+    q, k, v = torch.randn(3, 1, h, p+i+r, d, device=DEVICE, generator=g)
+    kernel = ops.LSEKernel("math", ops.attention_lse_math)
+    owner = NS(stage_role="final", asag=NS(
+        diagnostics=False, anchored_fast_path="arithmetic_only",
+        fast_path_references=("global",), shared_direction_requested=True),
+        plan=NS(text_reference=True, independent_budget=False,
+                operator=lambda kind: NS(competition=1.5)),
+        _spec=ops.CorrectionSpec("correction_l1", .3),
+        _token=NS(overlap_regions=(), mode="selective_log_odds", diagnostics=False,
+                  mass_policy="preserve_text_mass", partition_queries=lambda *args: 4,
+                  selective_route="logsumexp" if stable else "auto"),
+        token_complement=lambda *args: torch.arange(2, p, device=DEVICE))
+    call = nag._Call(owner, p, i, r, streams=(("global", p+i, r),), kernel=kernel)
+    override = nag._AttentionOverride(call, None)
+    parts = tuple((torch.tensor([j], device=DEVICE), gain, (j,)) for j, gain in enumerate((.5, -.2)))
+    monkeypatch.setattr(nag.ops, "token_step", lambda _: 2)
+
+    def run(flag):
+        monkeypatch.setattr(nag.ops, "FUSION", flag)
+        owner.stats = nag.NAGStats()
+        return override._asag_partitioned(None, q, k, v, h, {}, {}, 0,
+            NS(kind="math", rectangular=False), 2., 0., -.6, parts), owner.stats
+
+    expected, ref = run("off")
+    if CPU:
+        monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    def attempt(*args):
+        return False if fail_after_first and owner.stats.fused_spans else fused.try_span(*args)
+    monkeypatch.setattr(nag.ops, "fusion_backend", lambda *args: NS(try_span=attempt, try_bound=lambda *a: None))
+    actual, stats = run("full")
+    assert stats.fused_spans == (1 if fail_after_first else 3)
+    assert stats.fused_queries == (4 if fail_after_first else i)
+    assert stats.token_query_spans == ref.token_query_spans == 3
+    assert stats.token_kernel_calls == ref.token_kernel_calls == 6
+    assert stats.partition_attention_calls == ref.partition_attention_calls
+    assert stats.reference_propagations == ref.reference_propagations == 1
+    assert torch.equal(actual[:, :p], expected[:, :p])
+    assert torch.equal(actual[:, -r:], expected[:, -r:])
+    torch.testing.assert_close(actual, expected, rtol=5e-6, atol=3e-6)

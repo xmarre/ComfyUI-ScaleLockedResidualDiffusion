@@ -19,13 +19,16 @@ def _pow2(e):
 
 @triton.jit
 def _scale_exponent(peak):
-    # frexp exponent, including subnormal peaks. Zero and ordinary rows
-    # need no scaling. The exponents of B and C are independent.
+    # frexp exponent, including subnormal peaks. A zero row has exponent 0.
     small = peak < 1.1754943508222875e-38
     normal = tl.where(small, peak * 18446744073709551616.0, peak)
     e = (normal.to(tl.int32, bitcast=True) >> 23) - 126 - tl.where(small, 64, 0)
-    return tl.where((peak > 0) & ((peak < 1.3877787807814457e-17) |
-                                 (peak > 72057594037927936.0)), e, 0)
+    return tl.where(peak > 0, e, 0)
+
+
+@triton.jit
+def _ordinary(peak):
+    return (peak == 0) | ((peak >= 1.3877787807814457e-17) & (peak <= 72057594037927936.0))
 
 
 @triton.jit
@@ -40,15 +43,18 @@ def _magnitude(x, e, ORDER: tl.constexpr):
 
 @triton.jit
 def _bound(b, c, limit, ORDER: tl.constexpr):
-    be = _scale_exponent(tl.max(tl.abs(b), 0))
-    ce = _scale_exponent(tl.max(tl.abs(c), 0))
+    bp, cp = tl.max(tl.abs(b), 0), tl.max(tl.abs(c), 0)
+    # Use the same joint gate and exponent-gap clamp as the reference.
+    plain = _ordinary(bp) & _ordinary(cp)
+    be = tl.where(plain, 0, _scale_exponent(bp))
+    ce = tl.where(plain, 0, _scale_exponent(cp))
     bn = _magnitude(b, be, ORDER)
     cn = _magnitude(c, ce, ORDER)
     ratio = tl.div_rn(bn * limit, tl.where(cn > 0, cn, 1.0))
     gap = tl.maximum(-160, tl.minimum(160, be - ce))
     half = gap >> 1
     ratio = (ratio * _pow2(half)) * _pow2(gap - half)
-    factor = tl.where((cn > 0) & ~(ratio > 1.), ratio, 1.)
+    factor = tl.where(cn > 0, tl.where(ratio > 1., 1., ratio), 1.)
     return b + c * factor
 
 

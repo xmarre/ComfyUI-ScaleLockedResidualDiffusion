@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import logging
+import os
 import time
 from typing import Any
 
@@ -1228,6 +1229,14 @@ class Krea2TurboFlowAlignedRegenerate:
             output = _without_patch_lattice(output, "output")
             denoised_output = output if shared else _without_patch_lattice(denoised_output, "denoised output")
         return (output, result.lowres_planner, denoised_output)
+
+
+if os.getenv("SLRD_BENCH_REEXECUTE") == "1":
+    def _rerun_krea2_sampler(cls, **kwargs):
+        """Invalidate only this sampler and its dependents for same-seed timing."""
+        return float("nan")
+
+    Krea2TurboFlowAlignedRegenerate.IS_CHANGED = classmethod(_rerun_krea2_sampler)
 
 
 class Krea2SpectralCalibration:

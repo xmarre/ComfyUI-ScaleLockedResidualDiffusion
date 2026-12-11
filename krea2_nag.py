@@ -491,6 +491,8 @@ class NAGStats:
     # Of reference_attention_calls with a text reference (anchored_fast_path):
     reference_lse_only_calls: int = 0    # image-query reference partitions evaluated as LSE only
     reference_full_output_calls: int = 0  # image-query reference partitions with their value output
+    spark_batched_solves: int = 0
+    spark_basis_fallbacks: int = 0
     fused_spans: int = 0
     fused_queries: int = 0
     shared_direction_terms: int = 0      # anchored competition terms formed from the baseline's T - I
@@ -1494,6 +1496,7 @@ class Krea2NAG:
                      f" extra_backend_attention_calls={s.backend_attention_calls}"
                      f" partition_attention_calls={s.partition_attention_calls}"
                      f" quantized_partition_calls={s.quantized_partition_calls}"
+                     f" spark_batched_solves={s.spark_batched_solves} spark_basis_fallbacks={s.spark_basis_fallbacks}"
                      f" fused_spans={s.fused_spans} fused_queries={s.fused_queries}"
                      f" spark_partition_calls={s.spark_partition_calls}"
                      f" spark_partition_fallbacks={s.spark_partition_fallbacks}"
@@ -2155,6 +2158,7 @@ def _spark_partitions(options, previous, image_tokens, device, dtype, blocks):
         out, lse = run(*(x.transpose(1, 2) for x in (q, k, v)), topk_ratio=ratio, scale=scale)
         return out.transpose(1, 2), lse
 
+    partition.basis_stats = getattr(ck, "spark_basis_stats", None)
     return ops.LSEKernel("comfy_kitchen_spark_lse", partition), reasons
 
 
@@ -2721,11 +2725,18 @@ class _AttentionOverride:
                 stats.spark_partition_fallbacks[reason] = stats.spark_partition_fallbacks.get(reason, 0) + 1
                 _log_once(owner, ("spark_partition_fallback", reason),
                           "Krea 2 ASAG Spark image-key partition uses %s: %s", image_kernel.name, reason)
+        read_basis = (getattr(image_kernel.function, "basis_stats", None)
+                      if image_kernel is call.spark_image_kernel else None)
+        before_basis = read_basis() if callable(read_basis) else None
         with profile_range(owner.stage_role, q.device, f"image_key/{image_kernel.name}"):
             image, lse_image = ops.attention_lse(image_kernel, qi, ki, vi, scale)
         if call.execution == "partitioned_spark":
             self._note_spark_block(block, "spark" if image_kernel is call.spark_image_kernel else "dense")
         if image_kernel is call.spark_image_kernel:
+            if before_basis and before_basis.get("version") == 1:
+                after_basis = read_basis()
+                stats.spark_batched_solves += after_basis["batched"] - before_basis["batched"]
+                stats.spark_basis_fallbacks += after_basis["fallback"] - before_basis["fallback"]
             stats.spark_partition_calls += 1
             _log_once(owner, ("spark_partition_executed", i),
                       "Krea 2 ASAG used %s for %d image tokens; text-key and reference partitions use %s",
@@ -2863,6 +2874,10 @@ class _AttentionOverride:
                     if cfg.anchored_fast_path != "off":
                         stats.reference_full_output_calls += 1
                 stats.partition_attention_calls += 1
+                # Arithmetic-only still runs full attention. For a value-free
+                # operator the output need not survive into the correction.
+                if kind in fast and cfg.shared_direction_requested and not cfg.diagnostics:
+                    ref = None
                 references.append((kind, coef, ref, lse_ref))
         stats.reference_attention_calls += len(references)
         diag = self._diagnostics(out.device) if cfg.diagnostics else None
@@ -2951,7 +2966,7 @@ class _AttentionOverride:
                 with profile_range(owner.stage_role, q.device, "fused_asag"):
                     done = fusion.try_span(
                         image, lse_image, lr, text, lse_text, complement,
-                        () if token_cache is None else token_cache[2], out[:, p+s:p+stop],
+                        () if token_cache is None else token_cache[2], out[:, p + s:p + stop],
                         s, stop, stable, policy, log_gain, plan.operator(kind).competition,
                         coef, spec)
                 if done:
@@ -3274,7 +3289,8 @@ def report_token_guidance(owner: "Krea2NAG", label: str, stats: Optional[NAGStat
                          "token_query_spans": s.token_query_spans,
                          "token_kernel_calls": s.token_kernel_calls,
                          "token_span_bytes_max": s.token_span_bytes_max,
-                         "fused_spans": s.fused_spans, "fused_queries": s.fused_queries, "token_rewrite_blocks": s.token_rewrite_blocks,
+                         "fused_spans": s.fused_spans, "fused_queries": s.fused_queries,
+                         "token_rewrite_blocks": s.token_rewrite_blocks,
                          "token_logsumexp_blocks": s.token_logsumexp_blocks,
                          "token_complement_calls": s.token_complement_calls,
                          "token_empty_complements": s.token_empty_complements}
@@ -3476,6 +3492,9 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
                    "forecast_requests": max(0, s.requests - s.forwards),
                    "active_forwards": s.active_forwards, "inert_forwards": s.inert_forwards,
                    "spark_partition_calls": s.spark_partition_calls,
+                   "spark_batched_solves": s.spark_batched_solves,
+                   "spark_basis_fallbacks": s.spark_basis_fallbacks,
+                   "asag_fusion_requested": ops.FUSION,
                    "spark_partition_fallbacks": dict(s.spark_partition_fallbacks),
                    "spark_runtime_fallbacks": s.spark_partition_runtime_fallbacks,
                    "quantized_partition_calls": s.quantized_partition_calls,
@@ -3484,7 +3503,8 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
                    "token_execution_partitions": s.token_execution_partitions,
                    "token_query_spans": s.token_query_spans, "token_kernel_calls": s.token_kernel_calls,
                    "token_span_bytes_max": s.token_span_bytes_max,
-                   "fused_spans": s.fused_spans, "fused_queries": s.fused_queries, "token_rewrite_blocks": s.token_rewrite_blocks,
+                   "fused_spans": s.fused_spans, "fused_queries": s.fused_queries,
+                   "token_rewrite_blocks": s.token_rewrite_blocks,
                    "token_logsumexp_blocks": s.token_logsumexp_blocks,
                    "token_complement_calls": s.token_complement_calls,
                    "token_empty_complements": s.token_empty_complements},

@@ -74,27 +74,84 @@ def relative_rms(value, ref):
 
 
 def measure(run, device, repeats):
+    torch.cuda.synchronize(device)
+    begin = time.perf_counter()
     run()
+    torch.cuda.synchronize(device)
+    first = 1000 * (time.perf_counter() - begin)
+    for _ in range(2):
+        run()
     torch.cuda.synchronize(device)
     torch.cuda.reset_peak_memory_stats(device)
     initial = torch.cuda.memory_allocated(device)
-    samples = []
+    samples, timeline, submission = [], [], []
     result = None
+    start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     for _ in range(repeats):
         del result
         begin = time.perf_counter()
+        start.record()
         result = run()
-        torch.cuda.synchronize(device)
+        submission.append(1000 * (time.perf_counter() - begin))
+        stop.record()
+        stop.synchronize()
         samples.append(1000 * (time.perf_counter() - begin))
-    return result, {"wall_ms_median": statistics.median(samples), "wall_ms_samples": samples,
-                    "peak_allocated_above_inputs_bytes": torch.cuda.max_memory_allocated(device) - initial}
+        timeline.append(start.elapsed_time(stop))
+    return result, {"first_call_ms": first, "wall_ms_median": statistics.median(samples),
+                    "wall_ms_samples": samples, "cuda_event_ms": timeline, "submission_ms": submission,
+                    "peak_allocated_above_inputs_bytes": torch.cuda.max_memory_allocated(device) - initial,
+                    "peak_reserved_bytes": torch.cuda.max_memory_reserved(device)}
+
+
+def correction_benchmark(image, text, ref_lse, parts, args):
+    """Time the post-attention region on fixed full-length partition outputs."""
+    import krea2_asag_triton as fused
+
+    if ops.FUSION != "off":
+        raise RuntimeError("run --compare-fusion with SLRD_ASAG_FUSION=off for the eager control")
+    x, li = image
+    b, h, n, d = x.shape
+    log_gain = math.log(args.text_gain)
+    spec = ops.CorrectionSpec("correction_l2", 1.)
+    step = ops.token_step(b * h * d * 4)
+
+    def eager():
+        out = x.new_empty((b, n, h*d))
+        for a in range(0, n, step):
+            z = slice(a, a+step)
+            i = x[:, :, z].float()
+            t, lt, _ = semantic.selective_partition(
+                text[0][:, :, z], text[1][:, :, z],
+                [(u[:, :, z], l[:, :, z], gain) for u, l, gain in parts], "preserve_text_mass")
+            mass = ops.text_mass(lt, li[:, :, z], log_gain).unsqueeze(-1)
+            direction = t.to(torch.float32, copy=True).sub_(i)
+            base = torch.addcmul(i, mass, direction)
+            diff = ops.text_mass_difference(lt, ref_lse[:, :, z], li[:, :, z], log_gain)
+            raw = heads_last(direction.mul_(diff.unsqueeze(-1)).mul_(1.)).mul_(args.strength)
+            out[:, z] = ops.apply_correction(heads_last(base), raw, spec).to(x.dtype)
+            del base, direction, mass, raw, t, diff, i
+        return out
+
+    def candidate():
+        out = x.new_empty((b, n, h*d))
+        if not fused.try_span(x, li, ref_lse, *text, None, parts, out, 0, n, False,
+                              "preserve_text_mass", log_gain, 1., args.strength, spec):
+            raise RuntimeError("unsupported fused configuration")
+        return out
+
+    control, baseline = measure(eager, x.device, args.repeats)
+    actual, timing = measure(candidate, x.device, args.repeats)
+    error = actual.float() - control.float()
+    return {"eager": baseline, "fused": timing, "queries": n, "eager_chunks": math.ceil(n / step),
+            "max_abs": float(error.abs().max()), "changed_fraction": float((actual != control).float().mean()),
+            "relative_rms": float(error.norm() / control.float().norm().clamp_min(1.e-30))}
 
 
 def synthetic(tokens, args, device):
     gen = torch.Generator(device=device).manual_seed(args.seed)
     def rand(n):
-        return torch.randn((1, args.heads, n, args.width), dtype=getattr(torch, args.dtype),
-                           generator=gen, device=device)
+        return torch.randn((1, n, args.heads, args.width), dtype=getattr(torch, args.dtype),
+                           generator=gen, device=device).transpose(1, 2)
     return {name: rand(n) for name, n in (
         ("q", tokens), ("k", tokens), ("v", tokens), ("text_k", 128), ("text_v", 128),
         ("ref_k", 73), ("ref_v", 73), ("text_q", 128), ("ref_q", 73))}
@@ -122,7 +179,7 @@ def run(fixture, args, device):
     # Use the same qualified exact text kernel for all arms, as the runtime does.
     text = ops.attention_lse(kernel, qs, tk, tv, scale)
     ref = ops.attention_lse(kernel, qs, rk, rv, scale)
-    groups = []
+    groups, keys = [], []
     seen = set()
     for indices, gain in json.loads(args.groups):
         if not indices or seen.intersection(indices) or len(set(indices)) != len(indices) or not all(
@@ -130,15 +187,33 @@ def run(fixture, args, device):
             raise ValueError("groups must be disjoint nonempty valid text-row indices with gains in [0.5, 4]")
         seen.update(indices)
         index = torch.tensor(indices, device=device)
-        groups.append(ops.attention_lse(kernel, qs, tk.index_select(2, index), tv.index_select(2, index), scale)
+        keys.append((tk.index_select(2, index), tv.index_select(2, index), math.log(gain)))
+        groups.append(ops.attention_lse(kernel, qs, *keys[-1][:2], scale)
                       + (math.log(gain),))
     if not groups:
         raise ValueError("at least one group is required")
     exact = reference(qs, k, v, scale)
     expected = operator(exact, text, ref, groups, strength=args.strength, text_gain=args.text_gain)
-    result = {}
+    result = {"strides": [list(x.stride()) for x in (q, k, v)], "shape": list(q.shape),
+              "dtype": str(q.dtype), "torch": torch.__version__, "device": torch.cuda.get_device_name(device)}
+    if args.compare_fusion:
+        if len(keys) > 2 or not (q.shape[0]*q.shape[1]*q.shape[2]*len(keys)
+                                  * (q.shape[3]*q.element_size()+4) <= 2048 << 20):
+            raise ValueError("--compare-fusion requires at most two partitions within one 2048 MiB span")
+        full_text = ops.attention_lse(kernel, q, tk, tv, scale)
+        lr = ops.attention_lse(kernel, q, rk, rv, scale)[1]
+        parts = [(*ops.attention_lse(kernel, q, kh, vh, scale), g) for kh, vh, g in keys]
+        result["correction"] = correction_benchmark(
+            ops.attention_lse(int8, q, k, v, scale), full_text, lr, parts, args)
+        del full_text, lr, parts
     for name, fn in (("spark", spark), ("dense_int8", lambda: ops.attention_lse(int8, q, k, v, scale))):
+        stats = getattr(ck, "spark_basis_stats", None)
+        before = stats() if callable(stats) else None
         (out, lse), timing = measure(fn, device, args.repeats)
+        if name == "spark" and before and before.get("version") == 1:
+            after = stats()
+            timing["basis"] = {"requested": after["requested"], **{
+                key: after[key] - before[key] for key in ("batched", "fallback")}}
         sampled = (out.index_select(2, rows), lse.index_select(2, rows))
         del out, lse
         got = operator(sampled, text, ref, groups, strength=args.strength, text_gain=args.text_gain)
@@ -175,17 +250,17 @@ def run(fixture, args, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, help="torch.save mapping of post-RoPE BHND tensors")
-    parser.add_argument("--tokens", nargs="+", type=int, default=[24025, 73984])
-    parser.add_argument("--heads", type=int, default=16)
+    parser.add_argument("--tokens", nargs="+", type=int, default=[7744, 24025, 73984])
+    parser.add_argument("--heads", type=int, default=48)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--dtype", choices=("float16", "bfloat16"), default="float16")
-    parser.add_argument("--groups", default=json.dumps([[list(range(12)), 4.0],
-                        [list(range(12, 30)), 4.0], [list(range(30, 38)), 2.0]]))
+    parser.add_argument("--groups", default=json.dumps([[list(range(30)), 4.0], [list(range(30, 38)), 2.0]]))
     parser.add_argument("--strength", type=float, default=1.0)
     parser.add_argument("--text-gain", type=float, default=0.35)
     parser.add_argument("--keep", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=754)
-    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--repeats", type=int, default=7)
+    parser.add_argument("--compare-fusion", action="store_true", help="time full-span ASAG over fixed dense INT8 image outputs")
     parser.add_argument("--query-samples", type=int, default=32)
     args = parser.parse_args()
     if min(*args.tokens, args.heads, args.width, args.repeats, args.query_samples) <= 0 or not 0 < args.keep < 1:

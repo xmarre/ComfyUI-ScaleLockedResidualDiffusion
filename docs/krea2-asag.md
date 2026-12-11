@@ -1590,3 +1590,92 @@ are host ranges, not synchronized GPU timings; use CUDA kernel launch
 correlation in the profiler to measure device work. The annotations neither
 change operator math nor synchronize CUDA. Keep production timing runs
 separate from instrumented captures.
+
+### Optional fused execution and matched qualification
+
+The process setting `SLRD_ASAG_FUSION` defaults to `off`. Set it before
+starting ComfyUI. No node inputs, saved schedules or operator defaults change.
+
+* `bound` uses one Triton program per token to scale and inject contiguous
+  FP32 corrections after projection, including the two separate applications
+  of independent budgets. It supports L1 and L2, widths 16 through 8192
+  and limits 0.01 through 10. Zero corrections preserve the base.
+* `full` also fuses one shared positive-anchored competition term, including
+  continuous anchor 1 resolved to that operator. It requires identity projection,
+  a shared direction, no diagnostics or measurement record and either native
+  text or one or two executed selective partitions. The existing routing
+  decision selects subtraction or log-space recombination. Both coupled and
+  preserve-text-mass policies work with the existing overlap resolution,
+  equal-gain unions and complement handling. The first launch computes the
+  small per-head weights and stable signed mass difference. The second mixes
+  values, constructs the baseline and correction, bounds across all heads
+  and writes directly into the image slice. It applies the resolved competition
+  and reference coefficients in order. Reference text rows always propagate.
+* Other combinations keep the general arithmetic, with the standalone bound
+  where eligible. Legacy NAG, measurement slots and diagnostic reductions
+  use the reference bound. Execution requires inference on NVIDIA SM80 or
+  newer and compatible Triton (3.6 or newer). Unsupported layouts, missing
+  Triton, deterministic algorithms and capture exclude the fused launch.
+  Compiler failures reported by Triton warn and fall back. CUDA execution
+  errors propagate. The existing Spark graph exclusion still applies.
+
+The scaled bound extracts exponents including subnormals, uses the joint
+ordinary-range test and scales by two exact powers of two. Reduction trees,
+transcendental functions and final dtype rounding can cause differences.
+Use these options only after testing the installed build. The fused unit
+is one existing query span. The partition budget and its rounding remain
+unchanged. At most five FP32 scalars per head per query are live in the
+statistics buffer, separate from the attention outputs. A dispatch miss
+reuses those outputs at the original eager chunk size.
+
+For operator qualification, run from the extension directory in the same
+Python environment as ComfyUI. The first command requires pytest and
+selects native GPU execution of the kernel tests. The benchmark accepts
+a trusted post-RoPE fixture via `--fixture` (see `--help`). Use the workflow's
+actual dtype and keep ratio. The default groups model two execution partitions.
+
+```bash
+(cd tests && TRITON_INTERPRET=0 SLRD_ASAG_FUSION=off python -m pytest -q --rootdir=. --confcutdir=. test_krea2_asag_fusion.py)
+CK_SPARK_EIGH=torch SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --compare-fusion --dtype float16
+CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --dtype float16
+```
+
+The benchmark reports first invocation separately, then warmed wall,
+submission and CUDA-event samples, allocation deltas and reserved peaks.
+Submission includes any internal synchronization. The correction comparison
+holds full-length dense image and exact text partitions fixed. The image
+comparison includes grouping and uses sampled FP64 rows. Reserved peaks
+include allocator history. Compare each size in a fresh process for
+independent peaks. Check the packed-solver counts and the Kitchen routing
+comparison before drawing conclusions about the sparse crossover.
+
+For same-seed whole-workflow comparisons, export
+`SLRD_BENCH_REEXECUTE=1` before launch. This registers an always-changing
+cache fingerprint on Krea2TurboFlowAlignedRegenerate only. Remove it and
+restart after timing. Disable NVTX and tracing. Use the same frozen expanded
+prompt, reference conditioning, weights, noise, seed, sampler, steps,
+resolution ladder, dense exceptions and keep ratio throughout. Restart
+between arms with these process settings.
+
+| Arm | CK_SPARK_EIGH | SLRD_ASAG_FUSION |
+| --- | --- | --- |
+| A | torch | off |
+| B | batched | off |
+| C | torch | full |
+| D | batched | full |
+
+Record the first run separately. Discard two warmups and compare at least
+five executions per arm by median and spread. Verify fresh sampling logs,
+`spark_partition_calls`, `spark_batched_solves`, `spark_basis_fallbacks`,
+`quantized_partition_calls`, `reference_propagations`, `token_kernel_calls`,
+`fused_spans` and `fused_queries`. Fusion eligibility is per operator and
+block. A fallback is not evidence of candidate performance.
+Use ordinary execution for end-to-end generation latency. Separately enable
+`stage_profiling` for synchronized planner, intermediate and final timings
+and allocated peaks. Compare sampling sums, elapsed generation, and energy
+integrated over equal workload boundaries when available. Keep the two
+timing regimes separate. Retain the output latent and lossless image for
+each arm. Check replay variability within A before comparing latent deltas,
+composition, identity, anatomy, texture and prompt attributes across arms.
+Keep the existing threshold, dense blocks and reference-LSE policy until
+measured throughput, numerical agreement and real images support a change.
