@@ -2738,11 +2738,12 @@ class _AttentionOverride:
                 fallback = after_basis["fallback"] - before_basis["fallback"]
                 stats.spark_batched_solves += solved
                 stats.spark_basis_fallbacks += fallback
-                # A changed grouping algorithm can change exact key sets.
-                # Preserve the valid attention, but fail the predicted mask
-                # check before Spectrum admits this evaluation as an anchor.
-                if before_basis.get("requested") == "batched" and (solved != 1 or fallback):
-                    realized = "spark_basis_fallback"
+                # Provenance only. Both basis solvers produce the same route:
+                # Spark grouping over an orthonormal basis of the same top
+                # invariant subspace of the same Gram matrix, with the same
+                # budget. Exact key sets are not reproducible across ulp-level
+                # basis perturbations under either solver, so a solver change
+                # is not a route change and must not invalidate forecasting.
             self._note_spark_block(block, realized)
         if image_kernel is call.spark_image_kernel:
             stats.spark_partition_calls += 1

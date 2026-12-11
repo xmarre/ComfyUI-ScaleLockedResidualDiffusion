@@ -1680,8 +1680,10 @@ composition, identity, anatomy, texture and prompt attributes across arms.
 Keep the existing threshold, dense blocks and reference-LSE policy until
 measured throughput, numerical agreement and real images support a change.
 
-When the v1 Kitchen counters report a requested batched basis that did
-not complete exactly once, the block still returns Spark attention.
-The realized route differs from the predicted mask so Spectrum excludes
-the evaluation from its forecast anchors. Check for this case when
-comparing native evaluation counts.
+When the v1 Kitchen counters report that a requested batched basis fell
+back to the PyTorch eigensolver, the block still returns Spark attention
+and the realized route is still `spark`: both solvers return a basis of
+the same top invariant subspace, and the grouping, budget and exact
+attention over retained keys are unchanged. The counters are provenance
+for benchmark arms; a nonzero `spark_basis_fallbacks` means the arm did not
+measure the batched solver.

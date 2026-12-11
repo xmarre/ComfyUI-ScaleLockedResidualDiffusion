@@ -194,7 +194,8 @@ def test_spark_basis_forecast_witness(fallback):
     assert out.shape == (1, 66, 32)
     _, plan, expected, actual, realized = nag.Krea2NAG.spark_partition_witness(owner)
     assert expected == actual == 1
-    assert (realized == plan) is (not fallback)
+    # A basis solver fallback is provenance, not a route change.
+    assert realized == plan
     assert stats.spark_batched_solves == int(not fallback)
     assert stats.spark_basis_fallbacks == int(fallback)
 
