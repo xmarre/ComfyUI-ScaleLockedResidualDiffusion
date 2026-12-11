@@ -1134,6 +1134,7 @@ def text_mass_difference(lse_text: torch.Tensor, lse_ref: torch.Tensor, lse_imag
 # Per-token correction operators
 # ---------------------------------------------------------------------------
 NORMALIZATIONS = ("legacy_nag", "correction_l1", "correction_l2", "none")
+FUSION_POLICIES = ("inherit", "auto", "eager", "bound", "full")
 
 
 @dataclass(frozen=True)
@@ -1169,10 +1170,17 @@ class CorrectionSpec:
     parallel: float = 1.0
     expansive: float = 1.0
     contractive: float = 1.0
+    fusion_policy: str = "inherit"
 
     def __post_init__(self):
         if self.normalization not in NORMALIZATIONS:
             raise ValueError(f"normalization must be one of {', '.join(NORMALIZATIONS)}")
+        if self.fusion_policy not in FUSION_POLICIES:
+            raise ValueError(f"fusion_policy must be one of {', '.join(FUSION_POLICIES)}")
+
+    @property
+    def effective_fusion(self) -> str:
+        return resolve_fusion_policy(self.fusion_policy)
 
     @property
     def one_sided(self) -> bool:
@@ -1422,9 +1430,21 @@ def sq_sum(x: torch.Tensor) -> torch.Tensor:
     return torch.linalg.vector_norm(x, dim=-1).double().square().sum()
 
 
-# Inference-only qualification switch. Existing workflows stay on eager
-# arithmetic unless explicitly enabled before the process starts.
+# Startup default for legacy callers and workflows without an explicit policy.
 FUSION = os.environ.get("SLRD_ASAG_FUSION", "off").lower()
+
+
+def resolve_fusion_policy(policy: str) -> str:
+    """Resolve an immutable request; backend/operand guards still decide dispatch."""
+    if policy == "inherit":
+        return FUSION if FUSION in ("bound", "full") else "off"
+    if policy in ("auto", "full"):
+        return "full"
+    if policy == "bound":
+        return "bound"
+    if policy == "eager":
+        return "off"
+    raise ValueError(f"fusion_policy must be one of {', '.join(FUSION_POLICIES)}")
 
 
 @lru_cache(maxsize=1)
@@ -1444,7 +1464,7 @@ def _fusion_backend_rejection(reason):
 
 
 def fusion_backend(x, spec):
-    if FUSION not in ("bound", "full"):
+    if spec.effective_fusion not in ("bound", "full"):
         return None
     if x.device.type != "cuda" or torch.version.hip:
         reason = "requires NVIDIA CUDA"
@@ -1622,7 +1642,7 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
         bounded = correction
     else:
         order = 1 if norm == "correction_l1" else 2
-        if FUSION in ("bound", "full") and diag is None:
+        if spec.effective_fusion in ("bound", "full") and diag is None:
             backend = fusion_backend(base, spec)
             if backend is not None:
                 result = backend.try_bound(base, correction, order, spec.limit)
