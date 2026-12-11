@@ -65,7 +65,7 @@ No correctness defect was found in the new code. The checks:
   - It registers only when a `PromptServer` instance exists.
   - `smoke_benchmark_cache.py` covers history replay through the real executor (CI passed).
 
-## 4. Corrective implementation (Scale-Locked #27, local commits `6aa5130`, `ef7c41d` on `587551b`)
+## 4. Corrective implementation (Scale-Locked #27, commits `6aa5130`, `ef7c41d` on `587551b`)
 
 ### 4.1 Rounding grid on every ASAG float widget (`6aa5130`)
 
@@ -98,7 +98,7 @@ No correctness defect was found in the new code. The checks:
 
 Test status at `ef7c41d` (CI list plus new tests): 1750 passed, 4 skipped [T]. The round-only commit also passes alone (333 targeted) [T].
 
-**Publication:** both commits are local on `xmarre/tender-lamport-hhg9sv`; the push to #27 needs explicit approval. CI for them has not run yet.
+**Publication:** both commits are published on #27 (`xmarre/tender-lamport-hhg9sv` = `ef7c41d`, fast-forward from `587551b`). CI on `ef7c41d` had not reported when this was written.
 
 ## 5. Qualification status
 
