@@ -19,7 +19,7 @@ No GPU was available for this review, so every performance and image-quality sta
 | Kitchen PR #408 head (`xmarre/comfy-kitchen:work/spark-attention-lse`) | `45fc282`: one commit on `e259c3d`, author xmarre | `e361fae`: one commit on `e259c3d`, author xmarre (amended) |
 | Kitchen mirror `work/krea-gpu-20261211` | `45fc282` | unchanged (`45fc282`) |
 | Kitchen checkpoint | `checkpoint/phase2-review-45fc282` | kept |
-| Scale-Locked PR #27 head (`xmarre/tender-lamport-hhg9sv`) | `1436cf9`, base `xmarre/nifty-ptolemy-1k3wzo` (`97d439a`, PR #26) | `1fab865` on top of `1436cf9` (see section 8 for publication status) |
+| Scale-Locked PR #27 head (`xmarre/tender-lamport-hhg9sv`) | `1436cf9`, base `xmarre/nifty-ptolemy-1k3wzo` (`97d439a`, PR #26) | `1fab865` on top of `1436cf9`, base unchanged |
 | Scale-Locked PR #26 | `97d439a` | unchanged |
 | Scale-Locked checkpoint | `checkpoint/phase2-review-1436cf9` | kept |
 | Spectrum-Krea2 PR #7 (`b977af8`) | read-only consumer of `spark_partition_witness` | unchanged |
@@ -166,7 +166,7 @@ Classification key:
 | Repository | Change | Commit | Status |
 |---|---|---|---|
 | comfy-kitchen | F1: remove the gap condition; tests; README | amended into `e361fae` | Published on #408 |
-| Scale-Locked | F2: realized route stays `spark`; test; docs | `1fab865` on `1436cf9` | Committed locally; push to the #27 head branch pending approval |
+| Scale-Locked | F2: realized route stays `spark`; test; docs | `1fab865` on `1436cf9` | Published on #27 (still based on #26 at `97d439a`) |
 
 ## 9. Remaining work (ranked)
 
