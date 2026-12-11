@@ -1573,3 +1573,20 @@ do not run:
 - the GPU cost of resolution diagnostics, and any effect of resolution
   compensation on real images.
 
+
+
+## CUDA timeline profiling
+
+Set the process environment variable `SLRD_NVTX=final` before launching
+ComfyUI to annotate final-role predictions and partitioned ASAG attention.
+Use `SLRD_NVTX=all` for every role or unset it for normal execution.
+Other individual resolved roles (for example `planner`, `intermediate`)
+can be selected by name. CPU execution is not annotated.
+
+The NVTX ranges identify model predictions, attention blocks, image-key
+backends, positive and reference text work, token-key attention, selective
+recombination, correction construction/bounding and output writes. They
+are host ranges, not synchronized GPU timings; use CUDA kernel launch
+correlation in the profiler to measure device work. The annotations neither
+change operator math nor synchronize CUDA. Keep production timing runs
+separate from instrumented captures.

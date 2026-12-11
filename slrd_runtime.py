@@ -760,7 +760,8 @@ def create_cfg_guider(model, positive, negative, cfg, *, spectrum_stage=None, na
 
             def _nag_requested(self, x, timestep, model_options=None, seed=None):
                 owner.stats.requests += 1
-                return requested(x, timestep, model_options=model_options, seed=seed)
+                with krea2_nag.profile_range(owner.stage_role, x.device, "model_prediction"):
+                    return requested(x, timestep, model_options=model_options, seed=seed)
 
             guider.predict_noise = types.MethodType(_nag_requested, guider)
     guider.set_conds(positive, negative)

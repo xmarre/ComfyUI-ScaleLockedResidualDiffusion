@@ -44,13 +44,14 @@ is set. Without it every code path below is the legacy NAG implementation.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from types import FunctionType
 import sys
 import logging
 import math
+import os
 from typing import Any, Optional
 
 import torch
@@ -94,6 +95,17 @@ _BENIGN_COND_KEYS = frozenset({"pooled_output", "attention_mask"})
 _CHUNK_ELEMENTS = 1 << 24
 
 _LOGGER = logging.getLogger(__name__)
+
+# Process-start opt-in; do not query the device, synchronize, or allocate tensors
+# for annotations. Stage roles follow the same resolved role as ASAG.
+_NVTX_STAGE = os.environ.get("SLRD_NVTX", "").strip().lower()
+
+
+def profile_range(role, device, label):
+    """Host NVTX range; Nsight correlates it with the launched CUDA work."""
+    if _NVTX_STAGE not in ("all", role) or not _NVTX_STAGE or device.type != "cuda":
+        return nullcontext()
+    return torch.cuda.nvtx.range(f"SLRD/{role}/{label}")
 
 
 # Evaluation-local snapshot of the denoiser sigmas: (sigmas tensor, per-row FP32 values), stored in
@@ -2433,8 +2445,9 @@ class _AttentionOverride:
             call.measurement.note_route(block, measured_route)
         if call.execution in asag_config.PARTITION_EXECUTIONS and (corrects or log_gain or token_parts
                                                                       or call.measurement is not None):
-            out = self._asag_partitioned(func, q, k, v, heads, options, common, block, route,
-                                         global_coef, concept_coef, log_gain, token_parts)
+            with profile_range(owner.stage_role, q.device, f"attention/block_{block:02d}"):
+                out = self._asag_partitioned(func, q, k, v, heads, options, common, block, route,
+                                             global_coef, concept_coef, log_gain, token_parts)
         else:
             if token_parts:
                 raise RuntimeError("Krea 2 token guidance reached a non-partitioned execution")
@@ -2705,7 +2718,8 @@ class _AttentionOverride:
                 stats.spark_partition_fallbacks[reason] = stats.spark_partition_fallbacks.get(reason, 0) + 1
                 _log_once(owner, ("spark_partition_fallback", reason),
                           "Krea 2 ASAG Spark image-key partition uses %s: %s", image_kernel.name, reason)
-        image, lse_image = ops.attention_lse(image_kernel, qi, ki, vi, scale)
+        with profile_range(owner.stage_role, q.device, f"image_key/{image_kernel.name}"):
+            image, lse_image = ops.attention_lse(image_kernel, qi, ki, vi, scale)
         if call.execution == "partitioned_spark":
             self._note_spark_block(block, "spark" if image_kernel is call.spark_image_kernel else "dense")
         if image_kernel is call.spark_image_kernel:
@@ -2723,46 +2737,47 @@ class _AttentionOverride:
         # token_partition_calls counts logical group partitions (active groups per guided block),
         # token_execution_partitions the executed partitions, token_kernel_calls the attention invocations.
         token = owner._token if token_parts else None
-        token_keys = None
-        if token is not None:
-            kt, vt = k[:, :, :p], v[:, :, :p]
-            token_keys = [(kt.index_select(2, rows), vt.index_select(2, rows), log_gain_u)
-                          for rows, log_gain_u, _ in token_parts]
-            del kt, vt
-            if token.overlap_regions:
-                stats.token_partition_calls += sum(
-                    call.token_weights[token.slot_of[k]] * m > 0.0
-                    for k, m in enumerate(owner.plan.token_groups[block]))
+        with profile_range(owner.stage_role, q.device, "positive_keys_and_token_setup"):
+            token_keys = None
+            if token is not None:
+                kt, vt = k[:, :, :p], v[:, :, :p]
+                token_keys = [(kt.index_select(2, rows), vt.index_select(2, rows), log_gain_u)
+                              for rows, log_gain_u, _ in token_parts]
+                del kt, vt
+                if token.overlap_regions:
+                    stats.token_partition_calls += sum(
+                        call.token_weights[token.slot_of[k]] * m > 0.0
+                        for k, m in enumerate(owner.plan.token_groups[block]))
+                else:
+                    stats.token_partition_calls += sum(len(members) for _, _, members in token_parts)
+                stats.token_execution_partitions += len(token_parts)
+                stats.token_guided_calls += 1
+            selective = token is not None and token.mode == "selective_log_odds"
+            policy = token.mass_policy if selective else "coupled"
+            token_residual = token is not None and not selective
+            # Native text partition: the positive text keys (T, L_T), or, for a selective block evaluated by
+            # log-space recombination, the complement of the guided keys (H_O, L_O); T and L_T are then exact
+            # recombinations per chunk (no subtraction). The route is a host decision from the block's effective
+            # log gains (no device read).
+            stable = selective and (token.selective_route == "logsumexp"
+                                    or not semantic.rewrite_qualified(g for _, g, _ in token_parts))
+            complement = text = lse_text = None
+            if stable:
+                stats.token_logsumexp_blocks += 1
+                rows_o = owner.token_complement(token_parts, p, q.device)
+                if rows_o is None:
+                    stats.token_empty_complements += 1
+                else:
+                    complement = ops.attention_lse(kernel, qi, k[:, :, :p].index_select(2, rows_o),
+                                                   v[:, :, :p].index_select(2, rows_o), scale)
+                    stats.partition_attention_calls += 1
+                    stats.token_complement_calls += 1
+                del rows_o
             else:
-                stats.token_partition_calls += sum(len(members) for _, _, members in token_parts)
-            stats.token_execution_partitions += len(token_parts)
-            stats.token_guided_calls += 1
-        selective = token is not None and token.mode == "selective_log_odds"
-        policy = token.mass_policy if selective else "coupled"
-        token_residual = token is not None and not selective
-        # Native text partition: the positive text keys (T, L_T), or, for a selective block evaluated by
-        # log-space recombination, the complement of the guided keys (H_O, L_O); T and L_T are then exact
-        # recombinations per chunk (no subtraction). The route is a host decision from the block's effective
-        # log gains (no device read).
-        stable = selective and (token.selective_route == "logsumexp"
-                                or not semantic.rewrite_qualified(g for _, g, _ in token_parts))
-        complement = text = lse_text = None
-        if stable:
-            stats.token_logsumexp_blocks += 1
-            rows_o = owner.token_complement(token_parts, p, q.device)
-            if rows_o is None:
-                stats.token_empty_complements += 1
-            else:
-                complement = ops.attention_lse(kernel, qi, k[:, :, :p].index_select(2, rows_o),
-                                               v[:, :, :p].index_select(2, rows_o), scale)
+                if selective:
+                    stats.token_rewrite_blocks += 1
+                text, lse_text = ops.attention_lse(kernel, qi, k[:, :, :p], v[:, :, :p], scale)
                 stats.partition_attention_calls += 1
-                stats.token_complement_calls += 1
-            del rows_o
-        else:
-            if selective:
-                stats.token_rewrite_blocks += 1
-            text, lse_text = ops.attention_lse(kernel, qi, k[:, :, :p], v[:, :, :p], scale)
-            stats.partition_attention_calls += 1
         token_diag = token_bound = None
         if token is not None and token.diagnostics:
             key = (len(stats.evaluations) - 1, block)
@@ -2779,41 +2794,42 @@ class _AttentionOverride:
                 stats.token_diagnostics[key] = entry
             token_diag, token_bound = entry[0], entry[1]
         b, h, _, d = image.shape
-        if route.kind == "spark_attn":
-            qt, kt, vt = q[:, :, :p], k[:, :, :p + i], v[:, :, :p + i]
-            dense = spark.spark_dense_override(self.previous)
-            dense_route = override_route(dense) if dense is not None else None
-            # Active reference streams must use exactly the same partition
-            # arithmetic, not merely the same precision class. Joining the
-            # reference keys in text-first order would copy the full image K/V
-            # twice per block, so retain the symmetric two-part path.
-            if call.streams:
-                positive_text = _heads_last(self._partition_rows(q, k, v, p, i, 0, p, common))
-                text_backend = kernel.name
-            elif dense_route is not None and dense_route.rectangular:
-                text_options = {**options, "img_slice": [p, p + i]}
+        with profile_range(owner.stage_role, q.device, "positive_text_rows"):
+            if route.kind == "spark_attn":
+                qt, kt, vt = q[:, :, :p], k[:, :, :p + i], v[:, :, :p + i]
+                dense = spark.spark_dense_override(self.previous)
+                dense_route = override_route(dense) if dense is not None else None
+                # Active reference streams must use exactly the same partition
+                # arithmetic, not merely the same precision class. Joining the
+                # reference keys in text-first order would copy the full image K/V
+                # twice per block, so retain the symmetric two-part path.
+                if call.streams:
+                    positive_text = _heads_last(self._partition_rows(q, k, v, p, i, 0, p, common))
+                    text_backend = kernel.name
+                elif dense_route is not None and dense_route.rectangular:
+                    text_options = {**options, "img_slice": [p, p + i]}
+                    positive_text = self._check_rows(
+                        dense(func, qt, kt, vt, heads, transformer_options=text_options, **common), p, h * d)
+                    text_backend = dense_route.name
+                else:
+                    positive_text = _heads_last(ops.attention_lse(kernel, qt, kt, vt, scale)[0])
+                    stats.partition_attention_calls += 1
+                    text_backend = kernel.name
+                stats.positive_text_backends[text_backend] = stats.positive_text_backends.get(text_backend, 0) + 1
+            elif route.rectangular:
+                # Positive text rows keep the block's own route (text queries only).
+                text_options = dict(options)
+                text_options["img_slice"] = [p, p + i]
                 positive_text = self._check_rows(
-                    dense(func, qt, kt, vt, heads, transformer_options=text_options, **common), p, h * d)
-                text_backend = dense_route.name
+                    self._delegate(func, q[:, :, :p], k[:, :, :p + i], v[:, :, :p + i], heads, text_options,
+                                   **common), p, h * d)
             else:
-                positive_text = _heads_last(ops.attention_lse(kernel, qt, kt, vt, scale)[0])
-                stats.partition_attention_calls += 1
-                text_backend = kernel.name
-            stats.positive_text_backends[text_backend] = stats.positive_text_backends.get(text_backend, 0) + 1
-        elif route.rectangular:
-            # Positive text rows keep the block's own route (text queries only).
-            text_options = dict(options)
-            text_options["img_slice"] = [p, p + i]
-            positive_text = self._check_rows(
-                self._delegate(func, q[:, :, :p], k[:, :, :p + i], v[:, :, :p + i], heads, text_options,
-                               **common), p, h * d)
-        else:
-            # Square-only route: exact text rows from partitions of the same kernel.
-            qt = q[:, :, :p]
-            positive_text = _heads_last(ops.combine_partitions((
-                ops.attention_lse(kernel, qt, k[:, :, :p], v[:, :, :p], scale),
-                ops.attention_lse(kernel, qt, ki, vi, scale)))[0])
-            stats.partition_attention_calls += 2
+                # Square-only route: exact text rows from partitions of the same kernel.
+                qt = q[:, :, :p]
+                positive_text = _heads_last(ops.combine_partitions((
+                    ops.attention_lse(kernel, qt, k[:, :, :p], v[:, :, :p], scale),
+                    ops.attention_lse(kernel, qt, ki, vi, scale)))[0])
+                stats.partition_attention_calls += 2
         out = torch.empty((b, call.total, h * d), dtype=positive_text.dtype, device=positive_text.device)
         out[:, :p] = positive_text
         del positive_text
@@ -2828,16 +2844,19 @@ class _AttentionOverride:
             kr, vr = k[:, :, start:start + n], v[:, :, start:start + n]
             # Reference text rows: queries over [reference text | image]. Always
             # with value outputs: they advance the reference stream.
-            out[:, start:start + n] = _heads_last(self._partition_rows(q, k, v, p, i, start, n, common))
+            with profile_range(owner.stage_role, q.device, "reference_text_rows"):
+                out[:, start:start + n] = _heads_last(self._partition_rows(q, k, v, p, i, start, n, common))
             stats.reference_propagations += 1
             coef = global_coef if kind == "global" else concept_coef
             if coef > 0.0:
                 if lse_only is not None and kind in fast:
                     # Image-query reference partition as log-sum-exp only (no R).
-                    ref, lse_ref = None, ops.reference_lse(lse_only, qi, kr, scale)
+                    with profile_range(owner.stage_role, q.device, "reference_image_queries/lse_only"):
+                        ref, lse_ref = None, ops.reference_lse(lse_only, qi, kr, scale)
                     stats.reference_lse_only_calls += 1
                 else:
-                    ref, lse_ref = ops.attention_lse(kernel, qi, kr, vr, scale)
+                    with profile_range(owner.stage_role, q.device, "reference_image_queries/full"):
+                        ref, lse_ref = ops.attention_lse(kernel, qi, kr, vr, scale)
                     if cfg.anchored_fast_path != "off":
                         stats.reference_full_output_calls += 1
                 stats.partition_attention_calls += 1
@@ -2914,8 +2933,9 @@ class _AttentionOverride:
                     token_cache = None
                     span_end = min(i, s + token_span)
                     qc = qi[:, :, s:span_end]
-                    token_cache = (s, span_end, [ops.attention_lse(kernel, qc, kh, vh, scale) + (g,)
-                                                 for kh, vh, g in token_keys])
+                    with profile_range(owner.stage_role, q.device, "token_key_attention"):
+                        token_cache = (s, span_end, [ops.attention_lse(kernel, qc, kh, vh, scale) + (g,)
+                                                     for kh, vh, g in token_keys])
                     del qc
                     stats.partition_attention_calls += len(token_keys)
                     stats.token_kernel_calls += len(token_keys)
@@ -2925,154 +2945,158 @@ class _AttentionOverride:
                 chunk_parts = [(o[:, :, lo:hi], l[:, :, lo:hi], g) for o, l, g in token_cache[2]]
                 if stable:
                     comp = None if complement is None else (complement[0][:, :, s:e], complement[1][:, :, s:e])
-                    text_s, lse_s, shift, text_nat, lse_nat = semantic.selective_logsumexp(
-                        chunk_parts, comp, policy, native=diag is not None or token_diag is not None)
+                    with profile_range(owner.stage_role, q.device, "token_recombine/logsumexp"):
+                        text_s, lse_s, shift, text_nat, lse_nat = semantic.selective_logsumexp(
+                            chunk_parts, comp, policy, native=diag is not None or token_diag is not None)
                     del comp
                 elif selective:
-                    text_s, lse_s, shift = semantic.selective_partition(text_s, lse_s, chunk_parts, policy)
-            mass = ops.text_mass(lse_s, lse_i, log_gain).unsqueeze(-1)
-            if record is not None:
-                # Resolution records describe the native text partition (log_gain applied by the record);
-                # selective token gains are not part of them.
-                record.accumulate(block, lse_nat, lse_i, log_gain, slice(s, e),
-                                  {kind: lse_ref[:, :, s:e] for kind, _, _, lse_ref in references
-                                   if lse_ref is not None})
-            direction = None
-            if lean:
-                txt_c = None
-                direction = text_s.to(torch.float32, copy=True).sub_(img_c)
-                base = torch.addcmul(img_c, mass, direction)
-            elif shared_refs:
-                txt_c = text_s.float()
-                direction = txt_c - img_c
-                base = torch.addcmul(img_c, mass, direction)
-            else:
-                txt_c = text_s.float()
-                base = torch.addcmul(img_c, mass, txt_c - img_c)
-            direction_users = shared_refs
-            native_base = None
-            if diag is not None or token_diag is not None:
-                # Native attention of these rows: original text partition, no text-key offset.
-                native = ops.text_mass(lse_nat, lse_i)
-                if diag is not None:
-                    ops.diag_baseline(diag, base, b * (e - s))
-                    diag[ops.DIAG["text_mass_native"]] += native.double().sum()
-                    diag[ops.DIAG["text_mass_adjusted"]] += mass.double().sum()
-                    diag[ops.DIAG["mass_samples"]] += native.numel()
-                if log_gain or selective or token_diag is not None:
-                    native_base = torch.addcmul(img_c, native.unsqueeze(-1), text_nat.float() - img_c)
-                    if diag is not None:
-                        diag[ops.DIAG["rebalanced_elements"]] += native_base.numel()
-                        diag[ops.DIAG["rebalance_sq"]] += ops.sq_sum(base - native_base)
-                        diag[ops.DIAG["native_sq"]] += ops.sq_sum(native_base)
-                if token_diag is not None:
-                    lse_sel = None if not selective else lse_nat + shift
-                    semantic.diag_masses(token_diag, lse_nat, lse_sel, lse_i, log_gain, chunk_parts,
-                                         native, policy)
-                    semantic.diag_text_partition(token_diag, lse_nat, lse_s, lse_i, log_gain, native,
-                                                 shift, text_nat, text_s)
-                    del lse_sel
-                del native
-            correction = None
-            previous = None
-            separate = {}
-            parts = {} if attribute else None
-            for kind, coef, ref, lse_ref in references:
-                if lse_ref is None:
-                    # Image-only reference: B - I = p (T - I).
-                    term = _heads_last(base - img_c)
-                    if diag is not None:
-                        _diag_contrast(diag, kind, term, img_c)
-                elif kind in shared:
-                    # Positive-anchored competition only: (p - q)(T - I) x weight, from the
-                    # baseline's direction (in place for its last user).
-                    operator = plan.operator(kind)
-                    difference = ops.text_mass_difference(
-                        lse_s, lse_ref[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
-                    direction_users -= 1
-                    feature = direction.mul_(difference) if direction_users == 0 else direction.mul(difference)
-                    term = _heads_last(feature.mul_(operator.competition))
-                    del feature, difference
+                    with profile_range(owner.stage_role, q.device, "token_recombine/rewrite"):
+                        text_s, lse_s, shift = semantic.selective_partition(text_s, lse_s, chunk_parts, policy)
+            with profile_range(owner.stage_role, q.device, "correction_construct"):
+                mass = ops.text_mass(lse_s, lse_i, log_gain).unsqueeze(-1)
+                if record is not None:
+                    # Resolution records describe the native text partition (log_gain applied by the record);
+                    # selective token gains are not part of them.
+                    record.accumulate(block, lse_nat, lse_i, log_gain, slice(s, e),
+                                      {kind: lse_ref[:, :, s:e] for kind, _, _, lse_ref in references
+                                       if lse_ref is not None})
+                direction = None
+                if lean:
+                    txt_c = None
+                    direction = text_s.to(torch.float32, copy=True).sub_(img_c)
+                    base = torch.addcmul(img_c, mass, direction)
+                elif shared_refs:
+                    txt_c = text_s.float()
+                    direction = txt_c - img_c
+                    base = torch.addcmul(img_c, mass, direction)
                 else:
-                    # This reference's resolved decomposition (None: undecomposed B - B_R).
-                    operator = plan.operator(kind)
-                    lse_r = lse_ref[:, :, s:e]
-                    ref_mass = ops.text_mass(lse_r, lse_i, log_gain).unsqueeze(-1)
-                    # Positive-anchored competition alone does not read the reference
-                    # value output R: skip its FP32 copy (the kernel still returns it).
-                    reads_reference = (operator is None or diag is not None or operator.content != 0.0
-                                       or operator.basis != "positive_anchored")
-                    if reads_reference and ref is None:
-                        raise RuntimeError("Krea 2 ASAG: an LSE-only reference partition reached a consumer of "
-                                           "the reference value output")
-                    ref_c = ref[:, :, s:e].float() if reads_reference else None
-                    difference = None
-                    if diag is not None or (operator is not None and operator.competition != 0.0):
-                        difference = ops.text_mass_difference(
-                            lse_s, lse_r, lse_i, log_gain).unsqueeze(-1)
-                    reference = None
-                    if operator is None or diag is not None:
-                        reference = torch.addcmul(img_c, ref_mass, ref_c - img_c)
-                    if operator is not None:
-                        raw = _heads_last(base - reference) if diag is not None else None
-                        term = _heads_last(ops.decomposed_contrast(
-                            img_c, txt_c, mass, ref_c, ref_mass, operator.content, operator.competition, diag,
-                            mass_difference=difference, basis=operator.basis, anchor=operator.anchor,
-                            diag_prefix=None if diag is None else _DIAG_PREFIX[kind]))
-                    else:
-                        raw = term = _heads_last(base - reference)
+                    txt_c = text_s.float()
+                    base = torch.addcmul(img_c, mass, txt_c - img_c)
+                direction_users = shared_refs
+                native_base = None
+                if diag is not None or token_diag is not None:
+                    # Native attention of these rows: original text partition, no text-key offset.
+                    native = ops.text_mass(lse_nat, lse_i)
                     if diag is not None:
-                        prefix = _DIAG_PREFIX[kind]
-                        _diag_contrast(diag, kind, raw, reference)
-                        ops.diag_masses(diag, prefix, mass, ref_mass, difference)
-                        if (operator is not None and operator.basis == "positive_anchored"
-                                and operator.competition != 0.0):
-                            ops.diag_coefficient(diag, prefix, mass, difference, coef * operator.competition)
-                        elif operator is not None and operator.basis == "continuous":
-                            ops.diag_mixture(diag, prefix, mass, ref_mass, difference, coef * operator.content,
-                                             coef * operator.competition, operator.anchor)
-                    reference = raw = difference = None
-                    del ref_c, ref_mass
-                term.mul_(coef)
-                if diag is not None:
-                    _diag_weighted(diag, kind, term, previous)
-                    previous = (kind, term)
-                if parts is not None:
-                    parts[kind] = term.clone()
-                if independent:
-                    separate[kind] = term
-                    continue
-                correction = term if correction is None else correction.add_(term)
-            components = None if parts is None else (parts["global"], parts["concept"])
-            parts = None
-            token_term = None
-            if token_residual:
-                # C = sum_k (g_k - 1) m_Hk (H_k - I), m_Hk = r_k m (adjusted or native text mass m).
-                basis = mass if token.mass_basis == "adjusted" else ops.text_mass(lse_s, lse_i).unsqueeze(-1)
-                token_term = _heads_last(semantic.residual_term(img_c, basis, lse_s, chunk_parts, token_diag,
-                                                                linear=token.signed_coefficients or bool(token.overlap_regions)))
-                del basis
-                if token.budget == "shared_with_asag":
+                        ops.diag_baseline(diag, base, b * (e - s))
+                        diag[ops.DIAG["text_mass_native"]] += native.double().sum()
+                        diag[ops.DIAG["text_mass_adjusted"]] += mass.double().sum()
+                        diag[ops.DIAG["mass_samples"]] += native.numel()
+                    if log_gain or selective or token_diag is not None:
+                        native_base = torch.addcmul(img_c, native.unsqueeze(-1), text_nat.float() - img_c)
+                        if diag is not None:
+                            diag[ops.DIAG["rebalanced_elements"]] += native_base.numel()
+                            diag[ops.DIAG["rebalance_sq"]] += ops.sq_sum(base - native_base)
+                            diag[ops.DIAG["native_sq"]] += ops.sq_sum(native_base)
                     if token_diag is not None:
-                        token_diag[semantic.TOKEN_DIAG["shared_requested_sq"]] += ops.sq_sum(token_term)
+                        lse_sel = None if not selective else lse_nat + shift
+                        semantic.diag_masses(token_diag, lse_nat, lse_sel, lse_i, log_gain, chunk_parts,
+                                             native, policy)
+                        semantic.diag_text_partition(token_diag, lse_nat, lse_s, lse_i, log_gain, native,
+                                                     shift, text_nat, text_s)
+                        del lse_sel
+                    del native
+                correction = None
+                previous = None
+                separate = {}
+                parts = {} if attribute else None
+                for kind, coef, ref, lse_ref in references:
+                    if lse_ref is None:
+                        # Image-only reference: B - I = p (T - I).
+                        term = _heads_last(base - img_c)
+                        if diag is not None:
+                            _diag_contrast(diag, kind, term, img_c)
+                    elif kind in shared:
+                        # Positive-anchored competition only: (p - q)(T - I) x weight, from the
+                        # baseline's direction (in place for its last user).
+                        operator = plan.operator(kind)
+                        difference = ops.text_mass_difference(
+                            lse_s, lse_ref[:, :, s:e], lse_i, log_gain).unsqueeze(-1)
+                        direction_users -= 1
+                        feature = direction.mul_(difference) if direction_users == 0 else direction.mul(difference)
+                        term = _heads_last(feature.mul_(operator.competition))
+                        del feature, difference
+                    else:
+                        # This reference's resolved decomposition (None: undecomposed B - B_R).
+                        operator = plan.operator(kind)
+                        lse_r = lse_ref[:, :, s:e]
+                        ref_mass = ops.text_mass(lse_r, lse_i, log_gain).unsqueeze(-1)
+                        # Positive-anchored competition alone does not read the reference
+                        # value output R: skip its FP32 copy (the kernel still returns it).
+                        reads_reference = (operator is None or diag is not None or operator.content != 0.0
+                                           or operator.basis != "positive_anchored")
+                        if reads_reference and ref is None:
+                            raise RuntimeError("Krea 2 ASAG: an LSE-only reference partition reached a consumer of "
+                                               "the reference value output")
+                        ref_c = ref[:, :, s:e].float() if reads_reference else None
+                        difference = None
+                        if diag is not None or (operator is not None and operator.competition != 0.0):
+                            difference = ops.text_mass_difference(
+                                lse_s, lse_r, lse_i, log_gain).unsqueeze(-1)
+                        reference = None
+                        if operator is None or diag is not None:
+                            reference = torch.addcmul(img_c, ref_mass, ref_c - img_c)
+                        if operator is not None:
+                            raw = _heads_last(base - reference) if diag is not None else None
+                            term = _heads_last(ops.decomposed_contrast(
+                                img_c, txt_c, mass, ref_c, ref_mass, operator.content, operator.competition, diag,
+                                mass_difference=difference, basis=operator.basis, anchor=operator.anchor,
+                                diag_prefix=None if diag is None else _DIAG_PREFIX[kind]))
+                        else:
+                            raw = term = _heads_last(base - reference)
+                        if diag is not None:
+                            prefix = _DIAG_PREFIX[kind]
+                            _diag_contrast(diag, kind, raw, reference)
+                            ops.diag_masses(diag, prefix, mass, ref_mass, difference)
+                            if (operator is not None and operator.basis == "positive_anchored"
+                                    and operator.competition != 0.0):
+                                ops.diag_coefficient(diag, prefix, mass, difference, coef * operator.competition)
+                            elif operator is not None and operator.basis == "continuous":
+                                ops.diag_mixture(diag, prefix, mass, ref_mass, difference, coef * operator.content,
+                                                 coef * operator.competition, operator.anchor)
+                        reference = raw = difference = None
+                        del ref_c, ref_mass
+                    term.mul_(coef)
+                    if diag is not None:
+                        _diag_weighted(diag, kind, term, previous)
+                        previous = (kind, term)
+                    if parts is not None:
+                        parts[kind] = term.clone()
                     if independent:
-                        raise RuntimeError("Krea 2 token guidance: budget=shared_with_asag cannot join a "
-                                           "correction_budget=independent ASAG correction")
-                    correction = token_term if correction is None else correction.add_(token_term)
-                    components = None  # the global/concept parts no longer sum to the correction
-                    token_term = None
-            del img_c, txt_c, mass, direction
-            base = _heads_last(base)
-            if slot is not None:
-                slot[ops.DIAG["elements"]] += base.numel()
-                slot[ops.DIAG["base_sq"]] += ops.sq_sum(base)
-            if independent:
-                # Each contrast bounded relative to B on its own; the bounded corrections are added.
-                result = bounded_independent(base, separate.pop("global"), separate.pop("concept"))
-            elif correction is None:
-                result = base
-            else:
-                result = bounded(base, correction, components)
+                        separate[kind] = term
+                        continue
+                    correction = term if correction is None else correction.add_(term)
+                components = None if parts is None else (parts["global"], parts["concept"])
+                parts = None
+                token_term = None
+                if token_residual:
+                    # C = sum_k (g_k - 1) m_Hk (H_k - I), m_Hk = r_k m (adjusted or native text mass m).
+                    basis = mass if token.mass_basis == "adjusted" else ops.text_mass(lse_s, lse_i).unsqueeze(-1)
+                    token_term = _heads_last(semantic.residual_term(img_c, basis, lse_s, chunk_parts, token_diag,
+                                                                    linear=token.signed_coefficients or bool(token.overlap_regions)))
+                    del basis
+                    if token.budget == "shared_with_asag":
+                        if token_diag is not None:
+                            token_diag[semantic.TOKEN_DIAG["shared_requested_sq"]] += ops.sq_sum(token_term)
+                        if independent:
+                            raise RuntimeError("Krea 2 token guidance: budget=shared_with_asag cannot join a "
+                                               "correction_budget=independent ASAG correction")
+                        correction = token_term if correction is None else correction.add_(token_term)
+                        components = None  # the global/concept parts no longer sum to the correction
+                        token_term = None
+                del img_c, txt_c, mass, direction
+                base = _heads_last(base)
+                if slot is not None:
+                    slot[ops.DIAG["elements"]] += base.numel()
+                    slot[ops.DIAG["base_sq"]] += ops.sq_sum(base)
+            with profile_range(owner.stage_role, q.device, "correction_bound"):
+                if independent:
+                    # Each contrast bounded relative to B on its own; the bounded corrections are added.
+                    result = bounded_independent(base, separate.pop("global"), separate.pop("concept"))
+                elif correction is None:
+                    result = base
+                else:
+                    result = bounded(base, correction, components)
             if diag is not None:
                 diag[ops.DIAG["total_elements"]] += result.numel()
                 diag[ops.DIAG["total_sq"]] += ops.sq_sum(
@@ -3091,7 +3115,8 @@ class _AttentionOverride:
                 del asag_result
             if token_diag is not None:
                 token_diag[semantic.TOKEN_DIAG["total_sq"]] += ops.sq_sum(result - _heads_last(native_base))
-            out[:, p + s:p + e] = result.to(out.dtype)
+            with profile_range(owner.stage_role, q.device, "image_output_write"):
+                out[:, p + s:p + e] = result.to(out.dtype)
             del base, correction, result, native_base, components, token_term, text_s, lse_s, chunk_parts, shift
             del text_nat, lse_nat
         return out

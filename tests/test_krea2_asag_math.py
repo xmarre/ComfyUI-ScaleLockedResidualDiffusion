@@ -361,3 +361,41 @@ def test_configuration_validation_and_identity():
     legacy = nag.NAGSettings(scale=2.0, tau=3.0, alpha=0.25)
     assert legacy.describe() == ("scale(phi)=2 (positive coefficient 3) tau=3 alpha=0.25 stage_scope=all "
                                  "sigma_window=[0, 1]")
+
+
+def test_nvtx_ranges_are_opt_in_stage_scoped_and_exception_safe(monkeypatch):
+    from contextlib import contextmanager
+
+    events = []
+
+    @contextmanager
+    def fake_range(label):
+        events.append(("enter", label))
+        try:
+            yield
+        finally:
+            events.append(("exit", label))
+
+    monkeypatch.setattr(torch.cuda.nvtx, "range", fake_range)
+    cuda = torch.device("cuda")
+    monkeypatch.setattr(nag, "_NVTX_STAGE", "")
+    with nag.profile_range("final", cuda, "test"):
+        pass
+    monkeypatch.setattr(nag, "_NVTX_STAGE", "final")
+    with nag.profile_range("planner", cuda, "test"):
+        pass
+    with nag.profile_range("final", torch.device("cpu"), "test"):
+        pass
+    assert events == []
+    with pytest.raises(RuntimeError, match="intentional"):
+        with nag.profile_range("final", cuda, "outer"):
+            with nag.profile_range("final", cuda, "inner"):
+                raise RuntimeError("intentional")
+    assert events == [
+        ("enter", "SLRD/final/outer"), ("enter", "SLRD/final/inner"),
+        ("exit", "SLRD/final/inner"), ("exit", "SLRD/final/outer"),
+    ]
+    monkeypatch.setattr(nag, "_NVTX_STAGE", "all")
+    with nag.profile_range("planner", cuda, "test"):
+        pass
+    assert events[-2:] == [("enter", "SLRD/planner/test"), ("exit", "SLRD/planner/test")]
