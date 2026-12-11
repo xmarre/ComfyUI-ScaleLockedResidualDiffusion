@@ -299,6 +299,8 @@ class ASAGConfig:
     token_guidance: Optional[object] = field(default=None, repr=False)
     # Matched counterfactual references: ((input name, positive fingerprints it was derived from), ...).
     matched_sources: tuple = field(default=(), repr=False)
+    # Execution policy only; never changes the mathematical operator.
+    fusion_policy: str = "inherit"
 
     def __post_init__(self):
         set_ = lambda n, v: object.__setattr__(self, n, v)  # noqa: E731
@@ -308,6 +310,8 @@ class ASAGConfig:
             raise ASAGUnsupported(f"normalization must be one of {', '.join(ops.NORMALIZATIONS)}")
         if self.execution not in EXECUTIONS:
             raise ASAGUnsupported(f"execution must be one of {', '.join(EXECUTIONS)}")
+        if self.fusion_policy not in ops.FUSION_POLICIES:
+            raise ASAGUnsupported(f"fusion_policy must be one of {', '.join(ops.FUSION_POLICIES)}")
         if self.sigma_schedule not in ops.SIGMA_SCHEDULES:
             raise ASAGUnsupported(f"sigma_schedule must be one of {', '.join(ops.SIGMA_SCHEDULES)}")
         if self.preset not in PRESETS:
@@ -644,6 +648,7 @@ class ASAGConfig:
             alpha=self.nag_alpha, project=self.projection_enabled,
             orthogonal=self.orthogonal_retention, parallel=self.parallel_retention,
             expansive=self.expansive_retention, contractive=self.contractive_retention,
+            fusion_policy=self.fusion_policy,
         )
 
     def plan(self, blocks: int, stage: str) -> "OperatorPlan":
@@ -799,6 +804,8 @@ class ASAGConfig:
                          f"text_residual_blocks={self.text_residual_blocks}")
         parts.append(f"sigma_schedule={self.sigma_schedule} blocks={self.block_selection} "
                      f"refinement_strength_scale={self.refinement_strength_scale:g} execution={self.execution}")
+        parts.append(f"fusion_policy={self.fusion_policy} "
+                     f"fusion_requested={ops.resolve_fusion_policy(self.fusion_policy)}")
         if self.anchored_fast_path != "off":
             parts.append(f"anchored_fast_path={self.anchored_fast_path}")
         if self.compensates:
