@@ -405,7 +405,7 @@ def checks(torch, model, package, package_name):
         "text_sha256": hashlib.sha256(punct_text.encode()).hexdigest(), "text_length": len(punct_text),
         "expansions": [{"id": 0, "parent": None, "token": "__scene__", "start": 0,
                         "end": len(sentence), "text": sentence}], "untraceable": []})
-    punct_cond, _, punct_report = encode.encode(clip, punct_text, "scene: __scene__\\nlight: morning light",
+    punct_cond, _, punct_report = encode.encode(clip, punct_text, "scene: __scene__\nlight: morning light",
                                                  True, True, "all", "none", "", wildcard_provenance=punct_record)
     punct_meta = sem.metadata_of(punct_cond)
     scene = punct_meta.group("scene")
