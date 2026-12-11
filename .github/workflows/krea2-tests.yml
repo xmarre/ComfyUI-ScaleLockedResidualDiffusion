@@ -28,6 +28,7 @@ on:
       - "krea2_spark_attention.py"
       - "tests/test_krea2_spark_attention.py"
       - "tools/benchmark_spark_asag.py"
+      - "tools/summarize_krea2_trace.py"
       - "tests/test_krea2_nag_math.py"
       - "tests/smoke_krea2_nag.py"
       - "krea2_asag.py"
@@ -58,7 +59,6 @@ on:
       - "tests/test_krea2_wildcard_targets.py"
       - "tests/integration_krea2_wildcard_execution.py"
       - "tests/smoke_benchmark_cache.py"
-      - "tools/benchmark_spark_asag.py"
       - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
       - "tests/companion_krea2_semantic_modeexplorer.py"
@@ -97,6 +97,7 @@ on:
       - "krea2_spark_attention.py"
       - "tests/test_krea2_spark_attention.py"
       - "tools/benchmark_spark_asag.py"
+      - "tools/summarize_krea2_trace.py"
       - "tests/test_krea2_nag_math.py"
       - "tests/smoke_krea2_nag.py"
       - "krea2_asag.py"
@@ -127,7 +128,6 @@ on:
       - "tests/test_krea2_wildcard_targets.py"
       - "tests/integration_krea2_wildcard_execution.py"
       - "tests/smoke_benchmark_cache.py"
-      - "tools/benchmark_spark_asag.py"
       - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
       - "tests/companion_krea2_semantic_modeexplorer.py"
@@ -203,7 +203,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: xmarre/ComfyUI-Spectrum-Krea2
-          ref: b977af8898e63ded24abffff2a73cbe4bc9a11d2
+          ref: 2f4e23cfa60f1d01431824302bcd6787c5f0c1fa
           path: _spectrum_nag
       - name: Check out ModeExplorer with ReDiverse (companion integration)
         uses: actions/checkout@v4

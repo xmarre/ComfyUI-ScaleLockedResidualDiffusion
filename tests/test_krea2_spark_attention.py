@@ -212,3 +212,138 @@ def test_operator_benchmark_uses_selective_values_and_bounded_production_correct
     bounded = benchmark.operator(image, text, ref, [group + (1.38629436112,)], strength=100)
     assert (bounded["delivered"].norm(dim=-1) <=
             (bounded["output"] - bounded["delivered"]).norm(dim=-1) + 1e-6).all()
+
+
+def test_benchmark_replay_counts_original_keys_and_partial_tiles():
+    import torch
+
+    spec = importlib.util.spec_from_file_location("spark_route_benchmark",
+        Path(__file__).resolve().parents[1] / "tools" / "benchmark_spark_asag.py")
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+    order = torch.arange(65).flip(0).view(1, 1, 65)
+    # First query block retains both tiles, last query block only the
+    # one-row partial tile. The dead list suffix contains garbage.
+    ids = torch.tensor([1, 0, 1, -32768], dtype=torch.int16)
+    counts = torch.tensor([2, 1], dtype=torch.int32)
+    ws = torch.cat((ids.view(torch.uint8), counts.view(torch.uint8)))
+    plan = dict(NQ=2, NTB=2, idx=0, cnt=8)
+    for row, exact in ((0, 1), (64, 65)):
+        result = bench.route_summary(ws, plan, order, torch.tensor([row]))
+        assert result["exact_key_fraction"]["mean"] == pytest.approx(exact / 65)
+        assert result["tail_keys"]["mean"] == 65 - exact
+    ws.view(torch.int16)[0] = 0
+    with pytest.raises(RuntimeError, match="duplicate"):
+        bench.route_summary(ws, plan, order, torch.tensor([64]))
+
+
+def test_fixture_preserves_joint_layout_and_never_overwrites(monkeypatch, tmp_path):
+    import math
+    from types import SimpleNamespace
+    import torch
+
+    spec = importlib.util.spec_from_file_location("fixture_nag",
+        Path(__file__).resolve().parents[1] / "krea2_nag.py")
+    nag = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, nag)
+    spec.loader.exec_module(nag)
+    call = SimpleNamespace(owner=SimpleNamespace(stage_role="intermediate"),
+                           streams=(("global", 70, 7),), positive_tokens=5, image_tokens=65)
+    path = tmp_path / "capture.pt"
+    monkeypatch.setattr(nag, "_CAPTURE", "intermediate:2:" + str(path))
+    q = torch.randn(1, 77, 4, 16).transpose(1, 2)
+    k, v = (torch.randn(1, 4, 77, 16) for _ in range(2))
+    args = (q, k, v, [(torch.tensor([2, 3]), math.log(2.), ())], None, math.log(.35), 1.)
+    nag._capture_partition(call, 1, *args)
+    assert not path.exists()
+    nag._capture_partition(call, 2, *args)
+    original = path.read_bytes()
+    data = torch.load(path, weights_only=True)
+    for name, x in zip(("q", "k", "v"), (q, k, v)):
+        assert data[name].stride() == x.stride()
+        assert torch.equal(torch.cat((data["text_"+name], data[name], data["ref_"+name]), 2), x)
+    assert data["groups"] == [([2, 3], 2.)]
+    assert data["scale"] == .25 and data["text_gain"] == pytest.approx(.35)
+    q.zero_()
+    nag._capture_partition(call, 2, *args)
+    assert original == path.read_bytes()
+
+
+def test_matched_benchmark_arms_and_reference_metrics(monkeypatch):
+    """CPU stand-ins for CUDA timing, grouped/dense kernels and fused writer."""
+    import json
+    from types import SimpleNamespace
+    import torch
+
+    spec = importlib.util.spec_from_file_location("spark_matched_benchmark",
+        Path(__file__).resolve().parents[1] / "tools" / "benchmark_spark_asag.py")
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+    args = SimpleNamespace(positive_tokens=5, reference_tokens=4, heads=4, width=16,
+                           dtype="float32", seed=1, keep=.05, repeats=1, query_samples=3,
+                           compare_reference=True, compare_fusion=False, fixture=None,
+                           strength=1., text_gain=.35, groups="[[[0,2],2]]", routes=False)
+    device = torch.device("cpu")
+    fixture = bench.synthetic(65, args, device)
+    seen = []
+    counts = dict(version=1, batched=0, fallback=0, requested="batched")
+
+    def partition(q, k, v, scale):
+        seen.append((q.data_ptr(), k.data_ptr(), v.data_ptr()))
+        return bench.ops.attention_lse_math(q, k, v, scale)
+
+    def sparse(q, k, v, topk_ratio, scale):
+        assert topk_ratio == .05
+        counts["batched"] += 1
+        out, log = partition(*(x.transpose(1, 2) for x in (q, k, v)), scale)
+        return out.transpose(1, 2), log
+
+    def write(image, li, lr, text, lt, _, parts, out, *rest):
+        out.copy_(bench.operator((image, li), (text, lt), (text, lr), parts)["output"])
+        return True
+
+    monkeypatch.setitem(sys.modules, "comfy_kitchen", SimpleNamespace(
+        spark_attention_with_lse=sparse, spark_basis_stats=counts.copy))
+    monkeypatch.setitem(sys.modules, "krea2_asag_triton", SimpleNamespace(try_span=write))
+    monkeypatch.setattr(bench, "measure", lambda fn, *a: (fn(), {"wall_ms_median": 1.}))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a: "test")
+    monkeypatch.setattr(bench.ops, "lse_kernel", lambda *a: (
+        bench.ops.LSEKernel("math", bench.ops.attention_lse_math), ()))
+    monkeypatch.setattr(bench.ops, "int8_lse_kernel", lambda *a, **kw: (
+        bench.ops.LSEKernel("dense", partition), ()))
+    monkeypatch.setattr(bench.ops, "lse_only_kernel", lambda *a, **kw: (
+        bench.ops.LSEOnlyKernel("only", bench.ops.reference_lse_math), ()))
+    metrics = bench.run(fixture, args, device)
+    json.dumps(metrics, allow_nan=False)
+    assert len(seen) == 3 and len(set(seen)) == 1
+    assert metrics["spark"]["basis"]["batched"] == 1
+    assert metrics["spark_vs_dense"]["competition_abs_error"]["max"] == 0.
+    assert metrics["reference"]["guided_relative_rms"] < 1e-5
+
+
+def test_trace_associates_delayed_kernels_by_process_and_launch():
+    import sqlite3
+
+    spec = importlib.util.spec_from_file_location("krea_trace",
+        Path(__file__).resolve().parents[1] / "tools" / "summarize_krea2_trace.py")
+    trace = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trace)
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+        CREATE TABLE StringIds(id,value);
+        INSERT INTO StringIds VALUES(1,'cudaLaunchKernel'),(2,'_write'),(3,'cudaStreamSynchronize');
+        CREATE TABLE NVTX_EVENTS(start,end,globalTid,text,textId);
+        INSERT INTO NVTX_EVENTS VALUES(10,30,16777217,'SLRD/final/model_prediction',NULL),
+           (12,20,16777217,'SLRD/final/fused_asag',NULL);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start,correlationId,nameId,globalTid);
+        INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES(13,4,1,16777217),(25,5,3,16777217);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(globalPid,correlationId,deviceId,shortName,demangledName,
+           gridX,gridY,gridZ,blockX,blockY,blockZ,registersPerThread,start,end);
+        INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(16777216,4,0,2,2,1,1,1,256,1,1,88,60,1060),
+            (33554432,4,0,2,2,1,1,1,256,1,1,88,60,1060);
+        """)
+        data = trace.summarize(db)
+    kernel, = data["kernels"]
+    assert kernel["scope"] == "SLRD/final/fused_asag"
+    assert kernel["launches"] == 1 and kernel["kernel_ms"] == .001
+    assert data["ranges"][0]["sync_apis"] == 1

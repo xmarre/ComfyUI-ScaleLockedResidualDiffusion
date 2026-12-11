@@ -2169,6 +2169,41 @@ def _spark_stream_capturing(device):
         return torch.cuda.is_current_stream_capturing()
 
 
+# Explicit local diagnostic only. A capture blocks the caller and stores
+# prompt-derived tensors, so never enable this for latency measurements.
+_CAPTURE = os.getenv("SLRD_SPARK_FIXTURE", "")
+
+
+def _capture_partition(call, block, q, k, v, parts, scale, log_gain, strength):
+    role, _, rest = _CAPTURE.partition(":")
+    index, _, path = rest.partition(":")
+    if (role != call.owner.stage_role or index != str(block) or not path or not parts
+            or len(call.streams) != 1 or call.streams[0][0] != "global"
+            or _spark_stream_capturing(q.device)):
+        return
+    p, i = call.positive_tokens, call.image_tokens
+    _, start, n = call.streams[0]
+    try:
+        # Exclusive creation elects a single writer, also across processes.
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    with os.fdopen(fd, "wb") as stream:
+        data = {"groups": [(rows.tolist(), math.exp(g)) for rows, g, _ in parts],
+                "strength": float(strength), "text_gain": math.exp(log_gain),
+                "scale": float(scale) if scale is not None else q.shape[-1] ** -0.5,
+                "stage": role, "block": int(block)}
+        for name, x in zip(("q", "k", "v"), (q, k, v)):
+            # One CPU copy per joint tensor. Save views sharing the original
+            # pitches, including gaps between positive and reference tokens.
+            joint = x.detach().cpu()
+            data["text_" + name] = joint[:, :, :p]
+            data[name] = joint[:, :, p:p+i]
+            data["ref_" + name] = joint[:, :, start:start+n]
+        torch.save(data, stream)
+    _LOGGER.info("Captured Krea 2 %s block %d attention fixture", role, block)
+
+
 def _spark_tensor_reason(q, k, v):
     if (q.shape != k.shape or q.shape != v.shape or q.device != k.device or q.device != v.device
             or q.dtype not in (torch.float16, torch.bfloat16) or q.dtype != k.dtype or q.dtype != v.dtype):
@@ -2966,6 +3001,10 @@ class _AttentionOverride:
                           "projection_identity=%s policy=%s execution_partitions=%d "
                           "orthogonal=%r parallel=%r expansive=%r contractive=%r",
                           owner.stage_role, *key, spec.orthogonal, spec.parallel, spec.expansive, spec.contractive)
+        if (_CAPTURE and fusion is not None and not stable and policy == "preserve_text_mass"
+                and spec.normalization == "correction_l2" and spec.limit == 1.
+                and plan.operator("global") is not None and plan.operator("global").competition == 1.):
+            _capture_partition(call, block, q, k, v, token_parts, scale, log_gain, global_coef)
         s = 0
         while s < i:
             e = min(i, s + step)

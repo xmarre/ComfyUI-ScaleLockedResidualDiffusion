@@ -706,7 +706,7 @@ class Krea2TurboFlowAlignedRegenerate:
                     "tooltip": "Off (default): per-stage timing in the log uses the host clock only, without "
                                "device synchronization; queued GPU work may finish after the reported time. "
                                "On: synchronize the CUDA device at every stage timing mark and report each "
-                               "stage's CUDA peak allocation (resets the process-wide CUDA peak statistics). "
+                               "stage's peak allocated and reserved GiB (resets process-wide CUDA peak statistics). "
                                "Profiling adds synchronization points; use it only for measurements."}),
                 "restart_noise": (["coupled", "independent"], {"default": "coupled",
                     "tooltip": "Forward noise of completed-latent restart stages (every trajectory stage after the "
