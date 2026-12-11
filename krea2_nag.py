@@ -2963,8 +2963,9 @@ class _AttentionOverride:
                           "Krea 2 ASAG full fusion (%s): operator ineligible "
                           "shared_refs=%d references=%d token_residual=%s diagnostics=%s "
                           "token_diagnostics=%s measurement=%s independent=%s "
-                          "projection_identity=%s policy=%s execution_partitions=%d",
-                          owner.stage_role, *key)
+                          "projection_identity=%s policy=%s execution_partitions=%d "
+                          "orthogonal=%r parallel=%r expansive=%r contractive=%r",
+                          owner.stage_role, *key, spec.orthogonal, spec.parallel, spec.expansive, spec.contractive)
         s = 0
         while s < i:
             e = min(i, s + step)

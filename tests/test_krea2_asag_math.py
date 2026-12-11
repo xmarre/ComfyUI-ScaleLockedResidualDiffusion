@@ -399,3 +399,11 @@ def test_nvtx_ranges_are_opt_in_stage_scoped_and_exception_safe(monkeypatch):
     with nag.profile_range("planner", cuda, "test"):
         pass
     assert events[-2:] == [("enter", "SLRD/planner/test"), ("exit", "SLRD/planner/test")]
+
+
+def test_projection_description_preserves_dispatch_precision():
+    value = math.nextafter(1., 0.)
+    config = asag.ASAGConfig(projection_enabled=True, expansive_retention=value)
+    assert f"expansive={value!r}" in config.describe()
+    assert not config.correction_spec.projection_identity
+    assert asag.ASAGConfig(projection_enabled=True).correction_spec.projection_identity

@@ -57,6 +57,8 @@ on:
       - "tests/test_krea2_extended_guidance.py"
       - "tests/test_krea2_wildcard_targets.py"
       - "tests/integration_krea2_wildcard_execution.py"
+      - "tests/smoke_benchmark_cache.py"
+      - "tools/benchmark_spark_asag.py"
       - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
       - "tests/companion_krea2_semantic_modeexplorer.py"
@@ -124,6 +126,8 @@ on:
       - "tests/test_krea2_extended_guidance.py"
       - "tests/test_krea2_wildcard_targets.py"
       - "tests/integration_krea2_wildcard_execution.py"
+      - "tests/smoke_benchmark_cache.py"
+      - "tools/benchmark_spark_asag.py"
       - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
       - "tests/companion_krea2_semantic_modeexplorer.py"
@@ -223,6 +227,8 @@ jobs:
         run: |
           python -m pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e '_spectrum/.[test]' torchsde==0.2.6 scipy safetensors Pillow tqdm psutil pyyaml sentencepiece transformers==5.22.1 requests comfy-kitchen==0.2.40 comfy-aimdo==0.6.0 av==19.0.2
+      - name: Verify same-seed sampler cache keys and JSON prompt replay
+        run: python tests/smoke_benchmark_cache.py --comfy-root _comfy
       - name: Exercise native Krea 2 samplers and Spectrum integration
         run: python tests/smoke_krea2_native.py --comfy-root _comfy --spectrum-root _spectrum --kj-root _kj
       - name: Exercise Krea 2 NAG against the native transformer and sampler
