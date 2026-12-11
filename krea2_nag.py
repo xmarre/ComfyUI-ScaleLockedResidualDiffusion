@@ -2955,6 +2955,7 @@ class _AttentionOverride:
         # Delivered global/concept attribution: both contrasts present, diagnostics on.
         attribute = diag is not None and {r[0] for r in references} == {"global", "concept"}
         spec = owner._spec
+        token_bound_spec = None
         plan = owner.plan
         record = call.measurement
         # correction_budget=independent: the global and concept terms are bounded separately.
@@ -2999,7 +3000,7 @@ class _AttentionOverride:
         # Reuse the exact attention span (including budget rounding) as
         # the fused unit. No attention call is repeated on a dispatch miss.
         fusion = None
-        if ops.FUSION == "full":
+        if spec.effective_fusion == "full":
             if (shared_refs == len(references) == 1 and not token_residual
                     and diag is None and token_diag is None and record is None and not independent
                     and spec.projection_identity and policy in ("coupled", "preserve_text_mass")
@@ -3238,7 +3239,9 @@ class _AttentionOverride:
                     ops.sq_sum(result - base)
             if token_term is not None:
                 asag_result = result.clone() if token_diag is not None else None
-                result = ops.apply_correction(result, token_term, token.correction_spec, token_bound)
+                if token_bound_spec is None:
+                    token_bound_spec = replace(token.correction_spec, fusion_policy=spec.fusion_policy)
+                result = ops.apply_correction(result, token_term, token_bound_spec, token_bound)
                 if token_diag is not None:
                     token_diag[semantic.TOKEN_DIAG["realized_sq"]] += ops.sq_sum(result - asag_result)
                 del asag_result
@@ -3554,6 +3557,7 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
     slots = [] if token is None else [{"sigma_start": sc.sigma_start, "sigma_end": sc.sigma_end,
                                         "schedule": sc.schedule} for sc in token.slot_schedules]
     pass_info = dict(s.provenance)
+    fusion_policy = getattr(getattr(owner, "_spec", None), "fusion_policy", "inherit")
     return {
         "stage_role": owner.stage_role, "plan_stage": owner.stage, "blocks": owner.blocks, "installed": True,
         "asag": owner.asag.describe() if owner.asag is not None else None,
@@ -3580,7 +3584,8 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
                    "spark_partition_calls": s.spark_partition_calls,
                    "spark_batched_solves": s.spark_batched_solves,
                    "spark_basis_fallbacks": s.spark_basis_fallbacks,
-                   "asag_fusion_requested": ops.FUSION,
+                   "asag_fusion_policy": fusion_policy,
+                   "asag_fusion_requested": ops.resolve_fusion_policy(fusion_policy),
                    "spark_partition_fallbacks": dict(s.spark_partition_fallbacks),
                    "spark_runtime_fallbacks": s.spark_partition_runtime_fallbacks,
                    "quantized_partition_calls": s.quantized_partition_calls,
