@@ -1,0 +1,2 @@
+{'dtype': 'torch.float16', 'codes_differ_fraction': 0.009189605712890625, 'max_code_delta': 1.0, 'current_rel_rms_vs_fp64': 0.009489785631210277, 'fused_rel_rms_vs_fp64': 0.00948099167203962, 'quant_step_over_row_rms': 0.032406306752964714, '_noise_check': True}
+{'dtype': 'torch.bfloat16', 'codes_differ_fraction': 0.06287058194478352, 'max_code_delta': 1.0, 'current_rel_rms_vs_fp64': 0.011223429397670414, 'fused_rel_rms_vs_fp64': 0.010739801515292509, 'quant_step_over_row_rms': 0.036923332420143784, '_noise_check': True}
