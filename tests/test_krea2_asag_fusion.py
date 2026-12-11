@@ -118,7 +118,8 @@ def test_reference_selection(monkeypatch):
 
 @pytest.mark.parametrize("stable", [False, True])
 @pytest.mark.parametrize("fail_after_first", [False, True])
-def test_partitioned_runtime_spans(monkeypatch, stable, fail_after_first):
+@pytest.mark.parametrize("explicit_policy", [False, True])
+def test_partitioned_runtime_spans(monkeypatch, stable, fail_after_first, explicit_policy):
     """Real attention partitions, partial spans, unchanged propagation and retry."""
     from contextlib import nullcontext
     from types import SimpleNamespace as NS
@@ -145,7 +146,13 @@ def test_partitioned_runtime_spans(monkeypatch, stable, fail_after_first):
     monkeypatch.setattr(nag.ops, "token_step", lambda _: 2)
 
     def run(flag):
-        monkeypatch.setattr(nag.ops, "FUSION", flag)
+        if explicit_policy:
+            from dataclasses import replace
+            # Opposing startup defaults make accidental global dispatch visible.
+            monkeypatch.setattr(nag.ops, "FUSION", "full" if flag == "off" else "off")
+            owner._spec = replace(owner._spec, fusion_policy="eager" if flag == "off" else "full")
+        else:
+            monkeypatch.setattr(nag.ops, "FUSION", flag)
         owner.stats = nag.NAGStats()
         return override._asag_partitioned(None, q, k, v, h, {}, {}, 0,
             NS(kind="math", rectangular=False), 2., 0., -.6, parts), owner.stats
