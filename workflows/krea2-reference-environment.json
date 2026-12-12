@@ -41,7 +41,9 @@
         "basic",
         "advanced",
         "benchmark"
-      ]
+      ],
+      "release": "v1.4.1",
+      "revision_role": "Audited v1.4.0 runtime source; v1.4.1 adds reference workflows and documentation without changing the runtime."
     },
     {
       "kind": "custom_node",
