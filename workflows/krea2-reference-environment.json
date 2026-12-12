@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "kind": "krea2-reference-environment",
+  "description": "Declarative installation manifest; apply through ComfyUI Patcher. Not a Patcher import file.",
+  "patcher": {
+    "repository": "https://github.com/xmarre/ComfyUI-Patcher",
+    "audited_revision": "3557053c6d2db27e6d601f74721cb2f9ae71ae54"
+  },
+  "repositories": [
+    {
+      "kind": "core",
+      "repository": "https://github.com/Comfy-Org/ComfyUI",
+      "base": "5be6a557ff5171ae6a289b4e00c1794ee0c532c3",
+      "overlays": [
+        {
+          "url": "https://github.com/Comfy-Org/ComfyUI/pull/18371",
+          "head": "5350a79cc8dfdbd263eac6d8f5d617e94c762c6c"
+        }
+      ]
+    },
+    {
+      "kind": "kitchen",
+      "repository": "https://github.com/Comfy-Org/comfy-kitchen",
+      "base": "e259c3de3850a7997e04a3dd3bb91798de06dbfe",
+      "overlays": [
+        {
+          "url": "https://github.com/Comfy-Org/comfy-kitchen/pull/408",
+          "head": "379cd1574340cb8a5325d5e16a11ed435b94a5cf"
+        },
+        {
+          "url": "https://github.com/Comfy-Org/comfy-kitchen/pull/410",
+          "head": "abaff2808f46740cb6bb9ce2b0eedc9f13b23119"
+        }
+      ]
+    },
+    {
+      "kind": "custom_node",
+      "repository": "https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion",
+      "revision": "63dec5cf637f563f8bf79a28d1e7c6d3d1bdb77b",
+      "required_for": [
+        "basic",
+        "advanced",
+        "benchmark"
+      ],
+      "release": "v1.4.1",
+      "revision_role": "Audited v1.4.0 runtime source; v1.4.1 adds reference workflows and documentation without changing the runtime."
+    },
+    {
+      "kind": "custom_node",
+      "repository": "https://github.com/xmarre/ComfyUI-Spectrum-Krea2",
+      "revision": "cc66c10d786615c7641950a422dbf6da7d93b892",
+      "required_for": [
+        "advanced"
+      ]
+    },
+    {
+      "kind": "custom_node",
+      "repository": "https://github.com/xmarre/ComfyUI-ModeExplorer",
+      "revision": "26291aeb57765ff181ccca5aa02ff17f3fed5161",
+      "required_for": [
+        "advanced"
+      ]
+    }
+  ],
+  "models": [
+    {
+      "path": "diffusion_models/krea2_turbo_int8_convrot.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_int8_convrot.safetensors"
+    },
+    {
+      "path": "text_encoders/qwen3vl_4b_bf16.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/text_encoders/qwen3vl_4b_bf16.safetensors"
+    },
+    {
+      "path": "vae/qwen_image_vae.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/vae/qwen_image_vae.safetensors"
+    }
+  ],
+  "launch_environment": {
+    "CK_SPARK_EIGH": "batched",
+    "SLRD_ASAG_FUSION": "full",
+    "COMFY_KREA2_SHARED_INT8": "1",
+    "COMFY_KREA2_GATED_INT8": "0"
+  },
+  "benchmark_environment": {
+    "os": "Linux/WSL2",
+    "torch": "2.10.0+cu130",
+    "cuda": "13.0",
+    "gpu": "RTX PRO 6000 Blackwell 96 GB"
+  },
+  "notes": [
+    "Basic does not require the optimization overlays if the installed core supports native Krea 2 and the selected checkpoint.",
+    "Advanced and benchmark require a compatible CUDA Kitchen build, Spark and the INT8 attention selector.",
+    "The recorded heads are the intended revisions; Patcher PR overlays resolve current PR heads. Check actual resolved revisions before comparing timings."
+  ]
+}

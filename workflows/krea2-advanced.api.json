@@ -1,0 +1,371 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "krea2_turbo_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_4b_bf16.safetensors",
+      "type": "krea2",
+      "device": "default"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen_image_vae.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "ModelComputeDtype",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "dtype": "fp16"
+    }
+  },
+  "5": {
+    "class_type": "ModelAttentionBackend",
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "attention": "comfy kitchen attention"
+    }
+  },
+  "6": {
+    "class_type": "ModeExplorerKrea2",
+    "inputs": {
+      "enabled": false,
+      "feature": "feature_cosine",
+      "initialization": false,
+      "strength": 0.03,
+      "fidelity": 0.7,
+      "min_sigma": 0.82,
+      "adaptive": false,
+      "similarity": 0.7,
+      "operation": "auto",
+      "reference_budget": 2,
+      "diagnostics": false,
+      "full_spectrum": false,
+      "feature_block": 1,
+      "feature_grid": "4",
+      "cosine_temperature": 0.5,
+      "volume_bandwidth": 0.55,
+      "volume_median": false,
+      "reference_source": "bank",
+      "reference_bank_size": 8,
+      "reference_trajectories": 1,
+      "reference_selection": "all",
+      "reference_continuation": "first_estimate",
+      "feature_update": "bounded",
+      "sham": false,
+      "initialization_trials": 3,
+      "feature_direction": "repel",
+      "direction_trial": 0,
+      "trajectory_label": "",
+      "trajectory_roi": "",
+      "feature_application": "all",
+      "ablation_route": "",
+      "mode": "Original",
+      "model": [
+        "5",
+        0
+      ]
+    }
+  },
+  "7": {
+    "class_type": "SpectrumApplyKrea2",
+    "inputs": {
+      "enabled": false,
+      "preset": "turbo",
+      "degree": 1,
+      "ridge": 0.01,
+      "warmup": 2,
+      "tail": 1,
+      "window": 1,
+      "growth": 0,
+      "max_history": 8,
+      "storage": "vram",
+      "budget_mb": 4096,
+      "debug": false,
+      "bootstrap": false,
+      "extrapolation_guard_enabled": true,
+      "max_extrapolation_span_ratio": 0.5,
+      "sa_pece_forecast_policy": "off",
+      "extrapolation_guard_scope": "all",
+      "model": [
+        "6",
+        0
+      ]
+    }
+  },
+  "8": {
+    "class_type": "BlockSparseAttention",
+    "inputs": {
+      "model": [
+        "7",
+        0
+      ],
+      "selection": "spark-attn",
+      "selection.keep_percent": 20,
+      "start_percent": 0,
+      "end_percent": 1,
+      "dense_blocks": "",
+      "min_tokens": 12288,
+      "extra_tokens": 0,
+      "sink_conditioning": "exact_kv_and_rows",
+      "verbose": true
+    }
+  },
+  "9": {
+    "class_type": "Krea2SemanticTextEncode",
+    "inputs": {
+      "text": "A photograph of a brass microscope on a wooden desk beside a window, soft afternoon light, a blue ceramic cup, engraved metal, fine wood grain, natural color reproduction.",
+      "targets": "subject: brass microscope\nsetting: wooden desk\nlighting: soft afternoon light\nmaterial: engraved metal\ntexture: fine wood grain\ncolor: natural color reproduction",
+      "case_sensitive": true,
+      "whole_word": true,
+      "occurrences": "all",
+      "counterfactual": "none",
+      "replacement": "",
+      "counterfactual_groups": "",
+      "inline_weights": false,
+      "clip": [
+        "2",
+        0
+      ]
+    }
+  },
+  "10": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": {
+      "conditioning": [
+        "9",
+        0
+      ]
+    }
+  },
+  "11": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": {
+      "width": 1536,
+      "height": 2304,
+      "batch_size": 1
+    }
+  },
+  "12": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "text": "A photograph of a wooden desk beside a window, soft afternoon light, a blue ceramic cup, natural color reproduction."
+    }
+  },
+  "13": {
+    "class_type": "Krea2ASAGSettings",
+    "inputs": {
+      "preset": "advanced",
+      "enabled": true,
+      "strength": 0.5,
+      "reference_mode": "provided_conditioning",
+      "normalization": "correction_l2",
+      "correction_limit": 1,
+      "nag_tau": 2.5,
+      "nag_alpha": 0.25,
+      "text_attention_gain": 1,
+      "execution": "partitioned_spark",
+      "projection_enabled": false,
+      "orthogonal_retention": 1,
+      "parallel_retention": 1,
+      "concept_strength": 0,
+      "text_residual_enabled": false,
+      "text_residual_strength": 0,
+      "text_residual_blocks": "all",
+      "sigma_start": 1,
+      "sigma_end": 0,
+      "sigma_schedule": "constant",
+      "stage_scope": "all",
+      "refinement_strength_scale": 1,
+      "block_selection": "all",
+      "diagnostics": false,
+      "expansive_retention": 1,
+      "contractive_retention": 1,
+      "content_strength": 0,
+      "competition_strength": 1,
+      "competition_basis": "continuous",
+      "concept_decomposition": "inherit",
+      "concept_competition_basis": "symmetric",
+      "concept_content_strength": 1,
+      "concept_competition_strength": 1,
+      "competition_anchor": 1,
+      "concept_competition_anchor": 0.75,
+      "anchored_fast_path": "off",
+      "resolution_compensation": 0,
+      "resolution_reference": "planner",
+      "resolution_reference_tokens": 4096,
+      "resolution_diagnostics": false,
+      "resolution_diagnostics_path": "",
+      "correction_budget": "shared",
+      "fusion_policy": "inherit",
+      "reference_conditioning": [
+        "12",
+        0
+      ]
+    }
+  },
+  "14": {
+    "class_type": "Krea2TokenGuidance",
+    "inputs": {
+      "enabled": true,
+      "mode": "selective_log_odds",
+      "gain": 1.5,
+      "group_gains": "",
+      "groups": "",
+      "sigma_start": 1,
+      "sigma_end": 0,
+      "schedule": "constant",
+      "stage_scope": "all",
+      "blocks": "all",
+      "normalization": "correction_l2",
+      "correction_limit": 1,
+      "budget": "independent",
+      "mass_basis": "adjusted",
+      "diagnostics": false,
+      "execution": "partitioned_spark",
+      "projection": false,
+      "orthogonal_retention": 1,
+      "parallel_retention": 1,
+      "expansive_retention": 1,
+      "contractive_retention": 1,
+      "partition_chunk_mb": 256,
+      "group_overrides": "subject: stage=planner_only\nsetting: stage=planner_only\nlighting: stage=planner_only\nmaterial: stage=refinement_only\ntexture: stage=refinement_only\ncolor: stage=refinement_only",
+      "mass_policy": "preserve_text_mass",
+      "consolidation": "exact_equal_gain",
+      "provenance": "off",
+      "strength": 0,
+      "group_strengths": "",
+      "selective_route": "auto",
+      "residual_parameterization": "gain",
+      "residual_coefficient": 0,
+      "group_coefficients": "",
+      "semantic_conditioning": [
+        "9",
+        0
+      ],
+      "asag": [
+        "13",
+        0
+      ]
+    }
+  },
+  "15": {
+    "class_type": "Krea2TurboFlowAlignedRegenerate",
+    "inputs": {
+      "seed": 42,
+      "planner_megapixels": 0.75,
+      "coarse_lock_strength": 0,
+      "mid_lock_strength": 0,
+      "steps": 8,
+      "composition_lock_sigma": 0.6,
+      "max_stage_upscale": 4,
+      "stage_megapixels": "",
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "er_sde_solver_type": "ER-SDE",
+      "er_sde_max_stage": 3,
+      "er_sde_eta": 1,
+      "er_sde_s_noise": 1,
+      "sa_eta": 1,
+      "sa_sde_start_percent": 0.2,
+      "sa_sde_end_percent": 0.35,
+      "sa_s_noise": 1,
+      "sa_predictor_order": 3,
+      "sa_corrector_order": 4,
+      "sa_simple_order_2": false,
+      "sa_spectrum_forecasts": true,
+      "sa_planner_spectrum_forecasts": false,
+      "regeneration_mode": "trajectory_auto_native",
+      "img2img_start_sigma": 0.65,
+      "handoff_diagnostics": "off",
+      "planner_fidelity_strength": 0,
+      "planner_detail_strength": 0.2,
+      "latent_upscale_method": "sesqui_wan21",
+      "progressive_transition_sigmas": "",
+      "spectral_tolerance": 0.01,
+      "stage_planning": "auto_two_passes",
+      "highres_min_step_fraction": 0.25,
+      "patch_lattice_correction": "off",
+      "nag_enabled": false,
+      "nag_scale": 3,
+      "nag_tau": 2.5,
+      "nag_alpha": 0.25,
+      "nag_stage_scope": "all",
+      "nag_sigma_start": 1,
+      "nag_sigma_end": 0,
+      "highres_sampler_name": "same_as_planner",
+      "final_sampler_name": "same_as_highres",
+      "restart_stage_steps": 2,
+      "stage_profiling": false,
+      "restart_noise": "coupled",
+      "img2img_step_increment": 0,
+      "first_stage_source": "completed_planner_coupled_noise",
+      "first_stage_blend": 1,
+      "first_stage_steps": 4,
+      "first_stage_upscale": "configured",
+      "first_stage_start_sigma": 0,
+      "model": [
+        "8",
+        0
+      ],
+      "positive": [
+        "9",
+        0
+      ],
+      "negative": [
+        "10",
+        0
+      ],
+      "latent_image": [
+        "11",
+        0
+      ],
+      "asag": [
+        "14",
+        0
+      ]
+    }
+  },
+  "16": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "15",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    }
+  },
+  "17": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "16",
+        0
+      ],
+      "filename_prefix": "ScaleLocked/krea2_advanced"
+    }
+  }
+}

@@ -2,6 +2,11 @@
 
 A ComfyUI custom node pack implementing a practical MVP of Scale-Locked Residual Diffusion for the specific failure mode where a model behaves well around its native / comfortable resolution (for example ~1 MP) but drifts badly in composition, anatomy, or identity at much higher resolutions.
 
+## Krea 2 reference workflows
+
+[Public reference workflows and ComfyUI Patcher setup](workflows/README.md) include Basic, Advanced and a high-resolution benchmark configuration, with paired UI/API JSON files and a pinned environment manifest.
+
+
 ## What it does
 
 Instead of letting the high-resolution branch freely re-plan the image, the nodes:

@@ -1,0 +1,507 @@
+{
+  "Krea2TurboFlowAlignedRegenerate": {
+    "sockets": [
+      [
+        "model",
+        "MODEL"
+      ],
+      [
+        "positive",
+        "CONDITIONING"
+      ],
+      [
+        "negative",
+        "CONDITIONING"
+      ],
+      [
+        "latent_image",
+        "LATENT"
+      ],
+      [
+        "spectral_calibration",
+        "SLRD_SPECTRUM"
+      ],
+      [
+        "asag",
+        "KREA2_ASAG"
+      ]
+    ],
+    "widgets": [
+      "seed",
+      "planner_megapixels",
+      "coarse_lock_strength",
+      "mid_lock_strength",
+      "steps",
+      "composition_lock_sigma",
+      "max_stage_upscale",
+      "stage_megapixels",
+      "cfg",
+      "sampler_name",
+      "scheduler",
+      "er_sde_solver_type",
+      "er_sde_max_stage",
+      "er_sde_eta",
+      "er_sde_s_noise",
+      "sa_eta",
+      "sa_sde_start_percent",
+      "sa_sde_end_percent",
+      "sa_s_noise",
+      "sa_predictor_order",
+      "sa_corrector_order",
+      "sa_simple_order_2",
+      "sa_spectrum_forecasts",
+      "sa_planner_spectrum_forecasts",
+      "regeneration_mode",
+      "img2img_start_sigma",
+      "handoff_diagnostics",
+      "planner_fidelity_strength",
+      "planner_detail_strength",
+      "latent_upscale_method",
+      "progressive_transition_sigmas",
+      "spectral_tolerance",
+      "stage_planning",
+      "highres_min_step_fraction",
+      "patch_lattice_correction",
+      "nag_enabled",
+      "nag_scale",
+      "nag_tau",
+      "nag_alpha",
+      "nag_stage_scope",
+      "nag_sigma_start",
+      "nag_sigma_end",
+      "highres_sampler_name",
+      "final_sampler_name",
+      "restart_stage_steps",
+      "stage_profiling",
+      "restart_noise",
+      "img2img_step_increment",
+      "first_stage_source",
+      "first_stage_blend",
+      "first_stage_steps",
+      "first_stage_upscale",
+      "first_stage_start_sigma"
+    ],
+    "outputs": [
+      [
+        "output",
+        "LATENT"
+      ],
+      [
+        "lowres_planner",
+        "LATENT"
+      ],
+      [
+        "denoised_output",
+        "LATENT"
+      ]
+    ]
+  },
+  "Krea2ASAGSettings": {
+    "sockets": [
+      [
+        "reference_conditioning",
+        "CONDITIONING"
+      ],
+      [
+        "concept_conditioning",
+        "CONDITIONING"
+      ]
+    ],
+    "widgets": [
+      "preset",
+      "enabled",
+      "strength",
+      "reference_mode",
+      "normalization",
+      "correction_limit",
+      "nag_tau",
+      "nag_alpha",
+      "text_attention_gain",
+      "execution",
+      "projection_enabled",
+      "orthogonal_retention",
+      "parallel_retention",
+      "concept_strength",
+      "text_residual_enabled",
+      "text_residual_strength",
+      "text_residual_blocks",
+      "sigma_start",
+      "sigma_end",
+      "sigma_schedule",
+      "stage_scope",
+      "refinement_strength_scale",
+      "block_selection",
+      "diagnostics",
+      "expansive_retention",
+      "contractive_retention",
+      "content_strength",
+      "competition_strength",
+      "competition_basis",
+      "concept_decomposition",
+      "concept_competition_basis",
+      "concept_content_strength",
+      "concept_competition_strength",
+      "competition_anchor",
+      "concept_competition_anchor",
+      "anchored_fast_path",
+      "resolution_compensation",
+      "resolution_reference",
+      "resolution_reference_tokens",
+      "resolution_diagnostics",
+      "resolution_diagnostics_path",
+      "correction_budget",
+      "fusion_policy"
+    ],
+    "outputs": [
+      [
+        "asag",
+        "KREA2_ASAG"
+      ]
+    ]
+  },
+  "Krea2SemanticTextEncode": {
+    "sockets": [
+      [
+        "clip",
+        "CLIP"
+      ],
+      [
+        "wildcard_provenance",
+        "WILDCARD_PROVENANCE"
+      ]
+    ],
+    "widgets": [
+      "text",
+      "targets",
+      "case_sensitive",
+      "whole_word",
+      "occurrences",
+      "counterfactual",
+      "replacement",
+      "counterfactual_groups",
+      "inline_weights"
+    ],
+    "outputs": [
+      [
+        "conditioning",
+        "CONDITIONING"
+      ],
+      [
+        "counterfactual",
+        "CONDITIONING"
+      ],
+      [
+        "targets_json",
+        "STRING"
+      ]
+    ]
+  },
+  "Krea2TokenGuidance": {
+    "sockets": [
+      [
+        "semantic_conditioning",
+        "CONDITIONING"
+      ],
+      [
+        "asag",
+        "KREA2_ASAG"
+      ]
+    ],
+    "widgets": [
+      "enabled",
+      "mode",
+      "gain",
+      "group_gains",
+      "groups",
+      "sigma_start",
+      "sigma_end",
+      "schedule",
+      "stage_scope",
+      "blocks",
+      "normalization",
+      "correction_limit",
+      "budget",
+      "mass_basis",
+      "diagnostics",
+      "execution",
+      "projection",
+      "orthogonal_retention",
+      "parallel_retention",
+      "expansive_retention",
+      "contractive_retention",
+      "partition_chunk_mb",
+      "group_overrides",
+      "mass_policy",
+      "consolidation",
+      "provenance",
+      "strength",
+      "group_strengths",
+      "selective_route",
+      "residual_parameterization",
+      "residual_coefficient",
+      "group_coefficients"
+    ],
+    "outputs": [
+      [
+        "asag",
+        "KREA2_ASAG"
+      ]
+    ]
+  },
+  "ModeExplorerKrea2": {
+    "sockets": [
+      [
+        "model",
+        "MODEL"
+      ]
+    ],
+    "widgets": [
+      "enabled",
+      "feature",
+      "initialization",
+      "strength",
+      "fidelity",
+      "min_sigma",
+      "adaptive",
+      "similarity",
+      "operation",
+      "reference_budget",
+      "diagnostics",
+      "full_spectrum",
+      "feature_block",
+      "feature_grid",
+      "cosine_temperature",
+      "volume_bandwidth",
+      "volume_median",
+      "reference_source",
+      "reference_bank_size",
+      "reference_trajectories",
+      "reference_selection",
+      "reference_continuation",
+      "feature_update",
+      "sham",
+      "initialization_trials",
+      "feature_direction",
+      "direction_trial",
+      "trajectory_label",
+      "trajectory_roi",
+      "feature_application",
+      "ablation_route",
+      "mode"
+    ],
+    "outputs": [
+      [
+        "MODEL",
+        "MODEL"
+      ]
+    ]
+  },
+  "SpectrumApplyKrea2": {
+    "sockets": [
+      [
+        "model",
+        "MODEL"
+      ]
+    ],
+    "widgets": [
+      "enabled",
+      "preset",
+      "degree",
+      "ridge",
+      "warmup",
+      "tail",
+      "window",
+      "growth",
+      "max_history",
+      "storage",
+      "budget_mb",
+      "debug",
+      "bootstrap",
+      "extrapolation_guard_enabled",
+      "max_extrapolation_span_ratio",
+      "sa_pece_forecast_policy",
+      "extrapolation_guard_scope"
+    ],
+    "outputs": [
+      [
+        "MODEL",
+        "MODEL"
+      ]
+    ]
+  },
+  "UNETLoader": {
+    "sockets": [],
+    "widgets": [
+      "unet_name",
+      "weight_dtype"
+    ],
+    "outputs": [
+      [
+        "MODEL",
+        "MODEL"
+      ]
+    ]
+  },
+  "CLIPLoader": {
+    "sockets": [],
+    "widgets": [
+      "clip_name",
+      "type",
+      "device"
+    ],
+    "outputs": [
+      [
+        "CLIP",
+        "CLIP"
+      ]
+    ]
+  },
+  "VAELoader": {
+    "sockets": [],
+    "widgets": [
+      "vae_name"
+    ],
+    "outputs": [
+      [
+        "VAE",
+        "VAE"
+      ]
+    ]
+  },
+  "CLIPTextEncode": {
+    "sockets": [
+      [
+        "clip",
+        "CLIP"
+      ]
+    ],
+    "widgets": [
+      "text"
+    ],
+    "outputs": [
+      [
+        "CONDITIONING",
+        "CONDITIONING"
+      ]
+    ]
+  },
+  "ConditioningZeroOut": {
+    "sockets": [
+      [
+        "conditioning",
+        "CONDITIONING"
+      ]
+    ],
+    "widgets": [],
+    "outputs": [
+      [
+        "CONDITIONING",
+        "CONDITIONING"
+      ]
+    ]
+  },
+  "EmptySD3LatentImage": {
+    "sockets": [],
+    "widgets": [
+      "width",
+      "height",
+      "batch_size"
+    ],
+    "outputs": [
+      [
+        "LATENT",
+        "LATENT"
+      ]
+    ]
+  },
+  "ModelComputeDtype": {
+    "sockets": [
+      [
+        "model",
+        "MODEL"
+      ]
+    ],
+    "widgets": [
+      "dtype"
+    ],
+    "outputs": [
+      [
+        "MODEL",
+        "MODEL"
+      ]
+    ]
+  },
+  "ModelAttentionBackend": {
+    "sockets": [
+      [
+        "model",
+        "MODEL"
+      ]
+    ],
+    "widgets": [
+      "attention"
+    ],
+    "outputs": [
+      [
+        "MODEL",
+        "MODEL"
+      ]
+    ]
+  },
+  "BlockSparseAttention": {
+    "sockets": [
+      [
+        "model",
+        "MODEL"
+      ]
+    ],
+    "widgets": [
+      "selection",
+      "selection.keep_percent",
+      "start_percent",
+      "end_percent",
+      "dense_blocks",
+      "min_tokens",
+      "extra_tokens",
+      "sink_conditioning",
+      "verbose"
+    ],
+    "outputs": [
+      [
+        "MODEL",
+        "MODEL"
+      ]
+    ]
+  },
+  "VAEDecode": {
+    "sockets": [
+      [
+        "samples",
+        "LATENT"
+      ],
+      [
+        "vae",
+        "VAE"
+      ]
+    ],
+    "widgets": [],
+    "outputs": [
+      [
+        "IMAGE",
+        "IMAGE"
+      ]
+    ]
+  },
+  "SaveImage": {
+    "sockets": [
+      [
+        "images",
+        "IMAGE"
+      ]
+    ],
+    "widgets": [
+      "filename_prefix"
+    ],
+    "outputs": []
+  }
+}
