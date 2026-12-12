@@ -139,7 +139,7 @@ def check_planner_is_stock_sampling(*, torch, comfy, runtime, node, base, cases,
             token = reports_context.set(reports) if reports_context is not None else None
             try:
                 calls.clear()
-                with torch.inference_mode(), patch.object(runtime, "KREA2_NATIVE_MAX_AXIS_PX", 20 * 8):
+                with torch.inference_mode():
                     result = node.sample(selected, positive, negative, {"samples": torch.zeros(1, 4, 32, 40)},
                                          seed, .01, 0.0, 0.0, steps=steps, sampler_name=name,
                                          er_sde_solver_type=er_type, regeneration_mode=mode, **layout)
@@ -678,13 +678,11 @@ def main():
     assert measured_scales == [1.25]
     assert learned[0]["samples"].shape[-2:] == (24, 28)
 
-    # trajectory_auto_native. The tiny model's grids are far below the real
-    # 2048 px limit, so the limit itself is scaled down to place the same
-    # planner/stage/output grids on either side of it. Everything else is the
-    # node's real path: stage planning, the ladder, native solvers, Spectrum.
+    # The compatibility trajectory_auto_native mode retains retiming, but
+    # resolution planning and first-pass initialization are geometry-independent.
     native_solvers = ("euler", "dpmpp_2m", "er_sde", "sa_solver", "sa_solver_pece")
 
-    def native_run(selected, solver, count, limit_px=None, mode="trajectory_auto_native", *,
+    def native_run(selected, solver, count, mode="trajectory_auto_native", *,
                    steps=16, restart_source_scale=1., force_two_step=False, **options):
         decisions, forwards = [], []
         real_decide = runtime.choose_refinement_restart
@@ -709,8 +707,6 @@ def main():
 
         patches = [patch.object(runtime, "choose_refinement_restart", capture_decision),
                    patch.object(selected.model.model_sampling, "noise_scaling", capture_forward)]
-        if limit_px is not None:
-            patches.append(patch.object(runtime, "KREA2_NATIVE_MAX_AXIS_PX", limit_px))
         for item in patches:
             item.start()
         try:
@@ -734,82 +730,46 @@ def main():
     for label, selected in cases:
         count = label == "native"
         for solver in native_solvers:
-            # Every grid inside the range: exactly trajectory_auto.
-            auto, auto_reports, auto_counts, auto_decisions, _ = native_run(
+            # With automatic planning, both trajectory modes use the same
+            # first trajectory refinement and one completed-latent restart.
+            auto, _, _, _, auto_forwards = native_run(
                 selected, solver, count, mode="trajectory_auto", **two_stage)
-            inside, reports, counts, decisions, _ = native_run(selected, solver, count, **two_stage)
-            assert same(auto, inside) and reports == auto_reports and counts == auto_counts, (label, solver)
-            assert [hw for hw, _ in decisions] == [hw for hw, _ in auto_decisions] == [(16, 20)]
-
-            # A 160 px limit: planner 12x14 and an 18x20 grid are inside, the
-            # 24x28 output is outside. Automatic planning makes 18x20 the
-            # trajectory-driven first stage; only the output restarts automatically.
             planned, reports, counts, decisions, forwards = native_run(
-                selected, solver, count, limit_px=160, latent=torch.zeros(1, 4, 24, 28), max_stage_upscale=0.)
-            assert [hw for hw, _ in decisions] == [(18, 20)], (label, solver, decisions)
+                selected, solver, count, latent=torch.zeros(1, 4, 24, 28),
+                stage_planning="auto_two_passes", max_stage_upscale=0.)
+            middle = runtime.intermediate_stage_hw(tuple(planned[1]["samples"].shape[-2:]), (24, 28))
+            assert middle == (16, 20)
+            assert [hw for hw, _ in decisions] == [middle], (label, solver, decisions)
+            assert same(planned[1:2], auto[1:2])
+            for observed, original in zip(forwards[:2], auto_forwards[:2]):
+                assert observed[:2] == original[:2]
+                assert all(torch.equal(a, b) for a, b in zip(observed[2:], original[2:]))
             final_start = decisions[0][1].index
             assert release16 <= final_start < 16
-            assert same(planned[1:2], auto[1:2])  # the planner pass is untouched
             last = [f for f in forwards if f[0] == (24, 28)]
-            assert len(last) == 1 and last[0][1] == (decisions[0][1].retimed_sigmas or (float(schedule16[final_start]),))[0]
+            assert len(last) == 1
+            sigma, clean, noise, value = last[0][1:]
+            assert sigma == (decisions[0][1].retimed_sigmas or (float(schedule16[final_start]),))[0]
+            scale = getattr(selected.model.model_sampling, "noise_scale", 1.0)
+            torch.testing.assert_close(value, (1 - sigma) * clean + sigma * (scale * noise))
             if count:
                 assert counts == {
                     (12, 14): solver_calls(solver, 16),
-                    (18, 20): target_calls(solver, 16, release16),
+                    middle: target_calls(solver, 16, release16),
                     (24, 28): solver_calls(solver, 16 - final_start),
                 }, (solver, counts)
             else:
                 assert len(reports) == 3 and reports[-1]["outer_steps"] == 16 - final_start, reports
                 assert all(r["fallback"] is None for r in reports), reports
+            again = native_run(selected, solver, count, latent=torch.zeros(1, 4, 24, 28),
+                               stage_planning="auto_two_passes", max_stage_upscale=0.)
+            assert same(planned, again[0]) and reports == again[1]
 
-            # A 112 px limit: only the planner is inside. No pass refines from
-            # the composition-lock release; each one restarts from the finished
-            # latent below it at the measured sigma, with the exact native
-            # forward corruption of that latent.
-            for options, sizes in (
-                ({"max_stage_upscale": 0.}, [(16, 20)]),
-                (two_stage, [(16, 20), (24, 28)]),
-            ):
-                completed, reports, counts, decisions, forwards = native_run(
-                    selected, solver, count, limit_px=112, **options)
-                sources = [(12, 14)] + sizes[:-1]
-                assert [hw for hw, _ in decisions] == sources, (label, solver, decisions)
-                starts = [decision.index for _, decision in decisions]
-                assert all(release16 <= start < 16 for start in starts), starts
-                assert same(completed[1:2], auto[1:2])
-                planner_out = completed[1]["samples"]
-                target = [f for f in forwards if f[0] != (12, 14)]
-                assert [f[0] for f in target] == sizes and [f[1] for f in target] == [
-                    (decision.retimed_sigmas or (float(schedule16[decision.index]),))[0]
-                    for _, decision in decisions]
-                scale = getattr(selected.model.model_sampling, "noise_scale", 1.0)
-                for _, sigma, clean, noise, value in target:
-                    torch.testing.assert_close(value, (1 - sigma) * clean + sigma * (scale * noise))
-                expected = selected.model.process_latent_in(
-                    runtime.resize_4d_tensor(planner_out.float(), sizes[0]))
-                torch.testing.assert_close(target[0][2].float().reshape(expected.shape), expected,
-                                           atol=1e-6, rtol=1e-6)
-                if count:
-                    expected_counts = {(12, 14): solver_calls(solver, 16)}
-                    expected_counts.update({hw: solver_calls(solver, 16 - start)
-                                            for hw, start in zip(sizes, starts)})
-                    assert counts == expected_counts, (solver, counts, expected_counts)
-                else:
-                    assert [r["outer_steps"] for r in reports] == [16] + [16 - start for start in starts], reports
-                    assert all(r["fallback"] is None for r in reports), reports
-                again = native_run(selected, solver, count, limit_px=112, **options)
-                assert same(completed, again[0]) and again[1] == reports, (label, solver)
-                print(json.dumps({"case": label + "_trajectory_auto_native", "sampler": solver,
-                                  "stages": [list(hw) for hw in sizes],
-                                  "start_sigmas": [f[1] for f in target],
-                                  "reasons": [decision.reason for _, decision in decisions],
-                                  "reports": reports}))
-
-        # The limit is read only by trajectory_auto_native.
-        for mode in ("trajectory", "trajectory_auto"):
-            plain = native_run(selected, "er_sde", False, mode=mode, **two_stage)
-            limited = native_run(selected, "er_sde", False, limit_px=112, mode=mode, **two_stage)
-            assert same(plain[0], limited[0]) and plain[1] == limited[1], (label, mode)
+            # Manual cap zero explicitly requests a single trajectory pass.
+            single = native_run(selected, solver, count, max_stage_upscale=0.)
+            reference = native_run(selected, solver, count, mode="trajectory", max_stage_upscale=0.)
+            assert not single[3]
+            assert same(single[0], reference[0]) and single[1] == reference[1]
 
     # The new proportional floor must change the actual high-resolution
     # model-call schedule, not just a UI field or a diagnostic record. The
@@ -817,10 +777,9 @@ def main():
     for label, selected in cases:
         for solver in ("euler", "er_sde"):
             common = {
-                "limit_px": 112,
                 "steps": 20,
-                "latent": torch.zeros(1, 4, 16, 20),
-                "max_stage_upscale": 0.0,
+                "latent": torch.zeros(1, 4, 24, 28),
+                "stage_megapixels": "0.02",
                 "force_two_step": True,
             }
             legacy, legacy_reports, legacy_counts, _, legacy_forwards = native_run(
@@ -833,14 +792,14 @@ def main():
             assert budget[0]["samples"].shape == legacy[0]["samples"].shape
             assert not torch.equal(legacy[0]["samples"], budget[0]["samples"]), (label, solver)
             if label == "native":
-                assert legacy_counts[(16, 20)] == solver_calls(solver, 2), legacy_counts
-                assert budget_counts[(16, 20)] == solver_calls(solver, 5), budget_counts
+                assert legacy_counts[(24, 28)] == solver_calls(solver, 2), legacy_counts
+                assert budget_counts[(24, 28)] == solver_calls(solver, 5), budget_counts
             else:
                 assert legacy_reports[-1]["outer_steps"] == 2, legacy_reports
                 assert budget_reports[-1]["outer_steps"] == 5, budget_reports
                 assert all(r["fallback"] is None for r in budget_reports), budget_reports
-            legacy_target = [f for f in legacy_forwards if f[0] == (16, 20)]
-            budget_target = [f for f in budget_forwards if f[0] == (16, 20)]
+            legacy_target = [f for f in legacy_forwards if f[0] == (24, 28)]
+            budget_target = [f for f in budget_forwards if f[0] == (24, 28)]
             assert len(legacy_target) == len(budget_target) == 1, (
                 label, solver, [f[0] for f in legacy_forwards],
                 [f[0] for f in budget_forwards],
@@ -868,7 +827,7 @@ def main():
         for solver in runtime.KREA2_SAMPLERS:
             baseline = native_run(selected, solver, label == "native", mode="trajectory_auto", **short)
             result, reports, counts, decisions, forwards = native_run(
-                selected, solver, label == "native", limit_px=160, **short,
+                selected, solver, label == "native", **short,
             )
             assert same(result[1:2], baseline[0][1:2])
             assert len(decisions) == 2
@@ -893,29 +852,25 @@ def main():
                 assert all(r["outer_steps"] == 2 and r["fallback"] is None for r in reports[2:]), reports
                 if solver == "sa_solver_pece":
                     assert all(r["actual"] == 3 and r["pece_corrector_evaluations"] == 1 for r in reports[2:]), reports
-            repeat = native_run(selected, solver, False, limit_px=160, **short)
+            repeat = native_run(selected, solver, False, **short)
             assert same(result, repeat[0]) and reports == repeat[1]
             print(json.dumps({"case": label + "_two_step_retime", "sampler": solver,
                               "retimed": [d.retimed_sigmas for d in retimed_decisions]}))
 
-    # The native-range insertion must obey the existing maximum per-stage
-    # area growth from the planner. At a 160px limit, the unconstrained
-    # native first grid would be 18x20 (360/168 > 2); cap 2 selects 16x18.
-    capped, _, capped_counts, capped_decisions, _ = native_run(
-        model, "er_sde", True, limit_px=160,
-        latent=torch.zeros(1, 4, 24, 28), max_stage_upscale=2.0,
-    )
-    assert capped[0]["samples"].shape[-2:] == (24, 28)
-    assert (16, 18) in capped_counts and (18, 20) not in capped_counts, capped_counts
-    assert capped_decisions and capped_decisions[0][0] == (16, 18), capped_decisions
-    assert 16 * 18 <= 12 * 14 * 2.0
+    # Manual stage planning stays identical between the two auto modes;
+    # only completed-handoff sigma retiming differs.
+    manual_options = {"latent": torch.zeros(1, 4, 24, 28), "max_stage_upscale": 2.0}
+    capped = native_run(model, "er_sde", True, **manual_options)
+    plain = native_run(model, "er_sde", True, mode="trajectory_auto", **manual_options)
+    assert set(capped[2]) == set(plain[2])
+    assert capped[3] and plain[3]
+    assert [hw for hw, _ in capped[3]] == [hw for hw, _ in plain[3]]
 
-    # The learned enlargement feeds the first pass too when it is a completed handoff.
-    learned_first = native_run(model, "er_sde", True, limit_px=112, max_stage_upscale=0.,
-                               latent_upscale_method="sesqui_wan21")
-    interpolated_first = native_run(model, "er_sde", True, limit_px=112, max_stage_upscale=0.)
-    assert learned_first[3] and not same(learned_first[0][:1], interpolated_first[0][:1])
-    assert same(learned_first[0][1:2], interpolated_first[0][1:2])
+    # Learned enlargement is used for the completed-latent handoff only.
+    learned = native_run(model, "er_sde", True, latent_upscale_method="sesqui_wan21", **two_stage)
+    interpolated = native_run(model, "er_sde", True, **two_stage)
+    assert learned[3] and not same(learned[0][:1], interpolated[0][:1])
+    assert same(learned[0][1:2], interpolated[0][1:2])
 
 
     # SA-PECE must preserve its second denoiser prediction at each corrected
@@ -1530,52 +1485,31 @@ def main():
                               "method": method, "options": options,
                               "target_dit_evaluations": 0}))
 
-    # Native-range refinement: planner -> one in-range img2img pass ->
-    # trained SesquiLSR final enlargement, with no final-resolution DiT.
-    original_native_limit = runtime.KREA2_NATIVE_MAX_AXIS_PX
-    runtime.KREA2_NATIVE_MAX_AXIS_PX = 256  # small real native model for CPU CI
-    try:
-        assert runtime.krea2_native_refine_hw((12, 12), (48, 48)) == (32, 32)
-        for invalid_planner, invalid_target in (
-            ((32, 32), (48, 48)),
-            ((12, 12), (24, 24)),
-        ):
-            try:
-                runtime.krea2_native_refine_hw(invalid_planner, invalid_target)
-            except ValueError:
-                pass
-            else:
-                raise AssertionError("unsupported native-refine geometry was accepted")
-        for sampler_name in ("euler", "sa_solver"):
-            result, _, stages, inputs = img2img(
-                model, sampler_name, 8, latent_hw=(48, 48),
-                mode="planner_final_native_refine",
-                latent_upscale_method="sesqui_wan21",
-                capture_inputs=True)
-            assert len(stages) == 1
-            assert tuple(stages[0]["latent"].shape[-2:]) == (32, 32)
-            assert all(tuple(x.shape[-2:]) != (48, 48) for x, _ in inputs)
-            planner = result[1]["samples"]
-            assert all(tuple(x.shape[-2:]) in (tuple(planner.shape[-2:]), (32, 32))
-                       for x, _ in inputs)
-            expected = runtime._enlarge_stage_source(
-                model, stages[0]["out"], (48, 48),
-                torch.zeros_like(result[0]["samples"]), "sesqui_wan21")
-            torch.testing.assert_close(
-                result[0]["samples"], expected.cpu(), atol=0, rtol=0)
-            assert torch.equal(result[0]["samples"], result[2]["samples"])
-            again, _, _, _ = img2img(
-                model, sampler_name, 8, latent_hw=(48, 48),
-                mode="planner_final_native_refine",
-                latent_upscale_method="sesqui_wan21")
-            for a, b in zip(result, again):
-                assert torch.equal(a["samples"], b["samples"])
-            print(json.dumps({"case": "native_range_refinement",
-                              "sampler": sampler_name,
-                              "target_dit_above_256px": 0,
-                              "native_stage_hw": list(stages[0]["latent"].shape[-2:])}))
-    finally:
-        runtime.KREA2_NATIVE_MAX_AXIS_PX = original_native_limit
+    # Intermediate refinement followed by learned final enlargement: the
+    # legacy mode name remains valid, without an absolute axis restriction.
+    for sampler_name in ("euler", "sa_solver"):
+        result, _, stages, inputs = img2img(
+            model, sampler_name, 8, latent_hw=(48, 48),
+            mode="planner_final_native_refine",
+            latent_upscale_method="sesqui_wan21",
+            capture_inputs=True)
+        planner = result[1]["samples"]
+        middle = runtime.intermediate_stage_hw(tuple(planner.shape[-2:]), (48, 48))
+        assert middle == (24, 24)
+        assert len(stages) == 1 and tuple(stages[0]["latent"].shape[-2:]) == middle
+        assert all(tuple(x.shape[-2:]) in (tuple(planner.shape[-2:]), middle) for x, _ in inputs)
+        expected = runtime._enlarge_stage_source(
+            model, stages[0]["out"], (48, 48),
+            torch.zeros_like(result[0]["samples"]), "sesqui_wan21")
+        torch.testing.assert_close(result[0]["samples"], expected.cpu(), atol=0, rtol=0)
+        assert torch.equal(result[0]["samples"], result[2]["samples"])
+        again, _, _, _ = img2img(
+            model, sampler_name, 8, latent_hw=(48, 48),
+            mode="planner_final_native_refine", latent_upscale_method="sesqui_wan21")
+        for a, b in zip(result, again):
+            assert torch.equal(a["samples"], b["samples"])
+        print(json.dumps({"case": "intermediate_refinement", "sampler": sampler_name,
+                          "final_dit_evaluations": 0, "intermediate_hw": list(middle)}))
 
     # The user's 20-step 0.30 vs 0.35 example must not alias to an identical
     # discrete start sigma (both previously snapped to 0.259758).
@@ -1764,18 +1698,18 @@ def main():
                                           latent_hw=(24, 28))[1]
                     assert not any(r.get("native_only") for r in forecasting), forecasting
 
-    # An interrupted completed-first pass leaves no state behind.
+    # An interrupted completed handoff leaves no state behind.
     for label, selected in cases:
-        options = {"mode": "trajectory_auto_native", "max_stage_upscale": 0., "er_sde_max_stage": 1}
-        with patch.object(runtime, "KREA2_NATIVE_MAX_AXIS_PX", 112):
-            reference, before, _, _ = img2img(selected, "er_sde", 16, **options)
-            try:
-                img2img(selected, "er_sde", 16, fail=((16, 20), 1), **options)
-            except comfy.model_management.InterruptProcessingException:
-                pass
-            else:
-                raise AssertionError("trajectory_auto_native did not propagate interruption")
-            repeated, after, _, _ = img2img(selected, "er_sde", 16, **options)
+        options = {"mode": "trajectory_auto_native", "stage_megapixels": "0.02",
+                   "latent_hw": (24, 28), "er_sde_max_stage": 1}
+        reference, before, _, _ = img2img(selected, "er_sde", 16, **options)
+        try:
+            img2img(selected, "er_sde", 16, fail=((24, 28), 1), **options)
+        except comfy.model_management.InterruptProcessingException:
+            pass
+        else:
+            raise AssertionError("trajectory_auto_native did not propagate interruption")
+        repeated, after, _, _ = img2img(selected, "er_sde", 16, **options)
         assert before == after, label
         assert all(torch.equal(a["samples"], b["samples"]) for a, b in zip(reference, repeated))
         assert not base.diffusion_model.last._forward_pre_hooks

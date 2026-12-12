@@ -150,34 +150,17 @@ can exhibit blur or reconstruction artifacts from latent upscaling/VAE
 decoding. Native execution tests do not establish decoded-image quality.
 
 
-## Experimental native-range img2img refinement followed by SesquiLSR
+## Experimental intermediate img2img refinement followed by SesquiLSR
 
-Latent-only enlargement preserves the completed planner as far as the
-learned upscaler and VAE permit, but does not synthesize new scene detail.
-Full-resolution img2img can generate additional texture while altering
-existing structures. Krea 2 Turbo's published inference configuration
-supports a maximum axis length of 2048 pixels, so larger target-model
-passes fall outside that supported range.
+The saved mode value `planner_final_native_refine` performs one img2img
+refinement at the aligned geometric intermediate of planner and target,
+then uses `sesqui_wan21` to enlarge its completed output-space VAE latent.
+There is no final-resolution denoiser evaluation and no fixed axis cap.
+Select `latent_upscale_method=sesqui_wan21` and leave `stage_megapixels`
+empty. A distinct intermediate grid must fit. The img2img sigma suffix,
+noise coupling, native solver execution and output contract are preserved.
 
-The optional `regeneration_mode=planner_final_native_refine` uses the
-completed planner, performs **one native img2img denoising pass** at the
-largest 16px-aligned canvas within 2048px per axis that matches the final
-aspect ratio, and then uses the trained `sesqui_wan21` model to enlarge
-its completed output-space VAE latent to the final canvas. No denoiser
-evaluation occurs above 2048px. The user must select
-`latent_upscale_method=sesqui_wan21` and leave `stage_megapixels` empty;
-the native stage is chosen automatically. The planner must be smaller
-than that stage on both axes. The previous img2img sigma suffix, coupled
-noise generation and native solver/Spectrum execution are reused without
-modification. The final output port and denoised output port return the
-same completed enlarged latent, and diagnostics retain the native-stage
-and final enlarged artifacts.
-
-Example: planner 1408×1408 -> native model refinement 2048×2048 ->
-SesquiLSR enlargement 3552×3552, without a 3552px DiT pass.
-
-This addresses a quality/performance trade-off in a demonstrably
-unsupported-resolution path, **not a proven root-cause elimination for
+This addresses a quality/performance trade-off, **not a proven root-cause elimination for
 anatomy hallucinations**. Native CPU tests verify tensor shape, exact
 upscaling, solver execution, no final-size model calls, determinism and
 unchanged behavior of other modes. No Krea 2 GPU real-checkpoint image

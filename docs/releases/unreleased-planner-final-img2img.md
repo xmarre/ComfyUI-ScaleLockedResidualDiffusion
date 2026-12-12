@@ -30,11 +30,11 @@ its clean latent is enlarged to the output size with `latent_upscale_method`,
 through any intermediate stages. No high-resolution denoising runs, so the
 target pass makes zero model evaluations and adds no new texture.
 
-**`planner_final_native_refine` (new).** The planner runs to completion, one
-img2img refinement runs at most 2048 pixels per axis, and the refined latent
-is enlarged to the output size with SesquiLSR, with no diffusion above 2048
-pixels. Requires `latent_upscale_method=sesqui_wan21`; `stage_megapixels`
-must be empty.
+**`planner_final_native_refine` (legacy mode name).** The planner runs to
+completion, one img2img refinement runs at the aligned geometric intermediate
+resolution, and SesquiLSR enlarges its output latent to the final size without
+final-size diffusion. Requires `latent_upscale_method=sesqui_wan21`;
+`stage_megapixels` must be empty.
 
 **`planner_final_img2img` (new).** The planner runs to completion. Every
 high-resolution stage then starts from a finished image:

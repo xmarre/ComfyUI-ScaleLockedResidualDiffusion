@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import logging
+import os
 import time
 from typing import Any
 
@@ -10,10 +11,13 @@ import torch
 import comfy.samplers
 import comfy.model_base
 
-from .slrd_core import build_nested_noise, clone_latent, full_lock_prefix_length, init_scale_lock_state, latent_target_hw_from_megapixels, parse_stage_megapixels, plan_stage_megapixels, resize_4d_tensor, resize_mask
+from .slrd_core import build_nested_noise, clone_latent, full_lock_prefix_length, init_scale_lock_state, latent_target_hw_from_megapixels, intermediate_stage_hw, parse_stage_megapixels, plan_stage_megapixels, resize_4d_tensor, resize_mask
 from .resolution import DISPLAY_NAME as RESOLUTION_DISPLAY_NAME, MAX_MEGAPIXELS, NODE_ID as RESOLUTION_NODE_ID, ResolutionSelectorUncapped
 from .diagnostic_load import SLRDLoadKrea2HandoffDiagnostics
 from .krea2_flow import patch_lattice_metrics, remove_patch_lattice
+from . import krea2_nag
+from .asag_nodes import ASAG_TYPE, NODE_CLASS_MAPPINGS as ASAG_NODE_CLASS_MAPPINGS, \
+    NODE_DISPLAY_NAME_MAPPINGS as ASAG_NODE_DISPLAY_NAME_MAPPINGS
 from .spectral_progressive import CALIBRATION_TYPE, build_calibration, describe_calibration, parse_transition_sigmas
 from .slrd_runtime import (
     LOCK_SCHEDULE_OPTIONS,
@@ -33,9 +37,9 @@ from .slrd_runtime import (
     krea2_sampler_names,
     krea2_er_sde_options,
     krea2_sa_solver_options,
-    krea2_native_first_stage_hw,
-    krea2_native_refine_hw,
     sa_native_only_scope,
+    krea2_nag_scope,
+    SNR_SOLVER_NAMES,
     effective_er_sde_sigmas,
     make_lowres_latent,
     prepare_noise,
@@ -225,6 +229,197 @@ class ScaleLockedResidualKSampler:
 PATCH_LATTICE_CORRECTIONS = ("off", "final_latent")
 
 
+def _prepare_krea2_nag(settings, *, model, positive, negative, cfg, sampler_name, schedule, regeneration_mode,
+                       stage_hw=(), composition_lock_sigma=None, refinement_sampler_name=None):
+    """Validate an enabled NAG configuration before any sampling work.
+
+    Only configurations that are conclusively ineffective are rejected here.
+    Refinement sigmas that are determined during sampling are checked against
+    the sigmas actually evaluated, after the run (``_report_krea2_nag``).
+    """
+    if settings is None:
+        return None
+    label = "NAG" if settings.asag is None else "ASAG"
+    if settings.identity:
+        logger.info("Krea 2 %s: the configuration is an exact identity; native attention is used", label)
+        return None
+    # Roles describe the resolution actually denoised, not the solver label.
+    # In native_refine the only refinement is below the output resolution.
+    available = ("planner",)
+    if regeneration_mode == "planner_final_native_refine":
+        available += ("intermediate",)
+    elif regeneration_mode != "planner_final_upscale_only":
+        if stage_hw:
+            available += ("intermediate",)
+        available += ("final",)
+    if not krea2_nag.scoped_stages(settings, available):
+        raise ValueError(
+            f"nag_stage_scope={settings.stage_scope} has no effect in {regeneration_mode}: "
+            f"no matching diffusion stage (available: {', '.join(available)}); "
+            "choose a scope containing an available stage"
+        )
+    try:
+        stages = krea2_nag.active_stages(model, settings, available)
+    except krea2_nag.Krea2NAGUnsupported:
+        raise
+    except ValueError as exc:  # ASAG configuration errors
+        raise krea2_nag.Krea2NAGUnsupported(str(exc)) from None
+    if not stages:
+        logger.info("Krea 2 %s: the effective operator of every stage in stage_scope=%s is an exact identity "
+                    "(block multipliers, stage multiplier or strengths are zero); nothing is installed",
+                    label, settings.stage_scope)
+        return None
+    if float(cfg) != 1.0:
+        raise ValueError(
+            "Krea 2 %s requires cfg 1.0. It supplies its guidance inside attention; "
+            "classifier-free guidance on top of it is not a supported combination" % label
+        )
+    raw = torch.tensor(schedule, dtype=torch.float64)
+    # Planner sigmas follow the planner solver; the refinement pass evaluates
+    # the sigmas of its own solver (SNR solvers offset the first flow sigma).
+    effective = effective_er_sde_sigmas(raw, model) if sampler_name in SNR_SOLVER_NAMES else raw
+    refinement_sampler = sampler_name if refinement_sampler_name is None else refinement_sampler_name
+    refinement = effective_er_sde_sigmas(raw, model) if refinement_sampler in SNR_SOLVER_NAMES else raw
+    scope = settings.stage_scope
+    # The planner (and the first spectral-progressive segment, a prefix of the
+    # same schedule) evaluates only these sigmas, so a window that contains
+    # none of them is conclusively ineffective when the planner is the only
+    # active stage (planner_only, or a wider scope whose other stages are
+    # absent in this mode or have an identity operator). Refinement passes
+    # evaluate sigmas that are only known during sampling (img2img start
+    # sigmas, spectral-progressive alignment, restart retiming); they are
+    # checked against the sigmas actually evaluated after the run.
+    if stages == ("planner",):
+        # The planner pass runs with its role settings (a planner Stage Override replaces the shared ones).
+        shared = settings
+        settings = krea2_nag.role_settings(settings, "planner")
+        knots = set(raw[:-1].tolist()) | set(effective[:-1].tolist())
+        inside = [float(s) for s in knots if settings.contains(float(s))]
+        token = settings.asag.token_guidance if settings.asag is not None else None
+        # One weight per distinct (window, schedule) of the active token groups.
+        token_acts = token is not None and not token.identity and any(
+            w > 0.0 for s in knots for w in token.weights(float(s)))
+        if token is not None and not token.identity and not token_acts and settings.asag.identity:
+            windows = "; ".join("[%g, %g] (schedule %s)" % (sc.sigma_end, sc.sigma_start, sc.schedule)
+                                for sc in token.slot_schedules)
+            raise ValueError(
+                "every token guidance sigma window (%s) gives weight 0 at every sigma the planner evaluates on the "
+                "%d-step schedule, so token guidance has no effect (the planner is its only active stage); "
+                "widen a window" % (windows, len(schedule) - 1))
+        if not inside and not token_acts:
+            raise ValueError(
+                "the NAG sigma window [%g, %g] contains no sigma the planner evaluates on the %d-step "
+                "schedule, so nag_stage_scope=%s has no effect (the planner is its only active stage); "
+                "widen nag_sigma_start/nag_sigma_end"
+                % (settings.sigma_end, settings.sigma_start, len(schedule) - 1, scope)
+            )
+        # Resolution compensation and resolution diagnostics act at every
+        # in-window evaluation whatever its schedule weight.
+        independent = settings.asag is not None and (
+            settings.asag.resolution_diagnostics or settings.asag.compensation_active("planner"))
+        if not independent and not token_acts and not any(settings.schedule_weight(s) > 0.0 for s in inside):
+            # A ramp schedule weighs its zero edge with 0 (a native evaluation).
+            raise ValueError(
+                "every planner sigma inside the ASAG sigma window [%g, %g] has sigma_schedule=%s weight 0, so "
+                "nag_stage_scope=%s has no effect (the planner is its only active stage); widen the window or "
+                "choose another sigma_schedule"
+                % (settings.sigma_end, settings.sigma_start, settings.asag.sigma_schedule, scope)
+            )
+        settings = shared
+    trajectory = regeneration_mode in ("trajectory", "trajectory_auto", "trajectory_auto_native")
+    if (scope in ("refinement_only", "final_only") and trajectory and not stage_hw and composition_lock_sigma is not None
+            and full_lock_prefix_length(refinement.tolist(), float(composition_lock_sigma)) >= len(schedule) - 1):
+        # Every target step is fully composition-locked: its prediction is the
+        # planner's, whether the target model is skipped or (with a latent
+        # noise mask) evaluated and then discarded.
+        raise ValueError(
+            f"nag_stage_scope={scope} has no effect: composition_lock_sigma fully locks every target "
+            "step, so the planner's predictions replace every refinement prediction (with a latent noise "
+            "mask the target model still runs, but its output is discarded); choose all or planner_only, or "
+            "raise composition_lock_sigma so that target steps below it are released to the refinement model"
+        )
+    try:
+        krea2_nag.preflight(model, settings, negative, positive, stages=stages)
+    except krea2_nag.Krea2NAGUnsupported:
+        raise
+    except ValueError as exc:  # ASAG configuration errors
+        raise krea2_nag.Krea2NAGUnsupported(str(exc)) from None
+    logger.info("Krea 2 %s enabled: %s; attention dispatch: %s",
+                label, settings.describe(), krea2_nag.describe_backend(model))
+    if settings.asag is not None:
+        for stage in stages:
+            role = krea2_nag.role_settings(settings, stage)
+            logger.info("Krea 2 ASAG resolved %s configuration: %s sigma_window=[%g, %g] stage_multiplier=%g",
+                        stage, role.asag.describe(), role.sigma_end, role.sigma_start,
+                        role.asag.stage_scale("planner" if stage == "planner" else "highres"))
+    return settings
+
+
+def _report_krea2_nag(request, context=None) -> None:
+    """Log per-stage NAG execution and reject a NAG run that guided nothing.
+
+    ``context`` (seed, sampler, ...) is recorded in the semantic guidance provenance when it is enabled.
+    """
+    if request is None:
+        return
+    guided = inert = 0
+    for index, owner in enumerate(request.owners):
+        owner.verify()
+        stats = owner.stats
+        if stats.requests > 0 and stats.forwards == 0:
+            # Predictions were requested but no native forward ran. A forecaster
+            # always evaluates its warmup natively, so another wrapper replaced
+            # the native forward and NAG could not be applied.
+            raise RuntimeError(
+                "Krea 2 NAG: the %s pass requested %d predictions but ran no native Krea 2 forward; "
+                "another diffusion-model wrapper replaced the native forward" % (owner.stage_role, stats.requests)
+            )
+        if stats.requests == 0 and stats.forwards == 0:
+            # Fully composition-locked: the planner predictions answer every step.
+            logger.info("Krea 2 NAG pass %d (%s): no model evaluation (fully composition-locked)",
+                        index, owner.stage_role)
+            continue
+        logger.info("Krea 2 NAG pass %d (%s): requested_predictions=%d %s", index, owner.stage_role,
+                    stats.requests, owner.describe_stats())
+        if owner.asag is not None:
+            logger.info("Krea 2 ASAG pass %d (%s) effective configuration: %s sigma_window=[%g, %g] "
+                        "stage_multiplier=%g", index, owner.stage_role, owner.asag.describe(),
+                        owner.settings.sigma_end, owner.settings.sigma_start, owner.plan.stage_scale)
+        diagnostics = owner.describe_diagnostics() if owner.asag is not None else None
+        if diagnostics is not None:
+            logger.info("Krea 2 ASAG diagnostics pass %d (%s): %s", index, owner.stage_role, diagnostics)
+        krea2_nag.report_resolution(owner, "pass%d-%s" % (index, owner.stage_role))
+        krea2_nag.report_token_guidance(owner, "pass%d-%s" % (index, owner.stage_role))
+        if stats.active_forwards == 0:
+            if stats.inert_forwards:
+                logger.warning(
+                    "Krea 2 ASAG pass %d (%s): %d evaluation(s) were inside the sigma window, but the "
+                    "effective operator was zero at each (sigma-schedule weight or operator ramp multipliers of "
+                    "0, or only resolution compensation with a zero offset at the reference token count); the "
+                    "pass ran natively", index, owner.stage_role, stats.inert_forwards)
+            else:
+                logger.warning("Krea 2 NAG pass %d (%s): no evaluated sigma was inside the NAG sigma window",
+                               index, owner.stage_role)
+        guided += stats.active_forwards
+        inert += stats.inert_forwards
+    # Opt-in generation provenance: one manifest of every pass (guided or not), also when the run is
+    # then rejected below.
+    krea2_nag.report_generation_provenance(request, context)
+    if guided == 0:
+        if inert:
+            raise RuntimeError(
+                "Krea 2 ASAG was enabled but its effective operator was zero at every evaluation inside the "
+                "sigma window (%d evaluation(s): sigma-schedule weight or operator ramp multipliers of 0, "
+                "for example a pass-domain ramp that starts at 0 in one-step passes, or only resolution "
+                "compensation with a zero offset at the reference token count); nothing was guided. Change "
+                "the ramps, schedule or compensation reference, or disable ASAG" % inert
+            )
+        raise RuntimeError(
+            "Krea 2 NAG was enabled but no model evaluation fell inside nag_stage_scope and the NAG "
+            "sigma window (fully composition-locked steps evaluate no model); widen the window or scope"
+        )
+
+
 def _without_patch_lattice(latent: dict, label: str) -> dict:
     """Copy of a LATENT dictionary whose samples have no period-2 patch-lattice modes."""
     samples = latent["samples"]
@@ -286,16 +481,16 @@ class Krea2TurboFlowAlignedRegenerate:
                                "smaller outputs or other samplers may need a different release point."}),
                 "max_stage_upscale": ("FLOAT", {"default": 4.0, "min": 0.0, "max": 64.0, "step": 0.25,
                     "tooltip": "Largest pixel-area growth per resolution stage (4.0 = 2x per side). Larger jumps are "
-                               "split into geometrically spaced intermediate stages. 0 disables ordinary splitting; "
-                               "trajectory_auto_native can still add a native-range first stage. "
-                               "Ignored when stage_megapixels is set."}),
+                               "split into geometrically spaced intermediate stages. 0 disables manual splitting. "
+                               "Ignored by active auto_two_passes and explicit stage_megapixels."}),
                 "stage_megapixels": ("STRING", {"default": "", "multiline": False,
                     "tooltip": "Optional explicit intermediate stage sizes in megapixels, ascending and between the "
-                               "planner and the output, e.g. '4, 8'. Empty uses max_stage_upscale."}),
+                               "planner and the output, e.g. '4, 8'. Empty uses stage_planning and max_stage_upscale."}),
                 "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 100.0, "step": 0.1, "round": 0.01,
                     "tooltip": "ComfyUI CFG. Krea 2 Turbo normally uses 1.0 (no classifier-free guidance). Higher values alter conditioning and require visual validation."}),
                 "sampler_name": (krea2_sampler_names(), {"default": "euler",
-                    "tooltip": "Solver for planner and target passes. Every option skips the target model during composition-locked steps and supports resolution stages. "
+                    "tooltip": "Solver for the planner, and for every higher-resolution pass while highres_sampler_name is "
+                               "same_as_planner and final_sampler_name is same_as_highres. Every option skips the target model during composition-locked steps and supports resolution stages. "
                                "Euler reaches the lock release in closed form; the others run their native multistep update through the locked steps using the planner predictions. "
                                "ER-SDE and SA-Solver use native stochastic updates with patch-coupled noise across resolutions. "
                                "SA-Solver PECE retains separate predictor and correction evaluations. "
@@ -353,11 +548,10 @@ class Krea2TurboFlowAlignedRegenerate:
                                "Wan VAE latent, and returns the enlarged latent without high-resolution denoising. "
                                "Use sesqui_wan21 for learned latent scaling. No extra target diffusion texture is "
                                "synthesized; high-resolution denoiser evaluations are exactly zero. "
-                               "planner_final_native_refine: finish the planner, run one img2img refinement at "
-                               "at most 2048 pixels per axis, then SesquiLSR-upscale the completed latent "
-                               "to final dimensions WITHOUT diffusion above 2048. Requires sesqui_wan21; "
-                               "stage_megapixels must be empty. This balances native-detail refinement "
-                               "against structural drift at unsupported target resolutions. "
+                               "planner_final_native_refine (legacy name): finish the planner, run one img2img "
+                               "refinement at the geometric intermediate resolution, then SesquiLSR-upscale "
+                               "to final dimensions without final-resolution diffusion. Requires sesqui_wan21; "
+                               "stage_megapixels must be empty. No model-specific axis cap. "
                                "spectral_progressive (experimental): no separate planner pass. One denoising "
                                "trajectory starts at the planner size and grows to each stage and the output size "
                                "at transition points, spectrally expanding the noisy state with fresh "
@@ -368,13 +562,11 @@ class Krea2TurboFlowAlignedRegenerate:
                                "latent_upscale_method is inactive in this mode and its saved value is ignored. "
                                "trajectory_auto (experimental): keep the first trajectory refinement and choose "
                                "native restart steps automatically for later completed-latent handoffs. "
-                               "trajectory_auto_native (experimental): trajectory_auto, with the pass that refines "
-                               "freely from composition_lock_sigma kept inside the model's 2048-pixel-per-axis "
-                               "range. With empty stage_megapixels the first stage is the largest in-range size of "
-                               "the output aspect ratio allowed by max_stage_upscale (0 removes that area cap). "
-                               "Every pass above the range restarts from a completed latent at an "
-                               "automatically selected sigma. If the schedule cannot fit two native steps below the "
-                               "measured structure limit, the pass can retime both steps without changing their count."}),
+                               "trajectory_auto_native (legacy name, experimental): trajectory_auto with "
+                               "optional two-step sigma retiming on completed-latent handoffs. The first "
+                               "refinement always follows composition_lock_sigma, regardless of resolution. "
+                               "If two discrete steps exceed the measured structure limit, both may be retimed "
+                               "without changing their count."}),
                 "img2img_start_sigma": ("FLOAT", {"default": 0.65, "min": 0.01, "max": 0.99, "step": 0.01,
                     "tooltip": "planner_final_img2img only: noise level the finished image is re-noised to before "
                                "each high-resolution stage. The first sigma of the native refinement suffix is "
@@ -383,14 +575,14 @@ class Krea2TurboFlowAlignedRegenerate:
                                "also leave fewer high-resolution steps across scheduler boundaries (raise steps for more). Lower values keep "
                                "more of the finished image and allow less structural change; higher values regenerate "
                                "more. Neither guarantees correct anatomy."}),
-                "handoff_diagnostics": (["off", "log", "log_and_save_latents"], {"default": "off",
-                    "tooltip": "Opt-in handoff diagnostics for both regeneration modes. log reports, per "
-                               "high-resolution step, how far the denoised prediction and the state's clean component "
-                               "are from the finished planner. log_and_save_latents also writes each stage's starting "
-                               "state and every denoised prediction as .latent files under "
-                               "output/scale_locked_diagnostics for LoadLatent + VAE Decode, and reruns the planner once "
-                               "through ComfyUI's stock KSampler path to log how far LOWRES_PLANNER is from it "
-                               "(one extra planner pass). Sampling is unchanged."}),
+                "handoff_diagnostics": (["off", "log", "log_and_save_latents", "compare_first_handoff"],
+                                        {"default": "off",
+                    "tooltip": "Opt-in handoff diagnostics. log measures predictor states and predictions. "
+                               "log_and_save_latents writes .latent files under output/scale_locked_diagnostics "
+                               "and runs a stock planner comparison when supported. compare_first_handoff adds "
+                               "two native-only continuations and a same-state NAG probe in trajectory resolution "
+                               "ladders with zero coarse and mid band lock strengths. Outside those ladders it "
+                               "saves ordinary diagnostics. The log reports extra denoiser requests."}),
                 "planner_fidelity_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05,
                     "tooltip": "DISABLED: real-checkpoint testing showed severe duplicated anatomy even when "
                                "latent lowband errors were zero. Retained only to preserve previously saved "
@@ -429,12 +621,12 @@ class Krea2TurboFlowAlignedRegenerate:
                 "stage_planning": (["manual", "auto_two_passes"], {
                     "default": "manual",
                     "tooltip": "manual preserves max_stage_upscale and explicit stage_megapixels. "
-                               "auto_two_passes applies only to trajectory_auto_native with no explicit "
-                               "stage list. It derives a per-run area-growth cap from the connected target "
-                               "LATENT and the rounded planner resolution, keeping one native-range "
-                               "refinement (when possible) plus the final pass. Existing connections "
-                               "need no changes. Very large final jumps may reduce image quality.",
-                }),
+                               "auto_two_passes applies to trajectory_auto and trajectory_auto_native when "
+                               "stage_megapixels is empty. It selects one aligned geometric intermediate "
+                               "resolution from the actual planner and target grids, then the final pass. "
+                               "The manual area cap is ignored. If no distinct intermediate fits, the node "
+                               "reports an error instead of silently dropping a pass.",
+                 }),
                 "highres_min_step_fraction": ("FLOAT", {
                     "default": 0.25, "min": 0.0, "max": 1.0, "step": 0.05, "round": 0.01,
                     "tooltip": "Minimum share of total steps retained at each automatic completed-latent "
@@ -454,6 +646,134 @@ class Krea2TurboFlowAlignedRegenerate:
                                "returns the sampled latent unmodified. Grid texture that the denoiser already drew "
                                "into the image content is not removed.",
                 }),
+                "nag_enabled": ("BOOLEAN", {"default": False,
+                    "tooltip": "Normalized Attention Guidance: negative prompting at CFG 1.0. The connected "
+                               "negative CONDITIONING becomes a second text context inside every attention "
+                               "block; image attention is pushed away from it while one shared image stream "
+                               "continues. Requires cfg 1.0 and a single plain negative conditioning entry. "
+                               "Off (default) runs the unchanged sampler."}),
+                "nag_scale": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 30.0, "step": 0.1,
+                    "tooltip": "NAG extrapolation phi: guided = A_pos + phi * (A_pos - A_neg). Implementations "
+                               "that call their parameter nag_scale for the positive coefficient use phi + 1 "
+                               "(phi 3.0 = their 4.0). 0 is an exact identity."}),
+                "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.05,
+                    "tooltip": "Upper bound of the per-token L1 norm ratio between guided and positive attention. "
+                               "Lower values clip strong guidance sooner."}),
+                "nag_alpha": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Blend between positive attention (0, exact identity) and the normalized guided "
+                               "attention (1)."}),
+                "nag_stage_scope": (list(krea2_nag.STAGE_SCOPES), {"default": "all",
+                    "tooltip": "Select all, planner only, all refinement, intermediate resolution only, "
+                               "planner plus intermediate, or final output resolution only. "
+                               "Latent-only enlargement and fully locked steps evaluate no model."}),
+                "nag_sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Largest denoiser sigma that uses NAG (inclusive). Uses the actual flow sigma of "
+                               "each evaluation, including retimed and restarted stage schedules."}),
+                "nag_sigma_end": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Smallest denoiser sigma that uses NAG (inclusive). Must be below nag_sigma_start."}),
+                "highres_sampler_name": (["same_as_planner"] + krea2_sampler_names(), {"default": "same_as_planner",
+                    "tooltip": "Solver for every higher-resolution pass (intermediate and final stages, img2img "
+                               "refinements, and spectral-progressive segments after the first). same_as_planner "
+                               "(default) uses sampler_name, exactly as before. Each pass starts a fresh native "
+                               "solver; no solver history crosses resolutions. Solver steps are not model "
+                               "evaluations: with sa_corrector_order > 0, SA-Solver PECE re-evaluates the corrected "
+                               "state on every step after the first (a fresh n-step pass costs 2n-1 model "
+                               "evaluations, plain sa_solver n; composition-locked steps cost none). The sa_*, er_sde_* "
+                               "widgets configure whichever pass uses that solver. final_sampler_name can "
+                               "override the last diffusion stage."}),
+                "final_sampler_name": (["same_as_highres"] + krea2_sampler_names(), {"default": "same_as_highres",
+                    "tooltip": "Solver for the last high-resolution diffusion stage: the final trajectory or img2img "
+                               "stage, the single refinement pass when there is no intermediate stage, the "
+                               "planner_final_native_refine img2img pass (its output enlargement is learned only "
+                               "and runs no sampler), and the last spectral-progressive segment. "
+                               "same_as_highres (default) uses the effective highres_sampler_name, exactly as "
+                               "before. highres_sampler_name then applies only to the stages before the last. "
+                               "Inactive in planner_final_upscale_only."}),
+                "restart_stage_steps": ("INT", {"default": 0, "min": 0, "max": 64,
+                    "tooltip": "0 (default): completed-latent restart stages (every trajectory stage after the "
+                               "first) use the planner schedule's sigmas below their restart sigma, exactly as "
+                               "before. N > 0: those stages take N intervals from the same restart sigma to 0, "
+                               "uniform in flow time (the simple scheduler's spacing), without raising the "
+                               "restart noise. The restart sigma and its initial noise are unchanged; with "
+                               "stochastic solver steps the per-interval increments and coefficients follow the "
+                               "new intervals. The restart policy, including highres_min_step_fraction, still chooses "
+                               "the restart sigma; this replaces only the interval count and knots below it. The "
+                               "first trajectory stage keeps the planner-aligned schedule (see first_stage_steps). Requires "
+                               "coarse_lock_strength and mid_lock_strength of 0; an infeasible grid is rejected "
+                               "before sampling where it can be known. Inactive in other regeneration modes and "
+                               "without intermediate stages."}),
+                "stage_profiling": ("BOOLEAN", {"default": False,
+                    "tooltip": "Off (default): per-stage timing in the log uses the host clock only, without "
+                               "device synchronization; queued GPU work may finish after the reported time. "
+                               "On: synchronize the CUDA device at every stage timing mark and report each "
+                               "stage's peak allocated and reserved GiB (resets process-wide CUDA peak statistics). "
+                               "Profiling adds synchronization points; use it only for measurements."}),
+                "restart_noise": (["coupled", "independent"], {"default": "coupled",
+                    "tooltip": "Forward noise of completed-latent restart stages (every trajectory stage after the "
+                               "first). coupled (default, previous behavior): the restart noise is lifted from the "
+                               "previous stage's noise, which generated the completed source, and stochastic "
+                               "increments reuse the run's stream at the same steps. independent: each restart "
+                               "draws its own deterministic noise and stochastic increments, so it re-noises the "
+                               "completed source as an ordinary forward corruption. The first trajectory stage "
+                               "keeps its planner-coupled noise either way; the completed source and the restart "
+                               "sigma are unchanged. Inactive in other modes and without intermediate stages."}),
+                "img2img_step_increment": ("INT", {"default": 0, "min": 0, "max": 64,
+                    "tooltip": "Extra denoising intervals per remaining resolution stage in planner_final_img2img. "
+                               "0 preserves the native suffix at every stage. 1 with three refinement stages "
+                               "and a two-step native suffix gives 4, 3, 2 steps. Only intermediate grids are "
+                               "retimed, uniformly in flow time from the unchanged img2img_start_sigma to zero. "
+                               "The final stage retains the exact native suffix; the forward-noise level is unchanged. "
+                               "Inactive in other modes and without intermediate stages."}),
+                "asag": (ASAG_TYPE, {
+                    "tooltip": "Optional Krea 2 ASAG Settings (Adaptive Semantic Attention Guidance). Replaces the "
+                               "nag_* widgets for this run; nag_enabled must be off. Requires cfg 1.0."}),
+                "first_stage_source": (["trajectory", "completed_planner_coupled_noise",
+                                        "completed_planner_independent_noise"], {"default": "trajectory",
+                    "tooltip": "Experimental. Clean source of the first trajectory stage at the composition-lock "
+                               "release. trajectory (default): the clean state of the composition-locked planner "
+                               "prefix; planner evaluations after the release do not reach the refinement. "
+                               "completed_planner_*: the completed planner latent (blended by first_stage_blend), "
+                               "with the same first-stage release sigma, schedule and evaluation count (first_stage_steps and "
+                               "first_stage_start_sigma change those explicitly). Later "
+                               "stages restart from the changed stage output; under trajectory_auto their restart "
+                               "sigmas and step counts can change too (regeneration_mode trajectory keeps them "
+                               "fixed). coupled_noise keeps the trajectory's planner-lifted noise (isolates the "
+                               "source; the noise is correlated with the noise that produced the completed planner); "
+                               "independent_noise draws fresh forward noise (an ordinary restart), which coupled "
+                               "restart_noise carries into later stages. Needs a trajectory "
+                               "mode with an intermediate stage, the Euler first-stage sampler and zero coarse/mid "
+                               "lock strengths."}),
+                "first_stage_blend": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05,
+                    "tooltip": "completed_planner_* only: C_release + blend * (C_completed - C_release) in the clean "
+                               "latent space; 1 is the completed planner, 0 the trajectory source."}),
+                "first_stage_steps": ("INT", {"default": 0, "min": 0, "max": 64,
+                    "tooltip": "Experimental. 0 (default): the first trajectory stage integrates the planner "
+                               "schedule's suffix after the composition-lock release, exactly as before. N > 0: it "
+                               "takes N intervals from the same start sigma to 0, uniform in flow time (the simple "
+                               "scheduler's spacing), without raising the start noise. The planner, the clean source, "
+                               "the noise and the start sigma are unchanged; the first stage makes N model "
+                               "evaluations. Later stages restart from the changed output; under trajectory_auto "
+                               "their restart sigmas and step counts can change, still bounded by the planner "
+                               "release sigma. Needs a trajectory mode with an intermediate stage, the Euler "
+                               "first-stage sampler and zero coarse/mid lock strengths; an infeasible grid is "
+                               "rejected before sampling."}),
+                "first_stage_upscale": (["interpolate", "configured"], {"default": "interpolate",
+                    "tooltip": "Experimental; completed_planner_* only. Enlargement of the completed planner to the "
+                               "first stage's grid. interpolate (default): bilinear interpolation, exactly as "
+                               "before. configured: latent_upscale_method (the enlargement the later stages use, "
+                               "for example a learned latent upscaler), run once. With first_stage_blend 1 the "
+                               "enlarged latent is the clean source; at 0 nothing is enlarged; in between the "
+                               "learned and trajectory sources are blended (their geometry and fine detail can "
+                               "differ). Inactive with the trajectory source or an interpolate "
+                               "latent_upscale_method."}),
+                "first_stage_start_sigma": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.999, "step": 0.001,
+                    "tooltip": "Experimental. 0 (default): the first trajectory stage starts at the "
+                               "composition-lock release sigma. A value in (0, 1): a completed-planner first stage "
+                               "noises its clean source to this sigma instead (higher re-noises more; lower "
+                               "preserves more of the source). Needs a completed_planner_* first_stage_source, "
+                               "first_stage_blend 1 and first_stage_steps > 0. It changes only the first stage's "
+                               "noise level and grid: the composition lock, the planner, and the bound on later "
+                               "adaptive restart sigmas (the release sigma) are unchanged."}),
             },
         }
 
@@ -499,7 +819,43 @@ class Krea2TurboFlowAlignedRegenerate:
         stage_planning="manual",
         highres_min_step_fraction=0.25,
         patch_lattice_correction="off",
+        nag_enabled=False,
+        nag_scale=3.0,
+        nag_tau=2.5,
+        nag_alpha=0.25,
+        nag_stage_scope="all",
+        nag_sigma_start=1.0,
+        nag_sigma_end=0.0,
+        highres_sampler_name="same_as_planner",
+        final_sampler_name="same_as_highres",
+        restart_stage_steps=0,
+        stage_profiling=False,
+        restart_noise="coupled",
+        img2img_step_increment=0,
+        asag=None,
+        first_stage_source="trajectory",
+        first_stage_blend=1.0,
+        first_stage_steps=0,
+        first_stage_upscale="interpolate",
+        first_stage_start_sigma=0.0,
     ):
+        if type(nag_enabled) is not bool:
+            raise ValueError("nag_enabled must be a boolean")
+        nag_settings = None
+        if asag is not None:
+            if not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None:
+                raise ValueError("the asag input needs the output of Krea 2 ASAG Settings")
+            if nag_enabled:
+                raise ValueError(
+                    "nag_enabled and an enabled asag input are mutually exclusive: ASAG's legacy_nag preset "
+                    "reproduces NAG; turn nag_enabled off or disable the ASAG Settings node"
+                )
+            nag_settings = asag
+        elif nag_enabled:
+            nag_settings = krea2_nag.NAGSettings(
+                scale=nag_scale, tau=nag_tau, alpha=nag_alpha, stage_scope=nag_stage_scope,
+                sigma_start=nag_sigma_start, sigma_end=nag_sigma_end,
+            )
         if latent_upscale_method not in ("interpolate", "sesqui_wan21"):
             raise ValueError("latent_upscale_method must be interpolate or sesqui_wan21")
         if patch_lattice_correction not in PATCH_LATTICE_CORRECTIONS:
@@ -516,13 +872,16 @@ class Krea2TurboFlowAlignedRegenerate:
                 or not 0.0 <= highres_min_step_fraction <= 1.0):
             raise ValueError("highres_min_step_fraction must be between 0 and 1")
         progressive = regeneration_mode == "spectral_progressive"
+        if progressive and handoff_diagnostics in ("log_and_save_latents", "compare_first_handoff"):
+            raise ValueError("spectral_progressive has no planner handoff latents to save; "
+                             "use handoff_diagnostics=off or log")
         # Manual spectral transitions are dormant in every other regeneration mode.
         # Preserve the widget value so switching back restores the schedule.
         transition_sigmas = parse_transition_sigmas(progressive_transition_sigmas) if progressive else []
         if regeneration_mode == "planner_final_native_refine" and latent_upscale_method != "sesqui_wan21":
             raise ValueError("planner_final_native_refine requires latent_upscale_method=sesqui_wan21")
-        if handoff_diagnostics not in ("off", "log", "log_and_save_latents"):
-            raise ValueError("handoff_diagnostics must be off, log or log_and_save_latents")
+        if handoff_diagnostics not in ("off", "log", "log_and_save_latents", "compare_first_handoff"):
+            raise ValueError("handoff_diagnostics must be off, log, log_and_save_latents or compare_first_handoff")
         img2img = regeneration_mode in ("planner_final_img2img", "planner_final_native_refine")
         upscale_only = regeneration_mode == "planner_final_upscale_only"
         native_refine = regeneration_mode == "planner_final_native_refine"
@@ -559,37 +918,83 @@ class Krea2TurboFlowAlignedRegenerate:
             )
         if scheduler not in compat_scheduler_names():
             raise ValueError(f"Unsupported Krea 2 scheduler: {scheduler!r}")
+        if not isinstance(highres_sampler_name, str) or (
+                highres_sampler_name != "same_as_planner" and highres_sampler_name not in krea2_sampler_names()):
+            raise ValueError(
+                f"Unsupported Krea 2 high-resolution sampler {highres_sampler_name!r}; supported: "
+                f"same_as_planner, {', '.join(krea2_sampler_names())}"
+            )
+        if not isinstance(final_sampler_name, str) or (
+                final_sampler_name != "same_as_highres" and final_sampler_name not in krea2_sampler_names()):
+            raise ValueError(
+                f"Unsupported Krea 2 final sampler {final_sampler_name!r}; supported: "
+                f"same_as_highres, {', '.join(krea2_sampler_names())}"
+            )
+        if (isinstance(restart_stage_steps, bool) or not isinstance(restart_stage_steps, int)
+                or not 0 <= restart_stage_steps <= 64):
+            raise ValueError("restart_stage_steps must be an integer between 0 and 64")
+        if (isinstance(img2img_step_increment, bool) or not isinstance(img2img_step_increment, int)
+                or not 0 <= img2img_step_increment <= 64):
+            raise ValueError("img2img_step_increment must be an integer between 0 and 64")
+        if type(stage_profiling) is not bool:
+            raise ValueError("stage_profiling must be a boolean")
+        if (isinstance(first_stage_steps, bool) or not isinstance(first_stage_steps, int)
+                or not 0 <= first_stage_steps <= 64):
+            raise ValueError("first_stage_steps must be an integer between 0 and 64")
+        if first_stage_upscale not in ("interpolate", "configured"):
+            raise ValueError(f"first_stage_upscale must be interpolate or configured, not {first_stage_upscale!r}")
+        first_stage_start_sigma = float(first_stage_start_sigma)
+        if not math.isfinite(first_stage_start_sigma) or not 0.0 <= first_stage_start_sigma < 1.0:
+            raise ValueError("first_stage_start_sigma must be 0 (inherit) or lie in (0, 1)")
+        if restart_noise not in ("coupled", "independent"):
+            raise ValueError(f"restart_noise must be coupled or independent, not {restart_noise!r}")
+        inherit_highres = highres_sampler_name == "same_as_planner"
+        effective_highres = sampler_name if inherit_highres else highres_sampler_name
+        inherit_final = final_sampler_name == "same_as_highres"
+        effective_final = effective_highres if inherit_final else final_sampler_name
         sampler_options = None
         composition_lock_sigma = float(composition_lock_sigma)
         if not math.isfinite(composition_lock_sigma) or not 0.0 <= composition_lock_sigma <= 1.0:
             raise ValueError("composition_lock_sigma must be within [0, 1]")
         if not isinstance(getattr(model, "model", None), comfy.model_base.Krea2):
             raise ValueError("Krea 2 Turbo Flow-Aligned Regenerate requires a native ComfyUI Krea2 MODEL")
-        if sampler_name == "er_sde":
-            sampler_options = krea2_er_sde_options(
-                er_sde_solver_type, er_sde_max_stage, er_sde_eta, er_sde_s_noise
-            )
-            # Report the validated, effective backend values for each queued
-            # invocation. ODE/eta=0 force s_noise=0; the UI widgets alone
-            # cannot prove which parameters the sampler actually received.
-            er_scaler = sampler_options["noise_scaler"]
-            logger.info(
-                "Krea 2 ER-SDE invocation: solver_type=%s eta=%.6g "
-                "max_stage=%d s_noise=%.6g seed=%d",
-                er_scaler.solver_type, er_scaler.eta,
-                sampler_options["max_stage"], sampler_options["s_noise"], seed,
-            )
-        elif sampler_name in ("sa_solver", "sa_solver_pece"):
-            if type(sa_spectrum_forecasts) is not bool:
-                raise ValueError("sa_spectrum_forecasts must be a boolean")
-            if type(sa_planner_spectrum_forecasts) is not bool:
-                raise ValueError("sa_planner_spectrum_forecasts must be a boolean")
-            sampler_options = krea2_sa_solver_options(
-                model, eta=sa_eta, sde_start_percent=sa_sde_start_percent,
-                sde_end_percent=sa_sde_end_percent, s_noise=sa_s_noise,
-                predictor_order=sa_predictor_order, corrector_order=sa_corrector_order,
-                simple_order_2=sa_simple_order_2,
-            )
+        built_options = {}
+
+        def options_for(name):
+            # One validated option set per solver family, shared by every pass
+            # that uses that solver. Euler-family solvers take no options.
+            if name in built_options:
+                return built_options[name]
+            options = None
+            if name == "er_sde":
+                options = krea2_er_sde_options(
+                    er_sde_solver_type, er_sde_max_stage, er_sde_eta, er_sde_s_noise
+                )
+                # Report the validated, effective backend values for each queued
+                # invocation. ODE/eta=0 force s_noise=0; the UI widgets alone
+                # cannot prove which parameters the sampler actually received.
+                er_scaler = options["noise_scaler"]
+                logger.info(
+                    "Krea 2 ER-SDE invocation: solver_type=%s eta=%.6g "
+                    "max_stage=%d s_noise=%.6g seed=%d",
+                    er_scaler.solver_type, er_scaler.eta,
+                    options["max_stage"], options["s_noise"], seed,
+                )
+            elif name in ("sa_solver", "sa_solver_pece"):
+                if type(sa_spectrum_forecasts) is not bool:
+                    raise ValueError("sa_spectrum_forecasts must be a boolean")
+                if type(sa_planner_spectrum_forecasts) is not bool:
+                    raise ValueError("sa_planner_spectrum_forecasts must be a boolean")
+                options = krea2_sa_solver_options(
+                    model, eta=sa_eta, sde_start_percent=sa_sde_start_percent,
+                    sde_end_percent=sa_sde_end_percent, s_noise=sa_s_noise,
+                    predictor_order=sa_predictor_order, corrector_order=sa_corrector_order,
+                    simple_order_2=sa_simple_order_2,
+                )
+            built_options[name] = options
+            return options
+
+        sampler_options = options_for(sampler_name)
         if not isinstance(latent_image, dict) or not isinstance(latent_image.get("samples"), torch.Tensor):
             raise TypeError("Krea 2 requires a LATENT dictionary with tensor samples")
         # Native ComfyUI uses four-channel EmptyLatentImage placeholders for Krea 2,
@@ -609,63 +1014,38 @@ class Krea2TurboFlowAlignedRegenerate:
         explicit_stages = parse_stage_megapixels(stage_megapixels)
         auto_two_passes = (
             stage_planning == "auto_two_passes"
-            and regeneration_mode == "trajectory_auto_native"
+            and regeneration_mode in ("trajectory_auto", "trajectory_auto_native")
             and not explicit_stages
         )
         if stage_planning == "auto_two_passes" and explicit_stages:
             logger.info("Krea 2 auto stage planning is inactive: explicit stage_megapixels takes precedence")
-        native_first = None
+        elif stage_planning == "auto_two_passes" and not auto_two_passes:
+            logger.info("Krea 2 auto stage planning is inactive in regeneration_mode=%s", regeneration_mode)
+        stage_hw = []
+        previous = (low_h, low_w)
         if native_refine:
             if explicit_stages:
-                raise ValueError("planner_final_native_refine computes one 2048px-or-smaller refinement "
-                                 "automatically; clear stage_megapixels")
-            krea2_native_refine_hw((low_h, low_w), (target_h, target_w))
+                raise ValueError("planner_final_native_refine computes its intermediate refinement automatically; clear stage_megapixels")
+            intermediate_stage_hw(previous, (target_h, target_w))
+            stage_mp = []
+        elif auto_two_passes:
+            middle = intermediate_stage_hw(previous, (target_h, target_w))
+            stage_hw.append(middle)
+            first_growth = (middle[0] * middle[1]) / (low_h * low_w)
+            final_growth = (target_h * target_w) / (middle[0] * middle[1])
+            logger.info(
+                "Krea 2 auto_two_passes: planner=%sx%s intermediate=%sx%s target=%sx%s "
+                "per-stage area growth=%.4gx/%.4gx high_resolution_passes=2",
+                low_w * 8, low_h * 8, middle[1] * 8, middle[0] * 8,
+                target_w * 8, target_h * 8, first_growth, final_growth,
+            )
+            previous = middle
             stage_mp = []
         elif explicit_stages:
             stage_mp = explicit_stages
         else:
-            # trajectory_auto_native: the trajectory-driven first stage is the
-            # largest grid inside the model's native range, when one exists
-            # between the planner and an out-of-range output.
-            native_first = (krea2_native_first_stage_hw(
-                                (low_h, low_w), (target_h, target_w),
-                                0.0 if auto_two_passes else max_stage_upscale,
-                            ) if regeneration_mode == "trajectory_auto_native" else None)
-            start_hw = native_first or (low_h, low_w)
-            stage_growth_cap = max_stage_upscale
-            if auto_two_passes:
-                # Compute from actual rounded latent grids (pixel area has the
-                # same ratios). Native-first is constrained by the 2048px axis,
-                # so sqrt(target/planner) alone can undercount later stages.
-                planner_area = low_h * low_w
-                native_area = start_hw[0] * start_hw[1]
-                target_area = target_h * target_w
-                first_growth = native_area / planner_area
-                final_growth = target_area / native_area
-                stage_growth_cap = 1.02 * max(first_growth, final_growth)
-                logger.info(
-                    "Krea 2 auto_two_passes: planner=%sx%s native=%s target=%sx%s "
-                    "per-stage area growth=%.4gx/%.4gx effective_cap=%.4g "
-                    "high_resolution_passes=%d",
-                    low_w * 8, low_h * 8,
-                    f"{start_hw[1] * 8}x{start_hw[0] * 8}" if native_first else "unavailable",
-                    target_w * 8, target_h * 8,
-                    first_growth, final_growth, stage_growth_cap,
-                    2 if native_first else 1,
-                )
-                if final_growth > 7.0:
-                    logger.warning(
-                        "Krea 2 auto_two_passes: final area jump %.2fx exceeds the "
-                        "previously tested 7x range; detail fidelity is unvalidated",
-                        final_growth,
-                    )
             stage_mp = plan_stage_megapixels(
-                start_hw[0] * start_hw[1] * 64.0, target_h * target_w * 64.0, stage_growth_cap)
-        stage_hw = []
-        previous = (low_h, low_w)
-        if not native_refine and not explicit_stages and native_first is not None:
-            stage_hw.append(native_first)
-            previous = native_first
+                low_h * low_w * 64.0, target_h * target_w * 64.0, max_stage_upscale)
         for megapixels in stage_mp:
             hw = latent_target_hw_from_megapixels(latent, megapixels)
             if hw == previous and not explicit_stages:
@@ -691,11 +1071,20 @@ class Krea2TurboFlowAlignedRegenerate:
                     "img2img_start_sigma leaves no usable refinement steps on this schedule; "
                     "it must lie below the first sigma and at or above the last nonzero sigma"
                 )
-            logger.info(
-                "Krea 2 %s: requested start sigma %.4f -> effective sigma %.6f at suffix step %d of %d "
-                "(%d high-resolution steps per stage); later schedule sigmas unchanged; composition_lock_sigma is not used",
-                regeneration_mode, float(img2img_start_sigma), float(img2img_start_sigma), start, steps, steps - start,
-            )
+            if regeneration_mode == "planner_final_img2img" and stage_hw and img2img_step_increment:
+                logger.info(
+                    "Krea 2 %s: start sigma %.4f; native final suffix step %d of %d; "
+                    "refinement step ladder %s; composition_lock_sigma is not used",
+                    regeneration_mode, float(img2img_start_sigma), start, steps,
+                    [steps - start + img2img_step_increment * remaining
+                     for remaining in range(len(stage_hw), -1, -1)],
+                )
+            else:
+                logger.info(
+                    "Krea 2 %s: requested start sigma %.4f -> effective sigma %.6f at suffix step %d of %d "
+                    "(%d high-resolution steps per stage); later schedule sigmas unchanged; composition_lock_sigma is not used",
+                    regeneration_mode, float(img2img_start_sigma), float(img2img_start_sigma), start, steps, steps - start,
+                )
             if stage_hw:
                 logger.info(
                     "Krea 2 resolution stages: planner %sx%s -> %s -> output %sx%s",
@@ -710,7 +1099,7 @@ class Krea2TurboFlowAlignedRegenerate:
                 # planner_final_upscale_only never uses the composition lock.
                 lock_schedule = (
                     effective_er_sde_sigmas(torch.tensor(schedule, dtype=torch.float64), model).tolist()
-                    if sampler_name in ("er_sde", "sa_solver", "sa_solver_pece") else schedule
+                    if effective_highres in ("er_sde", "sa_solver", "sa_solver_pece") else schedule
                 )
                 release = full_lock_prefix_length(lock_schedule, composition_lock_sigma)
                 if release >= len(schedule) - 1:
@@ -729,20 +1118,6 @@ class Krea2TurboFlowAlignedRegenerate:
         shift = float(getattr(model_sampling, "shift", float("nan")))
         if not math.isfinite(shift) or abs(shift - 1.15) > 1e-5:
             raise ValueError("Krea 2 Turbo mode requires the native flow sampling shift 1.15")
-        if max(target_h, target_w) * 8 > 2048:
-            if upscale_only or native_refine:
-                logger.info(
-                    "Krea 2 final output %sx%s is latent-upscaled; no target model inference "
-                    "above the official 2048px per-axis range (mode=%s)",
-                    target_w * 8, target_h * 8, regeneration_mode,
-                )
-            else:
-                logger.warning(
-                    "Krea 2 Turbo experimental target %sx%s exceeds the official "
-                    "2048-pixel-axis inference range; visual fidelity and VRAM use are unvalidated",
-                    target_w * 8, target_h * 8,
-                )
-
         config = ScaleLockConfig(
             lock_strength=coarse_lock_strength,
             lock_strength_start=1.0,
@@ -760,11 +1135,39 @@ class Krea2TurboFlowAlignedRegenerate:
             mid_schedule_hold=0.0,
             full_lock_sigma=composition_lock_sigma,
         )
+        # Resolve which selections run a diffusion stage before building their
+        # solver-specific options: an inactive selection never constructs a
+        # sampler, so its options are neither built nor validated. The sampler
+        # names themselves were validated above.
+        intermediate_active = bool(stage_hw) and not upscale_only and not native_refine
+        final_active = not upscale_only
+        highres_runs = intermediate_active or (inherit_final and final_active)
+        if inherit_highres:
+            highres_options = sampler_options
+        else:
+            highres_options = options_for(effective_highres) if highres_runs else None
+        if inherit_final:
+            final_options = highres_options
+        else:
+            final_options = options_for(effective_final) if final_active else None
+        active_samplers = ({sampler_name} | ({effective_highres} if intermediate_active else set())
+                           | ({effective_final} if final_active else set()))
+        if nag_settings is not None:
+            # Spark's prepare callback would restore this dispatcher later.
+            # Do so on a private clone before any companion preflight.
+            model = krea2_nag.spark.rebind_after_dense_selector(model, krea2_nag._dense_override)
+        nag_settings = _prepare_krea2_nag(
+            nag_settings, model=model, positive=positive, negative=negative, cfg=cfg, sampler_name=sampler_name,
+            schedule=schedule, regeneration_mode=regeneration_mode, stage_hw=tuple(stage_hw),
+            composition_lock_sigma=composition_lock_sigma,
+            # Without intermediate stages the single refinement pass is the final stage.
+            refinement_sampler_name=effective_highres if stage_hw else effective_final,
+        )
         # Keep the opt-in out of ComfyUI sampler.extra_options and scope it to
         # this invocation. No numerical solver implementation is replaced.
         with sa_native_only_scope(
-            sampler_name in ("sa_solver", "sa_solver_pece") and not sa_spectrum_forecasts
-        ):
+            bool(active_samplers & {"sa_solver", "sa_solver_pece"}) and not sa_spectrum_forecasts
+        ), krea2_nag_scope(nag_settings) as nag_request:
             result = run_scale_locked_ksampler(
                 model=model,
                 positive=positive,
@@ -796,13 +1199,64 @@ class Krea2TurboFlowAlignedRegenerate:
                 spectral_calibration=spectral_calibration,
                 spectral_tolerance=float(spectral_tolerance),
                 highres_min_step_fraction=float(highres_min_step_fraction),
+                # None keeps the legacy single-sampler call unchanged.
+                **({} if inherit_highres else {"highres_sampler_name": effective_highres,
+                                                "highres_sampler_options": highres_options}),
+                **({} if inherit_final else {"final_sampler_name": effective_final,
+                                              "final_sampler_options": final_options}),
+                **({"restart_stage_steps": int(restart_stage_steps)} if restart_stage_steps else {}),
+                **({"stage_profiling": True} if stage_profiling else {}),
+                **({"restart_noise": restart_noise} if restart_noise != "coupled" else {}),
+                **({"img2img_step_increment": img2img_step_increment} if img2img_step_increment else {}),
+                # Omitted at the default: the established call is unchanged.
+                **({"first_stage_source": first_stage_source, "first_stage_blend": float(first_stage_blend)}
+                   if first_stage_source != "trajectory" else {}),
+                **({"first_stage_steps": first_stage_steps} if first_stage_steps else {}),
+                **({"first_stage_upscale": first_stage_upscale} if first_stage_upscale != "interpolate" else {}),
+                **({"first_stage_start_sigma": first_stage_start_sigma} if first_stage_start_sigma else {}),
             )
+        _report_krea2_nag(nag_request, {"node": "Krea2TurboFlowAlignedRegenerate", "seed": int(seed),
+                                        "steps": steps, "scheduler": scheduler,
+                                        # The solver of each resolution role (planner, intermediate, final).
+                                        "samplers": {"planner": sampler_name,
+                                                     "intermediate": effective_highres if stage_hw else None,
+                                                     "final": effective_final},
+                                        "regeneration_mode": regeneration_mode, "stage_hw": list(stage_hw),
+                                        "planner_megapixels": float(planner_megapixels)})
         output, denoised_output = result.output, result.denoised_output
         if patch_lattice_correction == "final_latent":
             shared = denoised_output is output
             output = _without_patch_lattice(output, "output")
             denoised_output = output if shared else _without_patch_lattice(denoised_output, "denoised output")
         return (output, result.lowres_planner, denoised_output)
+
+
+if os.getenv("SLRD_BENCH_REEXECUTE") == "1":
+    from uuid import uuid4
+
+    def _rerun_krea2_sampler(cls, **kwargs):
+        """Invalidate only this sampler and its dependents for same-seed timing."""
+        return uuid4().hex
+
+    def _fresh_benchmark_prompt(request):
+        # IsChangedCache trusts the memo on a replayed history prompt.
+        # Discard only that sampler's previous result, before key construction.
+        prompt = request.get("prompt")
+        if not isinstance(prompt, dict):
+            return request
+        changes = {key: {k: v for k, v in node.items() if k != "is_changed"}
+                   for key, node in prompt.items() if isinstance(node, dict)
+                   and node.get("class_type") == "Krea2TurboFlowAlignedRegenerate"
+                   and "is_changed" in node}
+        return {**request, "prompt": {**prompt, **changes}} if changes else request
+
+    # Standalone execution may have no PromptServer.
+    import sys
+    _server = getattr(getattr(sys.modules.get("server"), "PromptServer", None), "instance", None)
+    if hasattr(_server, "add_on_prompt_handler"):
+        _server.add_on_prompt_handler(_fresh_benchmark_prompt)
+
+    Krea2TurboFlowAlignedRegenerate.IS_CHANGED = classmethod(_rerun_krea2_sampler)
 
 
 class Krea2SpectralCalibration:
@@ -2322,6 +2776,7 @@ NODE_CLASS_MAPPINGS = {
     "ScaleLockedDetailerHookProvider": ScaleLockedDetailerHookProvider,
     "SLRDLoadKrea2HandoffDiagnostics": SLRDLoadKrea2HandoffDiagnostics,
     "Krea2SpectralCalibration": Krea2SpectralCalibration,
+    **ASAG_NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2335,5 +2790,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ScaleLockedDetailerHookProvider": "Scale-Locked Detailer Hook Provider",
     "SLRDLoadKrea2HandoffDiagnostics": "Scale-Locked Load Krea 2 Handoff Diagnostics",
     "Krea2SpectralCalibration": "Krea 2 Spectral Calibration (Scale-Locked)",
+    **ASAG_NODE_DISPLAY_NAME_MAPPINGS,
 }
 
