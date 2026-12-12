@@ -81,6 +81,20 @@ def by_kind(api, kind):
     return [n["inputs"] for n in api.values() if n["class_type"] == kind]
 
 
+def test_reference_manifest_provenance():
+    manifest = json.loads((WF / "krea2-reference-environment.json").read_text())
+    repo = "https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion"
+    runtime, = (r for r in manifest["repositories"] if r["repository"] == repo)
+    assert runtime["revision"] == "42d2d1effe8414c9d5535909ae74d0b8e0113418"
+    assert "release" not in runtime
+    assert runtime["revision_role"].startswith("Post-v1.4.1 runtime commit")
+    assert manifest["historical_manifest"] == (
+        f"{repo}/blob/adb912b3c63dbbd8e7adc87e061e2fa1f361a865/workflows/krea2-reference-environment.json"
+    )
+    assert manifest["benchmark_environment"]["torch"] == "2.10.0+cu130"
+    assert "CK_SPARK_EIGH" not in manifest["launch_environment"]
+
+
 def test_profile_configuration():
     manifest = json.loads((WF / "krea2-reference-environment.json").read_text())
     model_paths = {m["path"].split("/")[-1] for m in manifest["models"]}

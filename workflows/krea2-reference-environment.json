@@ -25,7 +25,7 @@
       "overlays": [
         {
           "url": "https://github.com/Comfy-Org/comfy-kitchen/pull/408",
-          "head": "bec55cd0e5b3c48f030b4a713f29403443af2341"
+          "head": "86e82613ace10b374888cde617f2428329464581"
         },
         {
           "url": "https://github.com/Comfy-Org/comfy-kitchen/pull/410",
@@ -42,8 +42,7 @@
         "advanced",
         "benchmark"
       ],
-      "release": "v1.4.1",
-      "revision_role": "Audited v1.4.0 runtime source; v1.4.1 adds reference workflows and documentation without changing the runtime."
+      "revision_role": "Post-v1.4.1 runtime commit for native Spark grouping. ASAG reports partition routes without custom eigensolver counters."
     },
     {
       "kind": "custom_node",
@@ -81,6 +80,7 @@
     "COMFY_KREA2_SHARED_INT8": "1",
     "COMFY_KREA2_GATED_INT8": "0"
   },
+  "historical_manifest": "https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion/blob/adb912b3c63dbbd8e7adc87e061e2fa1f361a865/workflows/krea2-reference-environment.json",
   "benchmark_environment": {
     "os": "Linux/WSL2",
     "torch": "2.10.0+cu130",

@@ -51,7 +51,11 @@ For a WSL shell launch profile, prefix each assignment with `export `. For a nat
 - **Spectrum and ModeExplorer:** Both are disabled in Advanced by default. Enable one at a time and compare at a fixed seed. ModeExplorer precedes Spectrum; the benchmark does not include either node. The sampler disables planner forecasts when Spectrum is connected. The optional companion paths are not a claim of matched real-checkpoint quality.
 - **Resolution:** The Benchmark uses a 2.00 decimal MP planner and automatic geometric two-pass planning, which selects the aligned 1152 × 1728 and 2016 × 3040 grids for the 3552 × 5328 target. Explicit first-stage and restart step counts are 4 and 2. Basic uses a single refinement and does not request automatic two-pass planning.
 
+The [original v1.4.1 manifest](https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion/blob/adb912b3c63dbbd8e7adc87e061e2fa1f361a865/workflows/krea2-reference-environment.json) records the historical overlay revisions and launch settings. The current manifest pins a later Scale-Locked runtime commit that removes custom solver telemetry.
+
 ## 4. Validation
+
+The native ComfyUI CPU integration job installs `comfy-kitchen==0.2.40` and uses independently pinned companion revisions. Its results cover CPU integration only. Qualifying the full reference stack requires a CUDA run with the managed Kitchen wheel built from the listed overlays and the exact companion revisions.
 
 These reference graphs are paired UI and API definitions. Their structural checks verify widget ordering, socket types, link integrity and the public profile's configuration. They do not prove GPU execution, actual frontend round-trip behavior or image quality.
 
