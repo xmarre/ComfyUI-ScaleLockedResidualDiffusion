@@ -21,29 +21,28 @@
     {
       "kind": "kitchen",
       "repository": "https://github.com/Comfy-Org/comfy-kitchen",
-      "base": "e259c3de3850a7997e04a3dd3bb91798de06dbfe",
+      "base": "88e7d9d6681723cc962a662be08fdf5b956c4d8e",
       "overlays": [
         {
           "url": "https://github.com/Comfy-Org/comfy-kitchen/pull/408",
-          "head": "379cd1574340cb8a5325d5e16a11ed435b94a5cf"
+          "head": "86e82613ace10b374888cde617f2428329464581"
         },
         {
           "url": "https://github.com/Comfy-Org/comfy-kitchen/pull/410",
-          "head": "abaff2808f46740cb6bb9ce2b0eedc9f13b23119"
+          "head": "8c7e9f3151aed6ae4a5f06e8c42b1e957affd774"
         }
       ]
     },
     {
       "kind": "custom_node",
       "repository": "https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion",
-      "revision": "63dec5cf637f563f8bf79a28d1e7c6d3d1bdb77b",
+      "revision": "42d2d1effe8414c9d5535909ae74d0b8e0113418",
       "required_for": [
         "basic",
         "advanced",
         "benchmark"
       ],
-      "release": "v1.4.1",
-      "revision_role": "Audited v1.4.0 runtime source; v1.4.1 adds reference workflows and documentation without changing the runtime."
+      "revision_role": "Post-v1.4.1 runtime commit for native Spark grouping. ASAG reports partition routes without custom eigensolver counters."
     },
     {
       "kind": "custom_node",
@@ -77,11 +76,11 @@
     }
   ],
   "launch_environment": {
-    "CK_SPARK_EIGH": "batched",
     "SLRD_ASAG_FUSION": "full",
     "COMFY_KREA2_SHARED_INT8": "1",
     "COMFY_KREA2_GATED_INT8": "0"
   },
+  "historical_manifest": "https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion/blob/adb912b3c63dbbd8e7adc87e061e2fa1f361a865/workflows/krea2-reference-environment.json",
   "benchmark_environment": {
     "os": "Linux/WSL2",
     "torch": "2.10.0+cu130",
@@ -89,6 +88,7 @@
     "gpu": "RTX PRO 6000 Blackwell 96 GB"
   },
   "notes": [
+    "benchmark_environment describes the historical run with custom batched grouping. The listed overlays and launch environment use native PyTorch grouping. Prefer PyTorch 2.12 or newer on compatible CUDA builds.",
     "Basic does not require the optimization overlays if the installed core supports native Krea 2 and the selected checkpoint.",
     "Advanced and benchmark require a compatible CUDA Kitchen build, Spark and the INT8 attention selector.",
     "The recorded heads are the intended revisions; Patcher PR overlays resolve current PR heads. Check actual resolved revisions before comparing timings."

@@ -491,8 +491,6 @@ class NAGStats:
     # Of reference_attention_calls with a text reference (anchored_fast_path):
     reference_lse_only_calls: int = 0    # image-query reference partitions evaluated as LSE only
     reference_full_output_calls: int = 0  # image-query reference partitions with their value output
-    spark_batched_solves: int = 0
-    spark_basis_fallbacks: int = 0
     fused_spans: int = 0
     fused_queries: int = 0
     shared_direction_terms: int = 0      # anchored competition terms formed from the baseline's T - I
@@ -1496,7 +1494,6 @@ class Krea2NAG:
                      f" extra_backend_attention_calls={s.backend_attention_calls}"
                      f" partition_attention_calls={s.partition_attention_calls}"
                      f" quantized_partition_calls={s.quantized_partition_calls}"
-                     f" spark_batched_solves={s.spark_batched_solves} spark_basis_fallbacks={s.spark_basis_fallbacks}"
                      f" fused_spans={s.fused_spans} fused_queries={s.fused_queries}"
                      f" spark_partition_calls={s.spark_partition_calls}"
                      f" spark_partition_fallbacks={s.spark_partition_fallbacks}"
@@ -2158,7 +2155,6 @@ def _spark_partitions(options, previous, image_tokens, device, dtype, blocks):
         out, lse = run(*(x.transpose(1, 2) for x in (q, k, v)), topk_ratio=ratio, scale=scale)
         return out.transpose(1, 2), lse
 
-    partition.basis_stats = getattr(ck, "spark_basis_stats", None)
     return ops.LSEKernel("comfy_kitchen_spark_lse", partition), reasons
 
 
@@ -2776,27 +2772,12 @@ class _AttentionOverride:
                 stats.spark_partition_fallbacks[reason] = stats.spark_partition_fallbacks.get(reason, 0) + 1
                 _log_once(owner, ("spark_partition_fallback", reason),
                           "Krea 2 ASAG Spark image-key partition uses %s: %s", image_kernel.name, reason)
-        read_basis = (getattr(image_kernel.function, "basis_stats", None)
-                      if image_kernel is call.spark_image_kernel else None)
-        before_basis = read_basis() if callable(read_basis) else None
         with profile_range(owner.stage_role, q.device, f"image_key/{image_kernel.name}"):
             image, lse_image = ops.attention_lse(image_kernel, qi, ki, vi, scale)
         if _SHADOW and image_kernel is call.spark_image_kernel:
             _shadow_partition(call, block, qi, ki, vi, scale, (image, lse_image), call.image_kernel or kernel)
         if call.execution == "partitioned_spark":
             realized = "spark" if image_kernel is call.spark_image_kernel else "dense"
-            if before_basis and before_basis.get("version") == 1:
-                after_basis = read_basis()
-                solved = after_basis["batched"] - before_basis["batched"]
-                fallback = after_basis["fallback"] - before_basis["fallback"]
-                stats.spark_batched_solves += solved
-                stats.spark_basis_fallbacks += fallback
-                # Provenance only. Both basis solvers produce the same route:
-                # Spark grouping over an orthonormal basis of the same top
-                # invariant subspace of the same Gram matrix, with the same
-                # budget. Exact key sets are not reproducible across ulp-level
-                # basis perturbations under either solver, so a solver change
-                # is not a route change and must not invalidate forecasting.
             self._note_spark_block(block, realized)
         if image_kernel is call.spark_image_kernel:
             stats.spark_partition_calls += 1
@@ -3582,8 +3563,6 @@ def stage_provenance(owner: "Krea2NAG", stats: Optional[NAGStats] = None) -> dic
                    "forecast_requests": max(0, s.requests - s.forwards),
                    "active_forwards": s.active_forwards, "inert_forwards": s.inert_forwards,
                    "spark_partition_calls": s.spark_partition_calls,
-                   "spark_batched_solves": s.spark_batched_solves,
-                   "spark_basis_fallbacks": s.spark_basis_fallbacks,
                    "asag_fusion_policy": fusion_policy,
                    "asag_fusion_requested": ops.resolve_fusion_policy(fusion_policy),
                    "spark_partition_fallbacks": dict(s.spark_partition_fallbacks),

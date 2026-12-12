@@ -339,18 +339,7 @@ def run(fixture, args, device):
         del full_text, dense, parts
     samples = {}
     for name, fn in (("spark", spark), ("dense_int8", lambda: ops.attention_lse(int8, q, k, v, scale))):
-        stats = getattr(ck, "spark_basis_stats", None)
-        before = stats() if callable(stats) else None
         (out, lse), timing = measure(fn, device, args.repeats)
-        if name == "spark":
-            timing["batched_qualified"] = False
-        if name == "spark" and before and before.get("version") == 1:
-            after = stats()
-            basis = timing["basis"] = {"requested": after["requested"], **{
-                key: after[key] - before[key] for key in ("batched", "fallback")}}
-            timing["batched_qualified"] = (basis["requested"] == "batched"
-                                           and basis["batched"] == timing["calls"]
-                                           and basis["fallback"] == 0)
         sampled = (out.index_select(2, rows), lse.index_select(2, rows))
         del out, lse
         got = operator(sampled, text, ref, groups, strength=args.strength, text_gain=args.text_gain)

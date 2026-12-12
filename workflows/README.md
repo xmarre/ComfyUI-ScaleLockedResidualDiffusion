@@ -26,21 +26,20 @@ Select the installed filenames in the three loaders. The CLIP loader type must b
 
 Use [ComfyUI Patcher](https://github.com/xmarre/ComfyUI-Patcher) to register an existing ComfyUI installation and manage the repositories below. The [environment manifest](krea2-reference-environment.json) records repository URLs, base revisions, expected PR heads, model files and launch environment. It is a declarative manifest, not an importable Patcher profile.
 
-1. Register the installation and select its actual Python environment. Install [Scale-Locked v1.4.1](https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion/releases/tag/v1.4.1) as a managed custom node. The v1.4.0 revision in the manifest identifies the unchanged audited runtime source. For Advanced, also install Spectrum Krea 2 v0.3.0 and ModeExplorer v0.2.0 at the revisions in the manifest.
+1. Register the installation and select its actual Python environment. Install Scale-Locked as a managed custom node at the runtime revision in the manifest. For Advanced, also install Spectrum Krea 2 v0.3.0 and ModeExplorer v0.2.0 at the revisions in the manifest.
 2. For Basic, a compatible native Krea 2 ComfyUI checkout is sufficient. Queue a basic run before changing the attention backend.
 3. For Advanced and Benchmark, select the core tracked base and apply [ComfyUI #18371](https://github.com/Comfy-Org/ComfyUI/pull/18371) in the core overlay editor.
-4. Enable managed Comfy Kitchen source. Select its tracked base, then apply [Kitchen #408](https://github.com/Comfy-Org/comfy-kitchen/pull/408) and [Kitchen #410](https://github.com/Comfy-Org/comfy-kitchen/pull/410) in that order. They are independent on the audited base. #408 supplies grouped Spark LSE and the optional batched eigensolver; #410 supplies shared ConvRot preparation consumed by #18371.
+4. Enable managed Comfy Kitchen source. Select its tracked base, then apply [Kitchen #408](https://github.com/Comfy-Org/comfy-kitchen/pull/408) and [Kitchen #410](https://github.com/Comfy-Org/comfy-kitchen/pull/410) in that order. They are independent on the audited base. #408 supplies grouped Spark LSE with native PyTorch grouping; #410 supplies shared ConvRot preparation consumed by #18371.
 5. Check the resolved revisions against the manifest. PR heads can change. If they differ, the checkout is not the pinned reference environment. Do not silently substitute an untested stack for a matched comparison. Let Patcher build and install Kitchen in the managed Python environment. Select suitable CUDA targets in Kitchen build settings and check that materialization reports a valid runtime.
 6. In the saved launch profile, set these environment variables before ComfyUI starts:
 
 ```text
-CK_SPARK_EIGH=batched
 SLRD_ASAG_FUSION=full
 COMFY_KREA2_SHARED_INT8=1
 COMFY_KREA2_GATED_INT8=0
 ```
 
-For a WSL shell launch profile, prefix each assignment with `export `. For a native Windows launch profile, use its environment fields. The batched eigensolver is qualified for compatible Linux/WSL CUDA configurations; it can fall back to the original Torch solver. Check runtime dispatch and the Kitchen build logs. Do not assume that requesting a route establishes that it ran.
+For a WSL shell launch profile, prefix each assignment with `export `. For a native Windows launch profile, use its environment fields. Remove `CK_SPARK_EIGH` from existing profiles. Grouping uses `torch.linalg.eigh`. Prefer PyTorch 2.12 or later on compatible CUDA builds. Older builds can spend considerably longer in grouping. The recorded PyTorch 2.10 benchmark used a separate batched solver. Its timings describe that historical configuration.
 
 7. Start ComfyUI through Patcher, load the workflow and confirm the model selectors. Start with a low canvas size if GPU memory is limited.
 
@@ -52,7 +51,11 @@ For a WSL shell launch profile, prefix each assignment with `export `. For a nat
 - **Spectrum and ModeExplorer:** Both are disabled in Advanced by default. Enable one at a time and compare at a fixed seed. ModeExplorer precedes Spectrum; the benchmark does not include either node. The sampler disables planner forecasts when Spectrum is connected. The optional companion paths are not a claim of matched real-checkpoint quality.
 - **Resolution:** The Benchmark uses a 2.00 decimal MP planner and automatic geometric two-pass planning, which selects the aligned 1152 × 1728 and 2016 × 3040 grids for the 3552 × 5328 target. Explicit first-stage and restart step counts are 4 and 2. Basic uses a single refinement and does not request automatic two-pass planning.
 
+The [original v1.4.1 manifest](https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion/blob/adb912b3c63dbbd8e7adc87e061e2fa1f361a865/workflows/krea2-reference-environment.json) records the historical overlay revisions and launch settings. The current manifest pins a later Scale-Locked runtime commit that removes custom solver telemetry.
+
 ## 4. Validation
+
+The native ComfyUI CPU integration job installs `comfy-kitchen==0.2.40` and uses independently pinned companion revisions. Its results cover CPU integration only. Qualifying the full reference stack requires a CUDA run with the managed Kitchen wheel built from the listed overlays and the exact companion revisions.
 
 These reference graphs are paired UI and API definitions. Their structural checks verify widget ordering, socket types, link integrity and the public profile's configuration. They do not prove GPU execution, actual frontend round-trip behavior or image quality.
 

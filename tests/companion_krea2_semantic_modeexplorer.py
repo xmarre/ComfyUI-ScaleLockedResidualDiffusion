@@ -232,14 +232,10 @@ def test_spark_partition_mode_native_eligible_dispatch(caplog, spark_model, scal
     settings = replace(settings, asag=replace(settings.asag, execution="partitioned_spark", token_guidance=token))
     calls = []
 
-    basis = dict(version=1, requested="batched", fallback=0, batched=0)
-
     def eligible(options, previous, image_tokens, device, dtype, blocks):
         def run(q, k, v, scale):
             calls.append(q.shape)
-            basis["fallback"] += 1
             return nag.ops._flash_cpu(q, k, v, scale)
-        run.basis_stats = basis.copy
         return nag.ops.LSEKernel("instrumented_spark_cpu", run), (None,) * len(blocks)
 
     monkeypatch.setattr(nag, "_spark_partitions", eligible)
@@ -253,7 +249,6 @@ def test_spark_partition_mode_native_eligible_dispatch(caplog, spark_model, scal
     assert counts["spark_partition_calls"] == len(calls) > 0
     assert counts["spark_runtime_fallbacks"] == 0
     assert counts["quantized_partition_calls"] == 0
-    assert request.owners[0].stats.spark_basis_fallbacks == len(calls)
     assert report["forecast"] > 0
 
 

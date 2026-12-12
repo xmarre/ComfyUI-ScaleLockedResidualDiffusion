@@ -1636,8 +1636,7 @@ actual dtype and keep ratio. The default groups model two execution partitions.
 
 ```bash
 (cd tests && TRITON_INTERPRET=0 SLRD_ASAG_FUSION=off python -m pytest -q --rootdir=. --confcutdir=. test_krea2_asag_fusion.py)
-CK_SPARK_EIGH=torch SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --compare-fusion --dtype float16
-CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --dtype float16
+SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --compare-fusion --dtype float16
 ```
 
 The benchmark reports first invocation separately, then warmed wall,
@@ -1646,7 +1645,7 @@ Submission includes any internal synchronization. The correction comparison
 holds full-length dense image and exact text partitions fixed. The image
 comparison includes grouping and uses sampled FP64 rows. Reserved peaks
 include allocator history. Compare each size in a fresh process for
-independent peaks. Check the packed-solver counts and the Kitchen routing
+independent peaks. Check the Kitchen routing
 comparison before drawing conclusions about the sparse crossover.
 
 For same-seed whole-workflow comparisons, export
@@ -1657,16 +1656,12 @@ prompt, reference conditioning, weights, noise, seed, sampler, steps,
 resolution ladder, dense exceptions and keep ratio throughout. Restart
 between arms with these process settings.
 
-| Arm | CK_SPARK_EIGH | SLRD_ASAG_FUSION |
-| --- | --- | --- |
-| A | torch | off |
-| B | batched | off |
-| C | torch | full |
-| D | batched | full |
+Compare `SLRD_ASAG_FUSION=off` with `SLRD_ASAG_FUSION=full` on the same
+PyTorch and CUDA build.
 
 Record the first run separately. Discard two warmups and compare at least
 five executions per arm by median and spread. Verify fresh sampling logs,
-`spark_partition_calls`, `spark_batched_solves`, `spark_basis_fallbacks`,
+`spark_partition_calls`, `spark_partition_fallbacks`,
 `quantized_partition_calls`, `reference_propagations`, `token_kernel_calls`,
 `fused_spans` and `fused_queries`. Fusion eligibility is per operator and
 block. A fallback is not evidence of candidate performance. With fusion
@@ -1683,18 +1678,15 @@ composition, identity, anatomy, texture and prompt attributes across arms.
 Keep the existing threshold, dense blocks and reference-LSE policy until
 measured throughput, numerical agreement and real images support a change.
 
-When the v1 Kitchen counters report that a requested batched basis fell
-back to the PyTorch eigensolver, the block still returns Spark attention
-and the realized route is still `spark`: both solvers return a basis of
-the same top invariant subspace, and the grouping, budget and exact
-attention over retained keys are unchanged. The counters are provenance
-for benchmark arms; a nonzero `spark_basis_fallbacks` means the arm did not
-measure the batched solver.
+Spark uses PyTorch eigendecomposition. The stage count map reports the
+realized attention route. Consumers of historical records can ignore
+`spark_batched_solves` and `spark_basis_fallbacks`. Their absence conveys
+no information about PyTorch's internal solver dispatch.
 
 ## Matched intermediate Spark qualification
 
-Keep a qualified batched solver and full fusion enabled in both arms. Set
-`CK_SPARK_EIGH=batched`, `SLRD_ASAG_FUSION=full` and
+Keep the runtime fixed in both arms. Set
+`SLRD_ASAG_FUSION=full` and
 `SLRD_BENCH_REEXECUTE=1` before starting ComfyUI. Change only the Spark
 selector's `min_tokens` between arms. It compares the unpadded image length.
 The sigma window and dense exceptions still apply.
@@ -1710,8 +1702,7 @@ and one active reference. Each pair is grouped Spark / dense INT8.
 | 73926 | 50 / 6 | 50 / 6 | 56 each |
 
 Use realized native predictions to interpret the counts. Forecasts skip
-block execution. Require one batched solve per Spark call and zero basis
-fallbacks for this timing comparison. Keep the keep ratio fixed. A 5% budget
+block execution. Verify the realized partition counts. Keep the keep ratio fixed. A 5% budget
 selects 19 of 375 tiles at 23940 and 58 of 1156 at 73926 before forced
 diagonal coverage. Tail representatives and a partially filled last tile
 make realized exact coverage vary. Compare warmed same-seed repeats in
@@ -1724,7 +1715,7 @@ The benchmark fingerprint is a JSON string. Each new server submission
 drops the benchmark sampler's previous `is_changed` memo on a copy if a
 history prompt includes it. Direct executor callers must provide a fresh
 prompt without that memo. Unset only `SLRD_BENCH_REEXECUTE` and restart
-for ordinary caching with the optimized solver and guidance still enabled.
+for ordinary caching with Spark and guidance still enabled.
 
 ### Isolating attention costs
 
@@ -1734,8 +1725,8 @@ would change routing. For example, these commands measure a synthetic
 refinement layout and a separate reference comparison.
 
 ```bash
-CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --tokens 23940 --keep .05 --routes --repeats 7 > intermediate.jsonl
-CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --tokens 23940 73926 --keep .05 --compare-reference > reference.jsonl
+SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --tokens 23940 --keep .05 --routes --repeats 7 > intermediate.jsonl
+SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --tokens 23940 73926 --keep .05 --compare-reference > reference.jsonl
 ```
 
 For a planner with a single union, supply its active rows and effective
@@ -1756,13 +1747,12 @@ file local. Unset the variable and restart before measuring generation.
 Use a trusted local fixture with the matching Kitchen build.
 
 ```bash
-CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --fixture "$HOME/krea-intermediate-b2.pt" --keep .05 --routes --compare-reference > block.jsonl
+SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --fixture "$HOME/krea-intermediate-b2.pt" --keep .05 --routes --compare-reference > block.jsonl
 ```
 
 The captured scale, effective gains, text and reference lengths and strength
 override synthetic defaults. Both image arms include preparation and LSE.
-`batched_qualified` requires v1 counters for the first call, both warmups
-and every measured call. Check `matches_timed_sample` before interpreting
+Check `matches_timed_sample` before interpreting
 the untimed routing replay. FP64 image attention uses sampled original
 queries across all keys. The guided comparison shares exact text providers.
 `--compare-reference` times full and qualified LSE-only reference calls
