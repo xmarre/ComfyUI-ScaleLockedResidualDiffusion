@@ -286,7 +286,6 @@ def test_matched_benchmark_arms_and_reference_metrics(monkeypatch):
     device = torch.device("cpu")
     fixture = bench.synthetic(65, args, device)
     seen = []
-    counts = dict(version=1, batched=0, fallback=0, requested="batched")
 
     def partition(q, k, v, scale):
         seen.append((q.data_ptr(), k.data_ptr(), v.data_ptr()))
@@ -294,7 +293,6 @@ def test_matched_benchmark_arms_and_reference_metrics(monkeypatch):
 
     def sparse(q, k, v, topk_ratio, scale):
         assert topk_ratio == .05
-        counts["batched"] += 1
         out, log = partition(*(x.transpose(1, 2) for x in (q, k, v)), scale)
         return out.transpose(1, 2), log
 
@@ -303,7 +301,7 @@ def test_matched_benchmark_arms_and_reference_metrics(monkeypatch):
         return True
 
     monkeypatch.setitem(sys.modules, "comfy_kitchen", SimpleNamespace(
-        spark_attention_with_lse=sparse, spark_basis_stats=counts.copy))
+        spark_attention_with_lse=sparse))
     monkeypatch.setitem(sys.modules, "krea2_asag_triton", SimpleNamespace(try_span=write))
     monkeypatch.setattr(bench, "measure", lambda fn, *a: (fn(), {"calls": 1, "wall_ms_median": 1.}))
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a: "test")
@@ -316,14 +314,9 @@ def test_matched_benchmark_arms_and_reference_metrics(monkeypatch):
     metrics = bench.run(fixture, args, device)
     json.dumps(metrics, allow_nan=False)
     assert len(seen) == 3 and len(set(seen)) == 1
-    assert metrics["spark"]["basis"]["batched"] == 1
-    assert metrics["spark"]["batched_qualified"]
+    assert "basis" not in metrics["spark"] and "batched_qualified" not in metrics["spark"]
     assert metrics["spark_vs_dense"]["competition_abs_error"]["max"] == 0.
     assert metrics["reference"]["guided_relative_rms"] < 1e-5
-    def fallback(*a, **kw):
-        counts["fallback"] += 1
-        return sparse(*a, **kw)
-    monkeypatch.setattr(sys.modules["comfy_kitchen"], "spark_attention_with_lse", fallback)
     def replay(q, k, v, **kw):
         assert kw["scale"] == .125 and kw["topk_ratio"] == .05
         y, lse = partition(*(t.transpose(1, 2) for t in (q, k, v)), kw["scale"])
@@ -333,7 +326,6 @@ def test_matched_benchmark_arms_and_reference_metrics(monkeypatch):
                         SimpleNamespace(cuda=SimpleNamespace(sol_attn=replay)))
     args.routes = True
     metrics = bench.run(dict(fixture, scale=.125), args, device)
-    assert not metrics["spark"]["batched_qualified"]
     assert metrics["routing_replay"]["matches_timed_sample"]
 
 

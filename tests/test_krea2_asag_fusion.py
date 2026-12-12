@@ -175,24 +175,16 @@ def test_partitioned_runtime_spans(monkeypatch, stable, fail_after_first, explic
     torch.testing.assert_close(actual, expected, rtol=5e-6, atol=3e-6)
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_spark_basis_forecast_witness(fallback):
+def test_spark_partition_forecast_witness():
     from types import SimpleNamespace as NS
     import krea2_nag as nag
 
-    counters = dict(version=1, requested="batched", batched=5, fallback=4)
-
-    def partition(*args):
-        counters["fallback" if fallback else "batched"] += 1
-        return ops.attention_lse_math(*args)
-
-    partition.basis_stats = counters.copy
     stats = nag.NAGStats(spark_partition_realized=[None], spark_partition_plan=("spark",))
     owner = NS(stage_role="final", stats=stats, _spec=ops.CorrectionSpec(),
                plan=NS(independent_budget=False),
                asag=NS(diagnostics=False, anchored_fast_path="off", shared_direction_requested=False))
     kernel = ops.LSEKernel("math", ops.attention_lse_math)
-    call = nag._Call(owner, 2, 64, 0, kernel=kernel, spark_image_kernel=ops.LSEKernel("spark", partition),
+    call = nag._Call(owner, 2, 64, 0, kernel=kernel, spark_image_kernel=ops.LSEKernel("spark", ops.attention_lse_math),
                      execution="partitioned_spark", spark_ineligible=(None,))
     override = nag._AttentionOverride(call, None)
     x = torch.zeros(1, 2, 66, 16, dtype=torch.float16, device=DEVICE)
@@ -201,10 +193,7 @@ def test_spark_basis_forecast_witness(fallback):
     assert out.shape == (1, 66, 32)
     _, plan, expected, actual, realized = nag.Krea2NAG.spark_partition_witness(owner)
     assert expected == actual == 1
-    # A basis solver fallback is provenance, not a route change.
     assert realized == plan
-    assert stats.spark_batched_solves == int(not fallback)
-    assert stats.spark_basis_fallbacks == int(fallback)
 
 
 @pytest.mark.parametrize("mode", [1, 2])
