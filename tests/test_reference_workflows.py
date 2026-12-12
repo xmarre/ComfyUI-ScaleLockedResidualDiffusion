@@ -127,3 +127,15 @@ def test_profile_configuration():
         "CK_SPARK_EIGH": "batched", "SLRD_ASAG_FUSION": "full",
         "COMFY_KREA2_SHARED_INT8": "1", "COMFY_KREA2_GATED_INT8": "0",
     }
+
+
+def test_node_layout_has_no_overlaps():
+    for name in NAMES:
+        nodes = load(name)["nodes"]
+        for i, a in enumerate(nodes):
+            ax, ay = a["pos"]
+            aw, ah = a["size"]
+            for b in nodes[i + 1:]:
+                bx, by = b["pos"]
+                bw, bh = b["size"]
+                assert ax + aw <= bx or bx + bw <= ax or ay + ah <= by or by + bh <= ay, (name, a["id"], b["id"])
