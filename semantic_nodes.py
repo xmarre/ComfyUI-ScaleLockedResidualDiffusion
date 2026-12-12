@@ -1,0 +1,753 @@
+"""ComfyUI nodes for Krea 2 semantic targets and selective token guidance.
+
+``Krea 2 Semantic Text Encode`` encodes a prompt exactly as ``CLIPTextEncode``
+does (``clip.tokenize`` then ``clip.encode_from_tokens_scheduled``) and
+attaches the conditioning rows of named target phrases, resolved from the
+same token sequence. ``Krea 2 Token Guidance`` adds per-group token gains to
+a ``KREA2_ASAG`` configuration. See ``docs/krea2-semantic-guidance.md``.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+import hashlib
+import json
+import logging
+
+from . import krea2_asag, krea2_nag
+from . import krea2_semantic as semantic
+from . import krea2_guidance_ops as ops
+
+logger = logging.getLogger(__name__)
+ASAG_TYPE = "KREA2_ASAG"
+WILDCARD_PROVENANCE_TYPE = "WILDCARD_PROVENANCE"
+_PROVENANCE_TOOLTIP = (
+    "Optional: the wildcard_provenance output of the wildcard processor (for example Impact Wildcard Processor) "
+    "whose processed text reaches text directly or through supported core routing nodes. Needed for wildcard "
+    "targets ('action: __positions__'): each "
+    "selects the tokens of that wildcard's expansions in this prompt, from the processor's own record of the "
+    "expansion (never by searching for the text). A record of another text is rejected.")
+
+
+class Krea2SemanticTextEncode:
+    """CLIPTextEncode for Krea 2 with tokenizer-aligned semantic targets."""
+
+    CATEGORY = "conditioning/scale_locked"
+    RETURN_TYPES = ("CONDITIONING", "CONDITIONING", "STRING")
+    RETURN_NAMES = ("conditioning", "counterfactual", "targets_json")
+    FUNCTION = "encode"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "clip": ("CLIP", {"tooltip": "Krea 2 text encoder (CLIPLoader type krea2), with the same LoRAs as the "
+                                         "production prompt: the conditioning is identical to CLIPTextEncode's."}),
+            "text": ("STRING", {"multiline": True, "dynamicPrompts": True}),
+            "targets": ("STRING", {"multiline": True, "default": "",
+                "tooltip": "One target group per line: 'name: phrase | phrase'. A line without a name prefix is "
+                           "named group1, group2, ... Phrases are matched in the prompt (whole words by default); "
+                           "every subword token of every occurrence is selected. Shared rows compose the groups' effective parameters. "
+                           "Empty: plain encoding without targets."}),
+            "case_sensitive": ("BOOLEAN", {"default": True}),
+            "whole_word": ("BOOLEAN", {"default": True,
+                "tooltip": "Match phrases only at word boundaries."}),
+            "occurrences": (list(semantic.OCCURRENCES), {"default": "all",
+                "tooltip": "all: every occurrence of each phrase; first: the first only."}),
+            "counterfactual": (list(semantic.COUNTERFACTUAL_POLICIES), {"default": "none",
+                "tooltip": "Also encode a matched counterfactual prompt (same text and encoder) with every "
+                           "target occurrence removed or replaced, for ASAG reference_conditioning or "
+                           "concept_conditioning. none: the counterfactual output is None."}),
+            "replacement": ("STRING", {"default": "",
+                "tooltip": "Replacement text for counterfactual=replace."}),
+        }, "optional": {
+            "counterfactual_groups": ("STRING", {"default": "",
+                "tooltip": "Comma-separated group names edited in the counterfactual; empty: every group."}),
+            "inline_weights": ("BOOLEAN", {"default": False,
+                "tooltip": "Parse inline attention weights '(phrase:gain)' / '(phrase:+strength)' / "
+                           "'(phrase:value@group)' from the text, remove the syntax before encoding and resolve "
+                           "each annotation to its own tokens (see Krea 2 Weighted Prompt Encode). Literal "
+                           "parentheses must then be written \\( and \\). Off: the text is encoded as written."}),
+            "wildcard_provenance": (WILDCARD_PROVENANCE_TYPE, {"forceInput": True, "tooltip": _PROVENANCE_TOOLTIP}),
+        }, "hidden": _GRAPH_HIDDEN}
+
+    def encode(self, clip, text, targets, case_sensitive, whole_word, occurrences, counterfactual, replacement,
+               counterfactual_groups="", inline_weights=False, wildcard_provenance=None, prompt=None,
+               unique_id=None):
+        return encode_semantic(clip, text, targets, case_sensitive=case_sensitive, whole_word=whole_word,
+                               occurrences=occurrences, counterfactual=counterfactual, replacement=replacement,
+                               counterfactual_groups=counterfactual_groups, inline_weights=inline_weights,
+                               wildcard_provenance=wildcard_provenance, label="Krea 2 Semantic Text Encode",
+                               graph=(prompt, unique_id))[:3]
+
+
+# The executed workflow graph and this node's id: the producer binding of a wildcard expansion record.
+_GRAPH_HIDDEN = {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"}
+
+
+def _is_link(value) -> bool:
+    return isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], (str, int)) \
+        and type(value[1]) is int
+
+
+def wildcard_route(graph, label: str):
+    """Prove the selected text route from the provenance producer.
+
+    Returns (producer, literal prefix, literal suffix). Only audited core string
+    operations are interpreted. A switch selector must be a boolean literal or
+    a core PrimitiveBoolean chain; guessing from identical text or traversing
+    an inactive branch cannot establish origin. No node is executed here.
+    """
+    prompt, unique_id = graph if graph else (None, None)
+    if not isinstance(prompt, dict) or unique_id is None:
+        return (), "", ""
+    node = prompt.get(str(unique_id))
+    if not isinstance(node, dict):
+        return (), "", ""
+    inputs = node.get("inputs", {})
+    source, text = inputs.get("wildcard_provenance"), inputs.get("text")
+    if not _is_link(source):
+        return (), "", ""
+    if not _is_link(text):
+        raise ValueError(f"{label}: wildcard_provenance is connected but text is not linked; connect the processed "
+                         "text output of the same wildcard processor to text")
+    producer_id = str(source[0])
+    producer_type = prompt.get(producer_id, {}).get("class_type", "")
+
+    def visit(value, seen):
+        if not _is_link(value):
+            if isinstance(value, str) or type(value) is bool:
+                return value
+            raise ValueError("missing or unsupported literal input")
+        nid, slot = str(value[0]), value[1]
+        if nid in seen or len(seen) >= 128:
+            raise ValueError("cyclic or excessively deep text route")
+        if nid == producer_id:
+            if slot == source[1] or (producer_type == "ImpactWildcardProcessor" and (slot, source[1]) != (0, 1)):
+                raise ValueError("incorrect wildcard processor output slots")
+            return ("", "")
+        if slot != 0:
+            raise ValueError(f"unsupported output slot {slot} of node {nid}")
+        entry = prompt.get(nid, {})
+        kind, args = entry.get("class_type"), entry.get("inputs", {})
+        seen = seen | {nid}
+        if kind in ("PrimitiveString", "PrimitiveStringMultiline", "PrimitiveBoolean"):
+            result = visit(args.get("value"), seen)
+            if kind == "PrimitiveBoolean":
+                if type(result) is not bool:
+                    raise ValueError("PrimitiveBoolean selector is not a statically known boolean")
+            elif not isinstance(result, (str, tuple)):
+                raise ValueError("string primitive input is not a string")
+            return result
+        if kind == "PreviewAny":
+            result = visit(args.get("source"), seen)
+            if not isinstance(result, (str, tuple)):
+                raise ValueError("PreviewAny is only supported for unchanged string inputs")
+            return result
+        if kind == "ComfySwitchNode":
+            selected = visit(args.get("switch"), seen)
+            if type(selected) is not bool:
+                raise ValueError(f"switch {nid} selector is not a statically known boolean")
+            return visit(args.get("on_true" if selected else "on_false"), seen)
+        if kind == "StringConcatenate":
+            a = visit(args.get("string_a"), seen)
+            b = visit(args.get("string_b"), seen)
+            delimiter = visit(args.get("delimiter", ""), seen)
+            if not isinstance(delimiter, str):
+                raise ValueError("concatenation delimiter is not a known literal string")
+            if isinstance(a, str) and isinstance(b, str):
+                return a + delimiter + b
+            if isinstance(a, tuple) and isinstance(b, str):
+                return a[0], a[1] + delimiter + b
+            if isinstance(a, str) and isinstance(b, tuple):
+                return a + delimiter + b[0], b[1]
+            raise ValueError("concatenation must contain the producer exactly once and only known literal additions")
+        raise ValueError(f"unsupported or foreign node {nid} ({kind or '?'}) on the selected text route")
+
+    try:
+        result = visit(text, frozenset())
+        if not isinstance(result, tuple):
+            raise ValueError("selected text route does not originate from the provenance producer")
+    except ValueError as exc:
+        text_type = prompt.get(str(text[0]), {}).get("class_type", "?")
+        raise ValueError(
+            f"{label}: text comes from node {text[0]} ({text_type}) but wildcard_provenance from node "
+            f"{source[0]} ({producer_type or '?'}); cannot prove the same producer execution: {exc}. "
+            "Use the same processor's text through supported routing nodes; arbitrary text rewrites "
+            "require new provenance") from None
+    return (producer_id, str(producer_type)), result[0], result[1]
+
+
+def wildcard_producer(graph, label: str):
+    """Return the verified producer identity (without the text-route additions)."""
+    return wildcard_route(graph, label)[0]
+
+
+def routed_wildcard_provenance(record, text, graph, label):
+    producer, prefix, suffix = wildcard_route(graph, label)
+    if not isinstance(text, str):
+        raise semantic.SemanticUnsupported("wildcard provenance requires a string text input")
+    if len(text) < len(prefix) + len(suffix) or not text.startswith(prefix) or not text.endswith(suffix):
+        raise semantic.SemanticUnsupported("received text does not match the verified wildcard routing additions")
+    end = len(text) - len(suffix)
+    original = text[len(prefix):end]
+    verified = replace(semantic.parse_wildcard_provenance(record, original), producer=producer)
+    if prefix or suffix:
+        verified = replace(verified, expansions=tuple(
+            replace(e, start=e.start + len(prefix), end=e.end + len(prefix)) for e in verified.expansions),
+            routed_text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            routed_offset=len(prefix))
+    return verified
+
+
+def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=True, occurrences="all",
+                    counterfactual="none", replacement="", counterfactual_groups="", inline_weights=False,
+                    label="Krea 2 Semantic Text Encode", neutral_metadata=False, wildcard_provenance=None,
+                    graph=None):
+    """``(conditioning, counterfactual or None, targets_json, clean prompt)`` of one prompt.
+
+    The single implementation behind both encode nodes. With ``inline_weights`` the inline annotations
+    are parsed from the received text, removed, and the clean prompt is encoded exactly as
+    ``CLIPTextEncode`` encodes it; annotations resolve to their own character spans and explicit
+    ``targets`` are matched in the clean prompt. Without targets or annotations the conditioning is
+    the plain encoding of the (clean) prompt; with ``neutral_metadata`` it then carries group-less
+    metadata (the weighted encoder's marker of an intentionally unweighted prompt).
+
+    ``wildcard_provenance`` is the expansion record of the original wildcard processor. The executed
+    ``graph`` (``(prompt, unique_id)`` from hidden inputs) proves the selected route from that
+    processor; any known literal additions are checked against the received text and original
+    expansion spans are mapped into it before token alignment.
+    """
+    if clip is None:
+        raise RuntimeError(f"{label}: the CLIP input is invalid (no text encoder loaded)")
+    inline = None
+    annotated = ""
+    wildcards = mapping = None
+    try:
+        groups = semantic.parse_targets(targets)
+        if wildcard_provenance is not None:
+            wildcards = routed_wildcard_provenance(wildcard_provenance, text, graph, label)
+            if not wildcards.producer:
+                logger.info("%s: the wildcard record's producer node could not be identified in the executed "
+                            "graph; it is verified against the text only", label)
+        if inline_weights or wildcards is not None:
+            inline, mapping = semantic.wildcard_mapping(text, wildcards, inline_weights,
+                                                        reserved=[g.name for g in groups])
+        if inline is not None:
+            text, annotated = inline.clean, inline.annotated
+            if not inline.annotations:
+                inline = None
+    except semantic.SemanticUnsupported as exc:
+        raise ValueError(f"{label}: {exc}") from None
+    tokens = clip.tokenize(text)
+    conditioning = clip.encode_from_tokens_scheduled(tokens)
+    if not groups and inline is None:
+        if counterfactual != "none":
+            raise ValueError(f"{label}: counterfactual editing needs targets")
+        if neutral_metadata:
+            try:
+                conditioning, _ = semantic.attach(
+                    conditioning, semantic.empty_metadata(clip.tokenizer, tokens, text, annotated))
+            except semantic.SemanticUnsupported as exc:
+                raise ValueError(f"{label}: {exc}") from None
+            logger.info("%s: the prompt has no weighted phrase; weighting is neutral", label)
+        return (conditioning, None, json.dumps({"targets": [], "prompt": text}), text)
+    try:
+        metadata = semantic.resolve(clip.tokenizer, tokens, text, groups, case_sensitive=case_sensitive,
+                                    whole_word=whole_word, occurrences=occurrences, inline=inline,
+                                    wildcards=wildcards, mapping=mapping)
+        conditioning, metadata = semantic.attach(conditioning, metadata)
+    except semantic.SemanticUnsupported as exc:
+        raise ValueError(f"{label}: {exc}") from None
+    report = metadata.describe()
+    other = None
+    if counterfactual != "none":
+        try:
+            names = [n.strip() for n in str(counterfactual_groups).split(",") if n.strip()]
+            for name in names:
+                metadata.group(name)
+            edited, edits = semantic.counterfactual_text(text, metadata, counterfactual, replacement,
+                                                         groups=names or None)
+        except semantic.SemanticUnsupported as exc:
+            raise ValueError(f"{label}: {exc}") from None
+        other_tokens = clip.tokenize(edited)
+        other = clip.encode_from_tokens_scheduled(other_tokens)
+        other_ids = [int(t[0]) for t in other_tokens[semantic.TOKENIZER_KEY][0]]
+        provenance = {"source_prompt_sha256": metadata.prompt_sha256, "policy": counterfactual,
+                      "edits": edits, "text": edited,
+                      "ids": other_ids[semantic.template_end(other_ids):],
+                      # Bound to the positive's encoded tensors and to this encoding's own tensors.
+                      "source_fingerprints": list(metadata.fingerprints),
+                      "fingerprints": [semantic.fingerprint(t) for t, _ in other]}
+        other = [[t, {**o, semantic.COUNTERFACTUAL_KEY: json.dumps(provenance, sort_keys=True)}]
+                 for t, o in other]
+        report["counterfactual"] = provenance
+    for group in metadata.groups:
+        value = "" if group.gain is None else ", " + semantic.describe_request(group.request or ("gain", group.gain))
+        expansions = [o for o in group.occurrences if o.wildcard is not None]
+        logger.info("Krea 2 semantic target %s (%s%s): %d token(s) %s at conditioning rows %s (%d occurrence(s)%s)",
+                    group.name, group.source, value, len(group.rows), list(group.pieces), list(group.rows),
+                    len(group.occurrences),
+                    "" if not expansions else "; wildcard expansions " + ", ".join(
+                        f"{o.wildcard[0]}#{o.wildcard[1]}={o.phrase!r}" for o in expansions))
+    return (conditioning, other, json.dumps(report, indent=1), text)
+
+
+def _parse_values(text: str, field: str, kind: str) -> dict:
+    """``{name: (kind, value)}`` from ``name=value`` entries separated by commas or lines."""
+    out = {}
+    for line in (l.strip() for l in str(text).replace(",", "\n").splitlines()):
+        if not line:
+            continue
+        name, sep, value = line.partition("=")
+        if not sep:
+            raise ValueError(f"{field} entry {line!r} must be name={kind}")
+        try:
+            number = float(value)
+        except ValueError:
+            raise ValueError(f"{field} entry {line!r}: {value!r} is not a number") from None
+        if name.strip() in out:
+            raise ValueError(f"{field}: group {name.strip()!r} is listed twice")
+        out[name.strip()] = (kind, number)
+    return out
+
+
+def _parse_gains(text: str) -> dict:
+    """``{name: gain}`` of ``group_gains`` (attention-odds gains, as always)."""
+    return {name: value for name, (_, value) in _parse_values(text, "group_gains", "gain").items()}
+
+
+def build_token_guidance(metadata, *, mode, gain, group_gains="", groups="", group_overrides="", strength=0.0,
+                         group_strengths="", residual_parameterization="gain", residual_coefficient=0.0,
+                         group_coefficients="", **fields):
+    """TokenGuidanceConfig for the groups of ``metadata`` (all, or the comma-separated ``groups``).
+
+    Attention-odds parameterization (selective_log_odds, and independent_residual with
+    residual_parameterization=gain), per group, one source each (conflicts rejected): an explicit group
+    value (``group_gains``, ``group_strengths``, or ``gain=`` / ``strength=`` in ``group_overrides``; a
+    group may appear in only one of them) > the group's inline annotation > the node default (``gain``,
+    or ``strength`` when it is not 0; a gain other than 1 together with a strength other than 0 is
+    rejected). A strength s is the gain 2 ** s.
+
+    residual_parameterization=signed_coefficient: each group's residual coefficient from
+    ``group_coefficients`` or ``coefficient=`` in ``group_overrides`` > ``residual_coefficient``; gains and
+    strengths are rejected (inline annotation values do not apply and are reported as inactive).
+    """
+    names = [g.strip() for g in str(groups).split(",") if g.strip()] or [g.name for g in metadata.groups]
+    for name in names:
+        metadata.group(name)
+    sources = (("group_gains", _parse_values(group_gains, "group_gains", "gain")),
+               ("group_strengths", _parse_values(group_strengths, "group_strengths", "strength")),
+               ("group_coefficients", _parse_values(group_coefficients, "group_coefficients", "coefficient")))
+    try:
+        override_values, overrides = semantic.parse_group_values(str(group_overrides))
+    except semantic.SemanticUnsupported as exc:
+        raise ValueError(str(exc)) from None
+    explicit, origin = {}, {}
+    for label, values in sources + (("group_overrides", override_values),):
+        for name, value in values.items():
+            if name in explicit:
+                raise ValueError(f"group {name!r} has a value in both {origin[name]} and {label}")
+            explicit[name], origin[name] = value, label
+    unknown = sorted((set(explicit) | {o.name for o in overrides}) - set(names))
+    if unknown:
+        raise ValueError("group_gains / group_strengths / group_coefficients / group_overrides name groups that "
+                         f"are not selected: {', '.join(unknown)}")
+    coefficients = residual_parameterization == "signed_coefficient"
+    try:
+        if coefficients:
+            given = sorted(n for n, (kind, _) in explicit.items() if kind != "coefficient")
+            if given or gain != 1.0 or strength != 0.0:
+                raise ValueError(
+                    "residual_parameterization=signed_coefficient takes residual coefficients (residual_coefficient, "
+                    "group_coefficients, coefficient=): gains and strengths do not apply"
+                    + (f" (given for {', '.join(given)})" if given else " (set gain 1 and strength 0)"))
+            default = ("coefficient", float(residual_coefficient))
+        else:
+            given = sorted(n for n, (kind, _) in explicit.items() if kind == "coefficient")
+            if given or residual_coefficient != 0.0:
+                raise ValueError(
+                    "residual coefficients apply with mode=independent_residual and "
+                    "residual_parameterization=signed_coefficient"
+                    + (f" (given for {', '.join(given)})" if given else " (set residual_coefficient 0)"))
+            if strength != 0.0 and gain != 1.0:
+                raise ValueError(f"give the default as a gain or as a strength, not both (gain {gain:g}, "
+                                 f"strength {strength:g})")
+            default = ("strength", float(strength)) if strength != 0.0 else ("gain", float(gain))
+    except semantic.SemanticUnsupported as exc:
+        raise ValueError(str(exc)) from None
+
+    inactive = []
+
+    def value_of(name):
+        if name in explicit:
+            return explicit[name]
+        group = metadata.group(name)
+        if group.gain is not None:
+            if not coefficients:
+                return group.request or ("gain", group.gain)
+            if group.gain != 1.0:
+                inactive.append(name)
+        return default
+
+    def resolved(request):
+        kind, value = request
+        if kind == "strength":
+            return semantic.gain_of_strength(value, "strength")
+        if kind == "gain":
+            return semantic.check_gain(value, "gain")
+        return value
+
+    selected, requests = [], []
+    try:
+        for name in names:
+            request = value_of(name)
+            selected.append((name, metadata.group(name).rows, resolved(request)))
+            requests.append((name,) + tuple(request))
+    except semantic.SemanticUnsupported as exc:
+        raise ValueError(f"group {name!r}: {exc}") from None
+    if inactive:
+        logger.info("Krea 2 token guidance: inline values of %s are inactive with "
+                    "residual_parameterization=signed_coefficient (coefficients apply)", ", ".join(inactive))
+    return semantic.TokenGuidanceConfig(mode=mode, groups=tuple(selected), metadata=metadata,
+                                        group_overrides=overrides, requests=tuple(requests),
+                                        residual_parameterization=residual_parameterization, **fields)
+
+
+_GROUP_OVERRIDES_TOOLTIP = (
+    "Optional per-group settings, one line per group: 'name: key=value ...'. Keys: gain (attention-odds gain, "
+    "1 = neutral), strength (signed strength s = log2(gain), 0 = neutral), coefficient (signed residual "
+    "coefficient), stage (a stage scope), sigma_start, sigma_end, schedule, blocks (block selection without "
+    "spaces). Unlisted keys inherit the shared settings. Examples: 'skin: stage=refinement_only', "
+    "'framing: sigma_start=1 sigma_end=0.6', 'background: strength=-3'.")
+_ROUTE_TOOLTIP = (
+    "selective_log_odds evaluation. auto: the subtraction rewrite where every effective gain is >= 0.5 (the "
+    "earlier evaluation, unchanged output), log-space recombination of the complement and group partitions "
+    "where some effective gain is lower (exact for strong attenuation). logsumexp: the recombination for every "
+    "guided block. Both are exact; they differ only in floating-point rounding.")
+
+
+def _make_settings(token, asag, execution):
+    if asag is None:
+        cfg = krea2_asag.ASAGConfig(strength=0.0, execution=execution, token_guidance=token)
+        return krea2_nag.NAGSettings(scale=0.0, stage_scope="all", asag=cfg)
+    return replace(asag, asag=replace(asag.asag, token_guidance=token))
+
+
+class Krea2TokenGuidance:
+    """Selective per-group token gains on top of (or without) ASAG."""
+
+    CATEGORY = "sampling/scale_locked"
+    RETURN_TYPES = (ASAG_TYPE,)
+    RETURN_NAMES = ("asag",)
+    FUNCTION = "apply"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "semantic_conditioning": ("CONDITIONING", {
+                    "tooltip": "Output of Krea 2 Semantic Text Encode. Connect the same output to the sampler's "
+                               "positive input: a different positive is rejected before sampling."}),
+                "enabled": ("BOOLEAN", {"default": True,
+                    "tooltip": "Off passes the asag input through unchanged."}),
+                "mode": (list(semantic.MODES), {"default": "independent_residual",
+                    "tooltip": "selective_log_odds: adds log(gain) to the attention logits of the target keys "
+                               "(image queries) before ASAG; the reweighted text partition then goes through "
+                               "text_attention_gain, compensation and every ASAG contrast. independent_residual: "
+                               "ASAG output unchanged, plus (gain - 1) m_H (H - I), bounded on its own."}),
+                "gain": ("FLOAT", {"default": 1.0, "min": semantic.GAIN_RANGE[0], "max": semantic.GAIN_RANGE[1],
+                                   "step": 0.01,
+                    "tooltip": "Attention-odds gain of every selected group (1 = neutral: the exact previous path; "
+                               "> 1 amplifies, < 1 attenuates). For a signed log2 control use strength."}),
+                "group_gains": ("STRING", {"default": "",
+                    "tooltip": "Per-group attention-odds gains replacing gain: 'name=1.15, other=0.5'. For signed "
+                               "strengths use group_strengths."}),
+                "groups": ("STRING", {"default": "",
+                    "tooltip": "Comma-separated group names to guide; empty: every resolved group."}),
+                "sigma_start": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.001}),
+                "sigma_end": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.001}),
+                "schedule": (list(ops.SIGMA_SCHEDULES), {"default": "constant",
+                    "tooltip": "Sigma schedule of the token gain inside its window: log(gain) is multiplied "
+                               "by the schedule weight and the block multiplier."}),
+                "stage_scope": (list(semantic.TOKEN_STAGE_SCOPES), {"default": "inherit",
+                    "tooltip": "Resolution roles where token guidance acts. inherit: those of ASAG's stage_scope. "
+                               "Outside ASAG's scope a pass runs token guidance with every ASAG operator neutral."}),
+                "blocks": ("STRING", {"default": "all",
+                    "tooltip": "Block selection (same syntax as ASAG block_selection)."}),
+                "normalization": (["correction_l2", "correction_l1", "none"], {"default": "correction_l2",
+                    "tooltip": "independent_residual with budget=independent: bound of the token residual "
+                               "relative to the ASAG output (||C|| <= limit ||A_ASAG|| per token)."}),
+                "correction_limit": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 10.0, "step": 0.01}),
+                "budget": (list(semantic.BUDGETS), {"default": "independent",
+                    "tooltip": "independent: own bound, after the ASAG correction. shared_with_asag: added to "
+                               "the ASAG correction before its projection and bound."}),
+                "mass_basis": (list(semantic.MASS_BASES), {"default": "adjusted",
+                    "tooltip": "Group mass m_H of the residual: after text_attention_gain and compensation "
+                               "(adjusted) or of native attention."}),
+                "diagnostics": ("BOOLEAN", {"default": False,
+                    "tooltip": "Per-(evaluation, block) target masses and residual magnitudes, read once after "
+                               "each pass (one transfer per entry)."}),
+                "execution": (["partitioned_int8", "partitioned", "auto", "partitioned_spark"], {"default": "partitioned_int8",
+                    "tooltip": "Used only without an asag input (token guidance alone). With an asag input the "
+                               "ASAG configuration's execution applies."}),
+                "projection": ("BOOLEAN", {"default": False,
+                    "tooltip": "independent_residual with budget=independent: project the token residual per "
+                               "token relative to the ASAG output before its bound (parallel / orthogonal parts)."}),
+                "orthogonal_retention": ("FLOAT", {"default": 1.0, "min": semantic.RETENTION_RANGE[0],
+                                                   "max": semantic.RETENTION_RANGE[1], "step": 0.05}),
+                "parallel_retention": ("FLOAT", {"default": 1.0, "min": semantic.RETENTION_RANGE[0],
+                                                 "max": semantic.RETENTION_RANGE[1], "step": 0.05}),
+                "expansive_retention": ("FLOAT", {"default": 1.0, "min": semantic.RETENTION_RANGE[0],
+                                                  "max": semantic.RETENTION_RANGE[1], "step": 0.05,
+                    "tooltip": "Parallel part pointing along the ASAG output (magnitude increase)."}),
+                "contractive_retention": ("FLOAT", {"default": 1.0, "min": semantic.RETENTION_RANGE[0],
+                                                    "max": semantic.RETENTION_RANGE[1], "step": 0.05,
+                    "tooltip": "Parallel part pointing against the ASAG output (magnitude decrease)."}),
+                "partition_chunk_mb": ("INT", {"default": semantic.PARTITION_CHUNK_MB,
+                                               "min": semantic.PARTITION_CHUNK_RANGE[0],
+                                               "max": semantic.PARTITION_CHUNK_RANGE[1], "step": 64,
+                    "tooltip": "Memory (MiB, all executed partitions) of one group-partition computation. Larger "
+                               "values need fewer attention launches per block; 0 computes every image query of a "
+                               "block in one call per partition."}),
+                "group_overrides": ("STRING", {"multiline": True, "default": "", "tooltip": _GROUP_OVERRIDES_TOOLTIP}),
+                "mass_policy": (list(semantic.MASS_POLICIES), {"default": "coupled",
+                    "tooltip": "selective_log_odds only. coupled: the reweighted mixture T' and text log-mass "
+                               "L'_T both replace the native text partition (the selective rewrite). "
+                               "preserve_text_mass: T' with the native L_T. mass_only: native T with L'_T "
+                               "(control: the text-mass change alone)."}),
+                "consolidation": (list(semantic.CONSOLIDATIONS), {"default": "off",
+                    "tooltip": "exact_equal_gain: groups whose effective gain is equal at a block share one "
+                               "attention partition over the union of their keys (the same operator, fewer "
+                               "launches; equal up to kernel rounding). off: one partition per group or disjoint overlap region."}),
+                "provenance": (list(semantic.PROVENANCE_MODES), {"default": "off",
+                    "tooltip": "Experimental provenance of every guided pass (prompts, resolved rows, effective "
+                               "configuration, stage, resolution, sigmas, attention route, implementation "
+                               "digest): log, or log and a JSON file under the output folder."}),
+            },
+            "optional": {
+                "asag": (ASAG_TYPE, {"tooltip": "Krea 2 ASAG Settings (optionally with Stage Overrides). "
+                                                "Without it token guidance runs alone (stage_scope inherit = all)."}),
+                "strength": ("FLOAT", {"default": 0.0, "min": semantic.STRENGTH_RANGE[0],
+                                       "max": semantic.STRENGTH_RANGE[1], "step": 0.25,
+                    "tooltip": "Signed strength of every selected group in place of gain: gain = 2 ** strength "
+                               "(0 = neutral, +1 doubles the attention odds, -2 quarters them). Use with gain 1."}),
+                "group_strengths": ("STRING", {"default": "",
+                    "tooltip": "Per-group signed strengths: 'subject=+2, background=-3' (gain 2 ** strength). A "
+                               "group may have a value in only one of group_gains, group_strengths and "
+                               "group_overrides."}),
+                "selective_route": (list(semantic.SELECTIVE_ROUTES), {"default": "auto", "advanced": True,
+                    "tooltip": _ROUTE_TOOLTIP}),
+                "residual_parameterization": (list(semantic.RESIDUAL_PARAMETERIZATIONS), {"default": "gain",
+                    "advanced": True,
+                    "tooltip": "independent_residual coefficient of each group. gain: g - 1 (> -1 for every gain, "
+                               "so attenuation cannot reverse the residual). signed_coefficient: the residual "
+                               "sum_k c_k m_k (H_k - I) with signed coefficients c_k from residual_coefficient / "
+                               "group_coefficients (0 = neutral; negative subtracts the group's feature "
+                               "direction)."}),
+                "residual_coefficient": ("FLOAT", {"default": 0.0, "min": semantic.RESIDUAL_COEFFICIENT_RANGE[0],
+                                                   "max": semantic.RESIDUAL_COEFFICIENT_RANGE[1], "step": 0.05,
+                                                   "advanced": True,
+                    "tooltip": "residual_parameterization=signed_coefficient: coefficient of every selected group "
+                               "(0 = neutral)."}),
+                "group_coefficients": ("STRING", {"default": "", "advanced": True,
+                    "tooltip": "residual_parameterization=signed_coefficient: per-group coefficients "
+                               "'subject=0.5, background=-1'."}),
+            },
+        }
+
+    def apply(self, semantic_conditioning, enabled, mode, gain, group_gains, groups, sigma_start, sigma_end,
+              schedule, stage_scope, blocks, normalization, correction_limit, budget, mass_basis, diagnostics,
+              execution, projection=False, orthogonal_retention=1.0, parallel_retention=1.0,
+              expansive_retention=1.0, contractive_retention=1.0,
+              partition_chunk_mb=semantic.PARTITION_CHUNK_MB, group_overrides="", mass_policy="coupled",
+              consolidation="off", provenance="off", asag=None, strength=0.0, group_strengths="",
+              selective_route="auto", residual_parameterization="gain", residual_coefficient=0.0,
+              group_coefficients=""):
+        if not enabled:
+            return (asag,)
+        if asag is not None and (not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None):
+            raise ValueError("Krea 2 Token Guidance: the asag input must come from Krea 2 ASAG Settings")
+        # Stored preferences of controls the selected operator cannot use are kept on the node but are
+        # inactive: they do not reach the configuration (and apply again when the mode uses them).
+        inactive = []
+        if projection and not (mode == "independent_residual" and budget == "independent"):
+            inactive.append("projection=true (needs mode=independent_residual and budget=independent)")
+            projection = False
+        if mass_policy != "coupled" and mode != "selective_log_odds":
+            inactive.append(f"mass_policy={mass_policy} (needs mode=selective_log_odds)")
+            mass_policy = "coupled"
+        if selective_route != "auto" and mode != "selective_log_odds":
+            inactive.append(f"selective_route={selective_route} (needs mode=selective_log_odds)")
+            selective_route = "auto"
+        if residual_parameterization != "gain" and mode != "independent_residual":
+            inactive.append(f"residual_parameterization={residual_parameterization} (needs "
+                            "mode=independent_residual)")
+            residual_parameterization = "gain"
+        if residual_parameterization == "gain":
+            if residual_coefficient != 0.0 or str(group_coefficients).strip():
+                inactive.append("residual_coefficient / group_coefficients (need mode=independent_residual and "
+                                "residual_parameterization=signed_coefficient)")
+                residual_coefficient, group_coefficients = 0.0, ""
+        elif gain != 1.0 or strength != 0.0 or str(group_gains).strip() or str(group_strengths).strip():
+            inactive.append("gain / strength / group_gains / group_strengths (residual_parameterization="
+                            "signed_coefficient takes residual coefficients)")
+            gain, strength, group_gains, group_strengths = 1.0, 0.0, "", ""
+        if inactive:
+            logger.info("Krea 2 token guidance: inactive for mode=%s: %s", mode, "; ".join(inactive))
+        metadata = semantic.metadata_of(semantic_conditioning)
+        if metadata is None or not metadata.groups:
+            raise ValueError("Krea 2 Token Guidance: semantic_conditioning carries no targets; connect the "
+                             "conditioning output of Krea 2 Semantic Text Encode with at least one target group")
+        try:
+            token = build_token_guidance(
+                metadata, mode=mode, gain=gain, group_gains=group_gains, groups=groups, sigma_start=sigma_start,
+                sigma_end=sigma_end, schedule=schedule, stage_scope=stage_scope, blocks=blocks,
+                normalization=normalization, correction_limit=correction_limit, budget=budget,
+                mass_basis=mass_basis, diagnostics=diagnostics, projection=projection,
+                orthogonal_retention=orthogonal_retention, parallel_retention=parallel_retention,
+                expansive_retention=expansive_retention, contractive_retention=contractive_retention,
+                partition_chunk_mb=int(partition_chunk_mb), group_overrides=group_overrides,
+                mass_policy=mass_policy, consolidation=consolidation, provenance=provenance,
+                strength=float(strength), group_strengths=group_strengths, selective_route=selective_route,
+                residual_parameterization=residual_parameterization,
+                residual_coefficient=float(residual_coefficient), group_coefficients=group_coefficients)
+            settings = _make_settings(token, asag, execution)
+        except (ValueError, semantic.SemanticUnsupported, krea2_asag.ASAGUnsupported) as exc:
+            raise ValueError(f"Krea 2 Token Guidance: {exc}") from None
+        logger.info("Krea 2 token guidance configured: %s", token.describe())
+        return (settings,)
+
+
+class Krea2WeightedPromptEncode:
+    """CLIPTextEncode for Krea 2 with inline attention weights '(phrase:gain)'."""
+
+    CATEGORY = "conditioning/scale_locked"
+    RETURN_TYPES = ("CONDITIONING", "STRING", "STRING")
+    RETURN_NAMES = ("conditioning", "clean_prompt", "targets_json")
+    FUNCTION = "encode"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "clip": ("CLIP", {"tooltip": "Krea 2 text encoder (CLIPLoader type krea2), with the same LoRAs as the "
+                                         "production prompt."}),
+            "text": ("STRING", {"multiline": True, "dynamicPrompts": True,
+                "tooltip": "Prompt with inline attention weights: '(phrase:gain)' weights that occurrence; "
+                           "'(phrase:+strength)' / '(phrase:-strength)' gives a signed strength (gain 2 ** "
+                           "strength); '(phrase:value@name)' adds it to group 'name'. Gains are attention-odds "
+                           f"multipliers in [{semantic.GAIN_RANGE[0]:g}, {semantic.GAIN_RANGE[1]:g}] (1 = neutral), "
+                           "strengths in [-8, +8] (0 = neutral), applied by Krea 2 Prompt Weighting / Token "
+                           "Guidance. Write literal parentheses as \\( and \\). The syntax is removed before "
+                           "encoding: the conditioning is CLIPTextEncode's for the clean prompt."}),
+        }, "optional": {
+            "targets": ("STRING", {"multiline": True, "default": "",
+                "tooltip": "Optional explicit target groups ('name: phrase | __wildcard__'), matched in the clean "
+                           "prompt (every whole-word occurrence; a wildcard reference selects its expansions); "
+                           "shared rows compose the groups' effective parameters."}),
+            "wildcard_provenance": (WILDCARD_PROVENANCE_TYPE, {"forceInput": True, "tooltip": _PROVENANCE_TOOLTIP}),
+        }, "hidden": _GRAPH_HIDDEN}
+
+    def encode(self, clip, text, targets="", wildcard_provenance=None, prompt=None, unique_id=None):
+        conditioning, _, report, clean = encode_semantic(clip, text, targets, inline_weights=True,
+                                                         label="Krea 2 Weighted Prompt Encode",
+                                                         neutral_metadata=True,
+                                                         wildcard_provenance=wildcard_provenance,
+                                                         graph=(prompt, unique_id))
+        return (conditioning, clean, report)
+
+
+class Krea2PromptWeighting:
+    """Selective log-odds weighting of the inline-weighted (or explicit) groups of a semantic conditioning."""
+
+    CATEGORY = "sampling/scale_locked"
+    RETURN_TYPES = (ASAG_TYPE,)
+    RETURN_NAMES = ("asag",)
+    FUNCTION = "apply"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "semantic_conditioning": ("CONDITIONING", {
+                    "tooltip": "Output of Krea 2 Weighted Prompt Encode (or Semantic Text Encode). Connect the "
+                               "same output to the sampler's positive input."}),
+                "enabled": ("BOOLEAN", {"default": True, "tooltip": "Off passes the asag input through unchanged."}),
+                "stage_scope": (list(semantic.TOKEN_STAGE_SCOPES), {"default": "inherit",
+                    "tooltip": "Resolution roles where the weights act (inherit: ASAG's stage_scope). A group "
+                               "override 'stage=' replaces it for that group."}),
+                "group_overrides": ("STRING", {"multiline": True, "default": "", "tooltip": _GROUP_OVERRIDES_TOOLTIP}),
+                "mass_policy": (list(semantic.MASS_POLICIES), {"default": "coupled",
+                    "tooltip": "coupled: the selective log-odds rewrite. preserve_text_mass / mass_only: research "
+                               "controls separating the mixture and the text log-mass."}),
+                "diagnostics": ("BOOLEAN", {"default": False,
+                    "tooltip": "Target masses and text-partition shifts per (evaluation, block); costs device "
+                               "reductions and one sigma read per evaluation."}),
+                "provenance": (list(semantic.PROVENANCE_MODES), {"default": "off",
+                    "tooltip": "Experimental provenance of every guided pass: log, or log and a JSON file."}),
+            },
+            "optional": {
+                "asag": (ASAG_TYPE, {"tooltip": "Krea 2 ASAG Settings. Without it the weights run alone "
+                                                "(partitioned_int8 execution)."}),
+                "consolidation": (list(semantic.CONSOLIDATIONS), {"default": "exact_equal_gain", "advanced": True,
+                    "tooltip": "exact_equal_gain: groups with exactly equal effective gains share one attention "
+                               "partition (same operator, fewer launches; equal to off up to rounding). off: one "
+                               "partition per group or disjoint overlap region (per-partition diagnostics)."}),
+                "selective_route": (list(semantic.SELECTIVE_ROUTES), {"default": "auto", "advanced": True,
+                    "tooltip": _ROUTE_TOOLTIP}),
+            },
+        }
+
+    def apply(self, semantic_conditioning, enabled, stage_scope, group_overrides, mass_policy, diagnostics,
+              provenance, asag=None, consolidation="exact_equal_gain", selective_route="auto"):
+        if not enabled:
+            return (asag,)
+        if asag is not None and (not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None):
+            raise ValueError("Krea 2 Prompt Weighting: the asag input must come from Krea 2 ASAG Settings")
+        try:
+            metadata = semantic.metadata_of(semantic_conditioning)
+        except semantic.SemanticUnsupported as exc:
+            raise ValueError(f"Krea 2 Prompt Weighting: {exc}") from None
+        if metadata is None:
+            raise ValueError("Krea 2 Prompt Weighting: semantic_conditioning does not come from Krea 2 Weighted "
+                             "Prompt Encode (or Semantic Text Encode with targets or inline weights); connect its "
+                             "conditioning output")
+        if not metadata.groups:
+            # The weighted encoder's output for a prompt without weighted phrases: neutral. Overrides
+            # cannot name any group, so non-empty ones are a configuration error.
+            try:
+                gains, overrides = semantic.parse_group_values(str(group_overrides))
+            except semantic.SemanticUnsupported as exc:
+                raise ValueError(f"Krea 2 Prompt Weighting: {exc}") from None
+            if gains or overrides:
+                raise ValueError("Krea 2 Prompt Weighting: group_overrides name groups, but the prompt has no "
+                                 "weighted phrase")
+            logger.info("Krea 2 prompt weighting: the prompt has no weighted phrase; the asag input is used "
+                        "unchanged")
+            return (asag,)
+        try:
+            token = build_token_guidance(metadata, mode="selective_log_odds", gain=1.0,
+                                         group_overrides=group_overrides, stage_scope=stage_scope,
+                                         mass_policy=mass_policy, diagnostics=diagnostics, provenance=provenance,
+                                         consolidation=consolidation, selective_route=selective_route)
+            if token.identity:
+                logger.info("Krea 2 prompt weighting: every weighted group has gain 1; the asag input is used "
+                            "unchanged")
+                return (asag,)
+            settings = _make_settings(token, asag, "partitioned_int8")
+        except (ValueError, semantic.SemanticUnsupported, krea2_asag.ASAGUnsupported) as exc:
+            raise ValueError(f"Krea 2 Prompt Weighting: {exc}") from None
+        logger.info("Krea 2 prompt weighting configured: %s", token.describe())
+        return (settings,)
+
+
+NODE_CLASS_MAPPINGS = {
+    "Krea2SemanticTextEncode": Krea2SemanticTextEncode,
+    "Krea2TokenGuidance": Krea2TokenGuidance,
+    "Krea2WeightedPromptEncode": Krea2WeightedPromptEncode,
+    "Krea2PromptWeighting": Krea2PromptWeighting,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "Krea2SemanticTextEncode": "Krea 2 Semantic Text Encode (Scale-Locked)",
+    "Krea2TokenGuidance": "Krea 2 Token Guidance (Scale-Locked)",
+    "Krea2WeightedPromptEncode": "Krea 2 Weighted Prompt Encode (Scale-Locked)",
+    "Krea2PromptWeighting": "Krea 2 Prompt Weighting (Scale-Locked)",
+}
