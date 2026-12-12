@@ -253,7 +253,7 @@ runtime and does not load weights independently.
     Their trajectories differ from Euler and require visual validation with
     matched seeds. Other ancestral/SDE and multi-evaluation solvers (e.g. Heun)
     remain unoffered.
-  - With Spectrum Krea 2 PR #2, all ten sampler choices (Euler, DPM++ 2M,
+  - With Spectrum Krea 2 v0.2.0 or later, all ten sampler choices (Euler, DPM++ 2M,
     RES Multistep, Gradient Estimation, DEIS, iPNDM, iPNDM-V, ER-SDE,
     SA-Solver and SA-Solver PECE) can forecast on audited native paths.
     SA-Solver PECE forecasts eligible *predictor* opportunities and always
@@ -754,7 +754,9 @@ default (`nag_enabled`); saved workflows are unchanged.
 - Defaults: phi 3.0, tau 2.5, alpha 0.25, all stages, full sigma window.
   These are starting points; real-checkpoint quality is not yet validated.
 - Requires `cfg` 1.0 and a single plain negative conditioning entry.
-  ModeExplorer, Diff-Aid and other attention patches are rejected with NAG.
+  Qualified production ModeExplorer modes and ReDiverse-FT are supported with
+  ModeExplorer v0.2.0; Diff-Aid and unqualified attention patches are rejected.
+  Guarded forecasting with these companions requires Spectrum v0.3.0.
 - `nag_stage_scope` selects planner, refinement or all passes; the sigma
   window uses each evaluation's actual flow sigma. Composition-locked steps
   still skip the model.
