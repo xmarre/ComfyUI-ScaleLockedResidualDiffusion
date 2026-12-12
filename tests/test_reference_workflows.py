@@ -124,7 +124,7 @@ def test_profile_configuration():
             assert sampler["planner_megapixels"] == 2
             assert by_kind(api, "Krea2TokenGuidance")[0]["gain"] == 4
     assert manifest["launch_environment"] == {
-        "CK_SPARK_EIGH": "batched", "SLRD_ASAG_FUSION": "full",
+        "SLRD_ASAG_FUSION": "full",
         "COMFY_KREA2_SHARED_INT8": "1", "COMFY_KREA2_GATED_INT8": "0",
     }
 
