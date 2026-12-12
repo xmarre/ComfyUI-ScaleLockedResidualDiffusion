@@ -171,16 +171,43 @@ def transformer_checks(torch, comfy, base, model, nag):
 
     # Both contexts see byte-identical image Q/K/V and the block's own backend.
     import comfy.ldm.modules.attention as attention_module
+    import comfy.ldm.krea2.model as krea2_model
     captured = []
+    pytorch_attention = attention_module.attention_pytorch
 
     def spy(q, k, v, heads, **kwargs):
-        captured.append((q, k, v, list(kwargs["transformer_options"]["img_slice"])))
-        return attention_module.attention_pytorch(q, k, v, heads, **kwargs)
+        img_slice = (kwargs.get("transformer_options") or {}).get("img_slice")
+        if img_slice is not None:  # native block calls (text fusion has none)
+            captured.append((q, k, v, list(img_slice)))
+        return pytorch_attention(q, k, v, heads, **kwargs)
 
+    # Global dense PyTorch route (order-insensitive): the negative context is
+    # the zero-copy [image | text] suffix.
+    wrapped = attention_module.wrap_attn(spy)
+    saved = (attention_module.attention_pytorch, krea2_model.optimized_attention_masked)
+    attention_module.attention_pytorch = krea2_model.optimized_attention_masked = wrapped
+    try:
+        run(settings)
+    finally:
+        attention_module.attention_pytorch, krea2_model.optimized_attention_masked = saved
+    p, n, i = 3, 7, image_tokens
+    assert len(captured) == 2 * len(inner.blocks), len(captured)
+    (qp, kp, vp, sp), (qn, kn, vn, sn) = captured[:2]
+    # Native dispatch: positive [text | image] prefix and negative
+    # [image | text] suffix are both views of the joint Q/K/V (no copies).
+    assert sp == [p, p + i] and sn == [0, i]
+    for a, b_ in ((qp[:, :, p:], qn[:, :, :i]), (kp[:, :, p:], kn[:, :, :i]), (vp[:, :, p:], vn[:, :, :i])):
+        assert torch.equal(a, b_)
+        assert a.data_ptr() == b_.data_ptr(), "image Q/K/V were copied"
+
+    # A per-block preference (Comfy Kitchen INT8 / Sol: order-sensitive) is
+    # used for both contexts, and the negative context keeps [text | image].
+    captured.clear()
     block = inner.blocks[1].attn
     had = "comfy_attention" in block.__dict__ or hasattr(block, "comfy_attention")
     previous_pref = getattr(block, "comfy_attention", None)
-    object.__setattr__(block, "comfy_attention", types.SimpleNamespace(function=spy, method="spy"))
+    object.__setattr__(block, "comfy_attention",
+                       types.SimpleNamespace(function=spy, method="comfy_kitchen_int8"))
     try:
         spied, _ = run(settings)
     finally:
@@ -190,13 +217,9 @@ def transformer_checks(torch, comfy, base, model, nag):
             object.__delattr__(block, "comfy_attention")
     assert len(captured) == 2, len(captured)
     (qp, kp, vp, sp), (qn, kn, vn, sn) = captured
-    p, n, i = 3, 7, image_tokens
-    # Native dispatch: positive [text | image] prefix and negative
-    # [image | text] suffix are both views of the joint Q/K/V (no copies).
-    assert sp == [p, p + i] and sn == [0, i]
-    for a, b_ in ((qp[:, :, p:], qn[:, :, :i]), (kp[:, :, p:], kn[:, :, :i]), (vp[:, :, p:], vn[:, :, :i])):
+    assert sp == [p, p + i] and sn == [n, n + i]
+    for a, b_ in ((qp[:, :, p:], qn[:, :, n:]), (kp[:, :, p:], kn[:, :, n:]), (vp[:, :, p:], vn[:, :, n:])):
         assert torch.equal(a, b_)
-        assert a.data_ptr() == b_.data_ptr(), "image Q/K/V were copied"
 
     # The actual core selector must be retained for both NAG contexts.
     if hasattr(model, "set_model_optimized_attention"):
@@ -350,9 +373,9 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     requests = []
     original_report = nodes_module._report_krea2_nag
 
-    def capture(request):
+    def capture(request, context=None):
         requests.append(request)
-        return original_report(request)
+        return original_report(request, context)
 
     nodes_module._report_krea2_nag = capture
     calls = []
@@ -392,22 +415,24 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     identity, request, _ = sample(model, nag_enabled=True, nag_scale=0.0, **base_kwargs)
     assert request is None and all(torch.equal(a["samples"], b["samples"]) for a, b in zip(baseline, identity))
 
-    for scope in ("all", "planner_only", "refinement_only"):
+    for scope in ("all", "planner_only", "refinement_only", "intermediate_only",
+                  "planner_and_intermediate", "final_only"):
         result, request, counts = sample(model, nag_enabled=True, nag_stage_scope=scope, **base_kwargs)
         # Fully locked target steps still skip the model: identical call counts.
         assert counts == base_counts, (scope, counts, base_counts)
         stages = stage_summary(request)
-        expected_stages = {"all": ["planner", "highres", "highres"], "planner_only": ["planner"],
-                           "refinement_only": ["highres", "highres"]}[scope]
-        assert [s[0] for s in stages] == expected_stages, stages
+        roles = {"all": ["planner", "intermediate", "final"], "planner_only": ["planner"],
+                 "refinement_only": ["intermediate", "final"], "intermediate_only": ["intermediate"],
+                 "planner_and_intermediate": ["planner", "intermediate"], "final_only": ["final"]}[scope]
+        assert [o.stage_role for o in request.owners] == roles
+        assert [s[0] for s in stages] == ["planner" if r == "planner" else "highres" for r in roles], stages
         by_shape = sorted(counts.items(), key=lambda kv: kv[0][0] * kv[0][1])
         observed = [s[1] for s in stages]
-        expected_forwards = {"all": [c for _, c in by_shape], "planner_only": [by_shape[0][1]],
-                             "refinement_only": [c for _, c in by_shape[1:]]}[scope]
+        expected_forwards = [by_shape[("planner", "intermediate", "final").index(r)][1] for r in roles]
         assert observed == expected_forwards, (scope, observed, expected_forwards)
         assert all(s[1] == s[2] and s[3] == s[2] * blocks for s in stages), stages
         planner_same = torch.equal(result[1]["samples"], baseline[1]["samples"])
-        assert planner_same == (scope == "refinement_only"), scope
+        assert planner_same == ("planner" not in roles), scope
         assert not torch.equal(result[0]["samples"], baseline[0]["samples"])
         assert all(torch.isfinite(r["samples"]).all() for r in result)
         summary[scope] = {"stages": stages, "model_calls": {f"{h}x{w}": c for (h, w), c in counts.items()}}
@@ -446,6 +471,10 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         assert stages and all(s[3] == s[2] * blocks for s in stages), (label, stages)
         assert sum(s[1] for s in stages) == sum(counts.values()), (label, stages, counts)
         assert all(torch.isfinite(r["samples"]).all() for r in result)
+        if label == "native_refine":
+            assert [o.stage_role for o in request.owners] == ["planner", "intermediate"]
+        elif label == "progressive":
+            assert [o.stage_role for o in request.owners] == ["planner", "intermediate", "final"]
         summary[label] = stages
 
     # NAG enabled with every Krea 2 node sampler on a two-stage ladder.

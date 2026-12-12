@@ -52,7 +52,7 @@ output     = (1 - alpha) * A_pos + alpha * normalized
 | `nag_scale` | 3.0 | 0–30 | phi. Larger values push further from the negative prompt. |
 | `nag_tau` | 2.5 | 1–10 | Upper bound of the per-token L1 ratio. Lower values clip strong guidance sooner. Values below 1 would also shrink unguided attention and are rejected. |
 | `nag_alpha` | 0.25 | 0–1 | Blend between positive attention (0) and the normalized guided attention (1). |
-| `nag_stage_scope` | all | all, planner_only, refinement_only | Which model evaluations use NAG. |
+| `nag_stage_scope` | all | all, planner_only, refinement_only, intermediate_only, planner_and_intermediate, final_only | Which diffusion resolutions use NAG. |
 | `nag_sigma_start` | 1.0 | 0–1 | Largest denoiser sigma that uses NAG (inclusive). |
 | `nag_sigma_end` | 0.0 | 0–1 | Smallest denoiser sigma that uses NAG (inclusive); must be below `nag_sigma_start`. |
 
@@ -68,8 +68,11 @@ tau 2.5 and alpha 0.25.
   `spectral_progressive`). Higher-resolution passes run without NAG. In
   trajectory modes, composition-locked target steps reuse the guided planner
   predictions.
-- `refinement_only`: every higher-resolution pass. The planner is unguided.
-- `all`: both.
+- `refinement_only`: every higher-resolution diffusion pass. The planner is unguided.
+- `intermediate_only`: every intermediate diffusion resolution, without guiding the planner or output-resolution pass.
+- `planner_and_intermediate`: planner plus every intermediate diffusion resolution.
+- `final_only`: output-resolution diffusion only.
+- `all`: every diffusion pass.
 
 A scope that guides only one side of a handoff changes the guidance field at
 that handoff; the Scale-Locked solver contracts are unchanged:
@@ -86,13 +89,17 @@ that handoff; the Scale-Locked solver contracts are unchanged:
 - Every pass starts a fresh Spectrum session, so forecast history never spans
   a handoff.
 
-`planner_final_upscale_only` performs no refinement evaluations, so
-`refinement_only` is rejected in that mode. Learned-only enlargement never
-evaluates the model and is never guided. When `composition_lock_sigma` fully
+`planner_final_native_refine` denoises only the intermediate resolution
+before learned-only output enlargement, so that diffusion pass is intermediate
+for guidance even though it uses the final solver. `planner_final_upscale_only`
+performs no refinement evaluations. Learned-only enlargement never evaluates
+the denoiser and is never guided. A scope with no matching diffusion stage is
+rejected before sampling; a combined scope can still select its planner. When `composition_lock_sigma` fully
 locks every target step of a trajectory run, the planner's predictions replace
 every target prediction: the target model is skipped, or, with a latent noise
 mask, evaluated and its output discarded. `all` still guides the planner;
-`refinement_only` cannot affect the output and is rejected before sampling.
+`refinement_only` and `final_only` cannot affect the output and are rejected
+before sampling when all target predictions are fully locked.
 
 ### Sigma window
 
@@ -102,14 +109,34 @@ model timestep. Shortened, retimed and restarted stage schedules therefore use
 the same window, and ER-SDE/SA-Solver's offset first sigma is handled
 correctly. A partial window reads the evaluation's sigma once per model call.
 
-Before sampling, the node rejects a window only when that is conclusive: with
-`planner_only`, a window containing no sigma the planner evaluates. Refinement
+Before sampling, the node rejects a window only when that is conclusive: when
+the planner is the only active stage (`planner_only`, or a wider scope whose
+other stages are absent in the regeneration mode, such as `all` with
+`planner_final_upscale_only`), a window containing no sigma the planner
+evaluates. Refinement
 passes evaluate sigmas that are only determined during sampling (the exact
 img2img start sigma, spectral-progressive alignment of a new segment's first
 sigma, restart retiming in `trajectory_auto_native`), so they are not
 pre-checked. After sampling, every pass in scope whose evaluated sigmas all
 missed the window is logged, and a run in which NAG guided no evaluation at
 all fails.
+
+Window membership is decided in FP32, the precision in which Krea 2 carries
+sigmas: `sigma_end <= sigma <= sigma_start` after rounding all three to
+float32. Widget values are double precision and often carry decimal
+round-off (for example `0.5000000000000001` for 0.5), whereas the evaluated
+sigma is the float32 value 0.5. An earlier comparison in double precision
+excluded such an evaluation even though the window was meant to include it.
+
+Behavior change: a window edge that equals an evaluated sigma up to that
+round-off now includes the evaluation. With `planner_final_img2img`, a window
+ending at the img2img start sigma (for example both 0.5) now also guides the
+first evaluation of each refinement pass when the scope includes refinement.
+To guide only the planner, set `nag_stage_scope` to `planner_only` instead of
+relying on the window edge.
+
+See [ASAG stage scheduling](krea2-asag.md#stages) for the full scope table
+and computation notes.
 
 ## Implementation
 
@@ -129,21 +156,21 @@ forward is replaced.
   attention backend, applies NAG to the image rows, and passes
   `[positive text | guided image | negative text]` to the native gate and
   output projection.
-- With native dispatch (global backend or per-block `ComfyAttention`), both
+- With native dispatch to an order-insensitive dense route (a global PyTorch
+  SDPA, basic, split, sub-quadratic, xformers or flash function), both
   contexts are views of the joint Q/K/V: the positive context is its prefix,
   the negative context its `[image | negative text]` suffix. This removes the
   explicit Q/K/V reconstruction; backends may still allocate internally (for
-  example to make inputs contiguous or to quantize them). RoPE is already
-  applied, so exact dense attention is equivariant to permuting query, key and
-  value rows together, and the suffix order computes the same attention up to
-  floating-point reduction order (verified on CPU with PyTorch SDPA).
-  Token-block quantized or approximate backends (SageAttention, Comfy Kitchen
-  INT8 or Sol attention) group tokens by position, so moving the negative text
-  from a prefix to a suffix can change their rounding or sparsity selection for
-  the negative context. That difference has not been measured; no numerical
-  equivalence is claimed for those backends.
-- A prefix-based override (Sol-Krea2) receives `[negative text | image]` with
-  its own prefix, which needs one copy of the image Q/K/V.
+  example to make inputs contiguous). RoPE is already applied, so exact dense
+  attention is equivariant to permuting query, key and value rows together,
+  and the suffix order computes the same attention up to floating-point
+  reduction order (verified on CPU with PyTorch SDPA).
+- Token-block quantized or approximate routes (global SageAttention,
+  per-block Comfy Kitchen INT8 or Sol attention, unrecognized per-block
+  methods) and every explicit override (model attention selector, KJ Sage,
+  Sol-Krea2) receive the negative context as `[negative text | image]`, the
+  native text-prefix order, so their token grouping matches a native
+  evaluation of that context. This needs one copy of the image Q/K/V.
 - The negative conditioning is copied into a private snapshot when a pass is
   set up, so later changes to the source CONDITIONING cannot affect it.
 - The negative text stream evolves through every block from its own attention
@@ -167,13 +194,15 @@ active for that evaluation.
 | Regeneration modes | NAG-enabled CPU tests cover `trajectory` (manual and explicit stages, fully locked), `trajectory_auto` and `trajectory_auto_native` with `auto_two_passes`, `planner_final_img2img`, `planner_final_native_refine`, `planner_final_upscale_only` (planner scope), `spectral_progressive`, masked latents and batch 2. Every stage scope and a partial sigma window are tested with Euler. |
 | CFG other than 1.0 | Rejected. |
 | Native attention backends (PyTorch SDPA, Sage, Flash, xformers) | Both contexts use the selected backend. CPU tests use SDPA; GPU backends are not validated here. |
-| Per-block `ComfyAttention` preferences (e.g. Comfy Kitchen INT8 or Sol attention) | Dispatched explicitly for both contexts. Not GPU-validated here. |
-| Sol-Krea2 (ComfyUI-Sol-H3) attention override | Both contexts are routed through it with their own `[text | image]` prefix; Sol applies its token threshold to each, so one context can be sparse while the other is dense. NAG records Sol's sparse calls per context for Spectrum. Verified with Sol's wrappers and an exact CPU stand-in for its CUDA kernel (Euler and SA-Solver PECE, including a mixed route); the sparse kernel's approximation of the NAG difference is not validated on GPU. |
+| Per-block `ComfyAttention` preferences (e.g. Comfy Kitchen INT8 or Sol attention) | Dispatched explicitly for both contexts, in native text-prefix order. Not GPU-validated here. |
+| Sol-Krea2 (ComfyUI-Sol-H3) attention override | Both contexts are routed through it with their own `[text \| image]` prefix; Sol applies its token threshold to each, so one context can be sparse while the other is dense. NAG records Sol's sparse calls per context for Spectrum. Verified with Sol's wrappers and an exact CPU stand-in for its CUDA kernel (Euler and SA-Solver PECE, including a mixed route); the sparse kernel's approximation of the NAG difference is not validated on GPU. |
 | Spectrum Krea 2 | Forecasting qualified with the companion Spectrum release that recognizes NAG; history restarts at the NAG sigma-window boundary, and Sol routes are tracked per NAG context. CPU tests demonstrate forecasts with Euler in the Scale-Locked sampler and with Euler and SA-Solver PECE in Spectrum's own native test. Older Spectrum versions fall back to native evaluation with a logged reason. |
 | Quantized weights (FP8/INT8 ops), LoRA/DoRA weight patches | NAG calls the model's own modules, so active patched or quantized operations apply to both text paths and the image path. LoRA-style weight patches are covered by a CPU test; quantized checkpoints are not validated here. |
-| Production ModeExplorer | Requires [ModeExplorer PR #2](https://github.com/xmarre/ComfyUI-ModeExplorer/pull/2) and [Spectrum PR #7](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/pull/7) when forecasting is used. ModeExplorer edits only the NAG-combined generated-image rows; its auxiliary references use NAG with isolated counters. ReDiverse-FT is supported by the same ModeExplorer overlay; active ReDiverse-TF, research capture and projection guidance are not qualified. |
+| Production ModeExplorer | Requires [ModeExplorer v0.2.0](https://github.com/xmarre/ComfyUI-ModeExplorer/releases/tag/v0.2.0) and [Spectrum v0.3.0](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/releases/tag/v0.3.0) when forecasting is used. ModeExplorer edits only the NAG-combined generated-image rows; its auxiliary references use NAG with isolated counters. ReDiverse-FT is supported by the same ModeExplorer overlay; active ReDiverse-TF, research capture and projection guidance are not qualified. |
 | Core Model Attention Backend (PyTorch, Comfy Kitchen INT8), KJ Sage loader/patch override | Recognized dispatchers are preserved for both contexts, with native text-prefix ordering. A downstream core Model Attention Backend selector replaces KJ Sage Auto; when Kitchen is selected, both NAG contexts use Kitchen. GPU numerical behavior and memory remain unvalidated. |
 | Diff-Aid, ComfyUI's `Normalized Attention Guidance` node, other attention/input patches or unknown attention overrides | Rejected before sampling. Unknown overrides are identified by their module and qualified name. |
+| ComfyUI Model Sparse Attention (BlockSparseAttention) | Rejected before sampling, in either node order and with any token threshold: it re-installs its attention override at every sampling step. |
+| Multi-GPU work splitting | Rejected before sampling. |
 | Reference latents (Krea 2 edit/reference conditioning) | Rejected before sampling (positive conditioning) and if they reach the model. |
 | Quantized production checkpoints, Comfy Kitchen INT8/Sol attention, the Sol CUDA kernel, the DoRA runtime-bypass loader, GPU backends | Not validated; require GPU runs. |
 
@@ -194,9 +223,9 @@ about 0.77 GiB at 4096x4096 pixels (65,536 image tokens), 0.19 GiB at
 
 | Dispatch | Extra live tensors during one block's attention |
 |---|---|
-| Native dispatch (global backend, per-block ComfyAttention) | No explicit Q/K/V reconstruction (backend-internal allocations are not covered by this analysis). One additional attention output (`I x D`) while NAG combines the two outputs and assembles the result; NAG's FP32 temporaries are bounded to a few 64 MiB chunks. |
-| Explicit backend overrides (including Sol-Krea2) | As above, plus one copy of the image Q, K and V (`3 x I x D`, about 2.25 GiB at 4096x4096) during the negative call. |
-| Comfy Kitchen INT8 per-block attention | As native dispatch. In addition, ComfyUI's container path normally lets the INT8 backend release the full-precision Q/K/V after prequantization; any attention override receives plain tensors, so under NAG the full-precision Q/K/V (`3 x (I + text) x D`) stay alive during both attention kernels. Not measured. |
+| Native dispatch to an order-insensitive dense global function | No explicit Q/K/V reconstruction (backend-internal allocations are not covered by this analysis). One additional attention output (`I x D`) while NAG combines the two outputs and assembles the result; NAG's FP32 temporaries are bounded to a few 64 MiB chunks. |
+| Order-sensitive routes and explicit overrides (global Sage, per-block Kitchen/Sol, model attention selector, KJ Sage, Sol-Krea2) | As above, plus one copy of the image Q, K and V (`3 x I x D`, about 2.25 GiB at 4096x4096) during the negative call. |
+| Comfy Kitchen INT8 (per block or selector) | As the previous row. In addition, ComfyUI's container path normally lets the INT8 backend release the full-precision Q/K/V after prequantization; any attention override receives plain tensors, so under NAG the full-precision Q/K/V (`3 x (I + text) x D`) stay alive during both attention kernels. Not measured. |
 
 Measure peak VRAM on the target GPU before relying on NAG at the largest
 resolutions. The Sol reconstruction copies and the Comfy Kitchen container

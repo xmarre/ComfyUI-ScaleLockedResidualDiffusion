@@ -124,7 +124,12 @@ runtime and does not load weights independently.
   completed-latent restart stages independently of the planner schedule,
   `stage_profiling` (default off) enables synchronized per-stage timing, and
   `restart_noise` (default `coupled`) selects independent forward noise for
-  completed-latent restarts.
+  completed-latent restarts. `first_stage_source` (default `trajectory`,
+  experimental) can start the first trajectory stage from the completed
+  planner instead of the composition-locked prefix; `first_stage_steps`,
+  `first_stage_upscale` and `first_stage_start_sigma` (experimental, default
+  off) set the first stage's interval count, the enlargement of a
+  completed-planner source and its start sigma.
   The defaults keep the previous single-solver behavior exactly. See
   [Per-stage sampler selection](docs/krea2-highres-sampler.md).
   - **Locked steps cost no target-resolution model evaluations with any
@@ -248,7 +253,7 @@ runtime and does not load weights independently.
     Their trajectories differ from Euler and require visual validation with
     matched seeds. Other ancestral/SDE and multi-evaluation solvers (e.g. Heun)
     remain unoffered.
-  - With Spectrum Krea 2 PR #2, all ten sampler choices (Euler, DPM++ 2M,
+  - With Spectrum Krea 2 v0.2.0 or later, all ten sampler choices (Euler, DPM++ 2M,
     RES Multistep, Gradient Estimation, DEIS, iPNDM, iPNDM-V, ER-SDE,
     SA-Solver and SA-Solver PECE) can forecast on audited native paths.
     SA-Solver PECE forecasts eligible *predictor* opportunities and always
@@ -749,7 +754,9 @@ default (`nag_enabled`); saved workflows are unchanged.
 - Defaults: phi 3.0, tau 2.5, alpha 0.25, all stages, full sigma window.
   These are starting points; real-checkpoint quality is not yet validated.
 - Requires `cfg` 1.0 and a single plain negative conditioning entry.
-  ModeExplorer, Diff-Aid and other attention patches are rejected with NAG.
+  Qualified production ModeExplorer modes and ReDiverse-FT are supported with
+  ModeExplorer v0.2.0; Diff-Aid and unqualified attention patches are rejected.
+  Guarded forecasting with these companions requires Spectrum v0.3.0.
 - `nag_stage_scope` selects planner, refinement or all passes; the sigma
   window uses each evaluation's actual flow sigma. Composition-locked steps
   still skip the model.
@@ -759,6 +766,76 @@ default (`nag_enabled`); saved workflows are unchanged.
 
 See [Krea 2 NAG](docs/krea2-nag.md) for the equations, parameters, costs,
 compatibility matrix and how to verify that NAG and forecasting are active.
+
+### Adaptive Semantic Attention Guidance (ASAG)
+
+**Krea 2 ASAG Settings (Scale-Locked)** connects to the sampler's optional
+`asag` input (with `nag_enabled` off) and generalizes NAG inside the same
+native blocks:
+
+- References: the image's attention to itself (`image_only`, whose contrast is
+  exactly the prompt's contribution to each image token), a zero text context,
+  or any encoded prompt; optional concept contrast.
+- Bounds on the correction alone (`correction_l1`, `correction_l2`), the
+  legacy NAG bound, or none; `correction_limit` is separate from `strength`.
+- Exact text-attention odds rebalancing (`text_attention_gain`) from
+  partitioned attention with log-sum-exp recombination (no dense matrices), or
+  through Comfy Kitchen INT8 with a compact additive text-key bias.
+- An exact content/competition decomposition of text-reference contrasts
+  with separate weights.
+- Optional parallel/orthogonal projection of the correction with separate
+  expansive/contractive weights, optional text-stream residual amplification.
+- Block, sigma and stage scheduling, resolved into a validated per-block
+  operator plan; stages whose operator is an identity install nothing.
+  Presets `legacy_nag` (bitwise equal to NAG with a zero negative),
+  `direct_semantic` (default), `semantic_rebalance`, `projected_semantic`,
+  `matched_prompt` and `advanced` resolve to explicit, logged parameters.
+- Attention calls follow each block's effective route (override, per-block
+  preference or global function) and its capabilities (square-only,
+  order-sensitive, exact dense, key bias).
+- **Krea 2 ASAG Apply (Native Sampling)** patches a model for stock samplers.
+
+Off by default; existing workflows are unchanged. See
+[Krea 2 ASAG](docs/krea2-asag.md).
+
+### Selective semantic guidance (token groups)
+
+**Krea 2 Weighted Prompt Encode (Scale-Locked)** and **Krea 2 Prompt Weighting
+(Scale-Locked)** are the production interface: annotate phrases inline as
+`(ohwx person:4)`, `(overcast light:2@lighting)` or `(sharp focus:1.5)`; the
+annotations are removed, the clean prompt is encoded exactly as `CLIPTextEncode`
+encodes it, and each annotated occurrence gets its own attention-odds gain
+(range 0.5 to 4) in the image-query attention. Groups can have their own stage,
+sigma window, schedule and blocks; Prompt Weighting executes equal-gain groups
+as one exact union partition by default. A prompt without weighted phrases
+leaves the ASAG input unchanged. An opt-in provenance manifest records every
+pass of a generation. Conventional `(word:1.3)` syntax in a plain
+`CLIPTextEncode` has no effect on Krea 2, whose tokenizer runs with weights
+disabled. See
+[Krea 2 prompt weighting](docs/krea2-prompt-weighting.md) and
+[`workflows/krea2-prompt-weighting.api.json`](workflows/krea2-prompt-weighting.api.json).
+
+**Krea 2 Semantic Text Encode (Scale-Locked)** encodes the prompt exactly as
+`CLIPTextEncode` does and resolves named target phrases (`identity: ohwx
+person`) to the exact Qwen subword rows of the conditioning, with provenance
+that rejects a different or modified positive before sampling.
+
+**Krea 2 Token Guidance (Scale-Locked)** gives each group its own gain, either
+as an exact log-odds offset on the group's text keys before ASAG
+(`selective_log_odds`) or as an independently bounded residual
+`(g − 1) m_H (H − I)` after it (`independent_residual`). It has its own sigma
+window, schedule, stage scope and blocks. It works with or without ASAG,
+reuses ASAG's image partition (no extra image attention or model forwards),
+and a gain of 1 is bitwise neutral. The group partitions are computed over
+image-query spans sized by `partition_chunk_mb` (a memory-versus-launch
+trade-off), and the residual can be projected relative to the ASAG output. The encoder can also produce a matched
+counterfactual prompt (targets removed or replaced) for an ASAG concept
+contrast, which the new `correction_budget = independent` bounds separately
+from the global contrast. Two research probes measure a LoRA's velocity
+response under a guidance configuration and how far a target edit spreads
+through the text stream. See
+[Krea 2 selective semantic guidance](docs/krea2-semantic-guidance.md) and
+[`workflows/krea2-semantic-guidance.api.json`](workflows/krea2-semantic-guidance.api.json).
 
 ## Resolution Selector (Uncapped)
 
@@ -937,4 +1014,12 @@ What is not implemented yet:
 - `spectral_progressive.py` - spectral noise expansion, time alignment, transition scheduling and spectrum calibration
 - `latent_upscale.py` - completed-latent enlargement backends (`interpolate`, `sesqui_wan21`)
 - `third_party/sesqui_lsr/` - vendored SesquiLSR architecture, Wan 2.1 weights, MIT license and provenance notice
+- `krea2_nag.py` - Krea 2 NAG/ASAG runtime inside the native transformer blocks
+- `krea2_asag.py` - ASAG configuration and presets
+- `krea2_guidance_ops.py` - ASAG operators, scheduling and partitioned attention
+- `asag_nodes.py` - ASAG settings and native-sampling nodes
+- `krea2_semantic.py` - semantic token targets, provenance and token guidance operators
+- `semantic_nodes.py` - Weighted Prompt Encode, Prompt Weighting, Semantic Text Encode and Token Guidance nodes
+- `js/krea2_semantic_widgets.js` - frontend helper that greys out inapplicable Token Guidance controls
+- `krea2_response_probe.py` - LoRA response and contextual localization probes
 - `slrd_core.py` - algorithm core, nested noise, latent resizing, residual locking, trajectory helpers

@@ -758,8 +758,8 @@ def main():
         stock_report_nag = nodes._report_krea2_nag
         nag_stats = []
 
-        def capture_nag(request):
-            stock_report_nag(request)
+        def capture_nag(request, context=None):
+            stock_report_nag(request, context)
             nag_stats.append([asdict(owner.stats) for owner in request.owners])
 
         common = dict(steps=16, composition_lock_sigma=.90, stage_megapixels="0.02",
