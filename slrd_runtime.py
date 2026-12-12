@@ -8,7 +8,7 @@ import math
 import sys
 import time
 import types
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import dataclasses
 from functools import wraps
 from typing import Any, Optional
@@ -686,6 +686,12 @@ class Krea2NAGRequest:
     """Invocation-local NAG configuration and the stage installations it made."""
     settings: krea2_nag.NAGSettings
     owners: list
+    # Latent (h, w) of this invocation's planner: the reference grid of ASAG
+    # resolution compensation with resolution_reference=planner.
+    planner_latent_hw: Optional[tuple] = None
+    # (number of installed owners before it, stage role) of each guider that got no installation
+    # (outside every scope, or identity operators): passes without guidance in the provenance.
+    skipped: list = field(default_factory=list)
 
 
 _NAG_REQUEST = contextvars.ContextVar("slrd_krea2_nag_request", default=None)
@@ -698,12 +704,21 @@ def krea2_nag_scope(settings: Optional[krea2_nag.NAGSettings]):
     A disabled invocation also sets its own (empty) request, so a nested
     invocation never inherits an enclosing invocation's NAG.
     """
-    request = None if settings is None else Krea2NAGRequest(settings, [])
+    enclosing = _NAG_REQUEST.get()
+    request = None if settings is None else Krea2NAGRequest(
+        settings, [], None if enclosing is None else enclosing.planner_latent_hw)
     token = _NAG_REQUEST.set(request)
     try:
         yield request
     finally:
         _NAG_REQUEST.reset(token)
+
+
+def note_planner_latent(lowres_latent: dict) -> None:
+    """Record the planner grid of the active NAG/ASAG request (no-op without one)."""
+    request = _NAG_REQUEST.get()
+    if request is not None:
+        request.planner_latent_hw = tuple(int(v) for v in lowres_latent["samples"].shape[-2:])
 
 
 def _with_stage_nag(model, model_options: dict, negative, stage: str, positive=None) -> dict:
@@ -713,10 +728,15 @@ def _with_stage_nag(model, model_options: dict, negative, stage: str, positive=N
         return model_options
     import comfy.model_patcher
     options = comfy.model_patcher.create_model_options_clone(model_options)
-    owner = krea2_nag.install(options, model, request.settings, negative, stage, positive=positive)
+    reference = None
+    if request.planner_latent_hw is not None:
+        reference = krea2_nag.image_tokens(krea2_nag._diffusion_model(model), request.planner_latent_hw)
+    owner = krea2_nag.install(options, model, request.settings, negative, stage, positive=positive,
+                              reference_tokens=reference)
     if owner is None:
         _LOGGER.info("Krea 2 NAG: stage=%s is outside nag_stage_scope=%s or its effective operator is an "
                      "identity; native attention", stage, request.settings.stage_scope)
+        request.skipped.append((len(request.owners), stage))
         return model_options
     request.owners.append(owner)
     return options
@@ -740,7 +760,8 @@ def create_cfg_guider(model, positive, negative, cfg, *, spectrum_stage=None, na
 
             def _nag_requested(self, x, timestep, model_options=None, seed=None):
                 owner.stats.requests += 1
-                return requested(x, timestep, model_options=model_options, seed=seed)
+                with krea2_nag.profile_range(owner.stage_role, x.device, "model_prediction"):
+                    return requested(x, timestep, model_options=model_options, seed=seed)
 
             guider.predict_noise = types.MethodType(_nag_requested, guider)
     guider.set_conds(positive, negative)
@@ -1148,6 +1169,7 @@ def build_runtime_context_from_advanced(
             non_blocking=True,
         )
     lowres_latent = make_lowres_latent(highres_latent, target_megapixels)
+    note_planner_latent(lowres_latent)
 
     if sigmas.numel() == 0:
         return ScaleLockedRuntimeContext(
@@ -1365,8 +1387,9 @@ def _cuda_reset_peak(device) -> None:
     torch.cuda.reset_peak_memory_stats(device)
 
 
-def _cuda_peak_gib(device) -> float:
-    return torch.cuda.max_memory_allocated(device) / 2 ** 30
+def _cuda_peak_gib(device) -> tuple[float, float]:
+    return (torch.cuda.max_memory_allocated(device) / 2 ** 30,
+            torch.cuda.max_memory_reserved(device) / 2 ** 30)
 
 
 class _StageClock:
@@ -1400,7 +1423,8 @@ class _StageClock:
     def report(self, label: str, stage_start: float, call_start: float, call_end: float) -> None:
         end = self.mark()
         if self.device is not None:
-            clock = f"cuda_synchronized peak_allocated_gib={_cuda_peak_gib(self.device):.2f}"
+            allocated, reserved = _cuda_peak_gib(self.device)
+            clock = f"cuda_synchronized peak_allocated_gib={allocated:.2f} peak_reserved_gib={reserved:.2f}"
         else:
             clock = "host"
         _LOGGER.info("Scale-Locked stage timing: %s sampling_call_seconds=%.3f stage_seconds=%.3f clock=%s",
@@ -1452,30 +1476,160 @@ def restart_stage_sigmas(model, start_sigma: float, steps: int, *, dtype: torch.
         raise ValueError(f"restart_stage_steps={steps} is too many for restart sigma {start_sigma:.9g} "
                          "(knots collapse)")
     sigma_min = float(getattr(model_sampling, "sigma_min", 0.0))
-    # Relative tolerance only for float rounding of a knot placed exactly at
-    # the minimum (the knots are computed in float64 and cast to ``dtype``).
-    if steps > 1 and float(positive[-1]) < sigma_min * (1.0 - 1e-6):
+    # Every evaluated knot must be a positive sigma the model supports: the
+    # knots strictly decrease, so the last positive knot is the smallest. This
+    # holds for one interval too (an explicit start sigma need not come from a
+    # valid schedule) and catches knots ``dtype`` rounds to zero. The relative
+    # tolerance covers only the float rounding of a knot placed exactly at the
+    # minimum (the knots are computed in float64 and cast to ``dtype``).
+    last = float(positive[-1])
+    if not last > 0.0 or last < sigma_min * (1.0 - 1e-6):
         raise ValueError(
-            f"restart_stage_steps={steps} from restart sigma {start_sigma:.9g} places its last positive "
-            f"knot at {float(positive[-1]):.9g}, below the model's minimum sigma {sigma_min:.9g}; "
-            "use fewer restart stage steps or a higher composition_lock_sigma"
+            f"{steps} interval{'s' if steps > 1 else ''} from sigma {start_sigma:.9g}: the last positive knot is "
+            f"{last:.9g} (in {dtype}), below the model's minimum sigma {sigma_min:.9g}; "
+            "use fewer steps or a higher start sigma (or composition_lock_sigma)"
         )
     return sigmas
 
 
-def _enlarge_stage_source(model, source: torch.Tensor, hw, stage_samples: torch.Tensor, method: str) -> torch.Tensor:
+def _enlarge_stage_source(model, source: torch.Tensor, hw, stage_samples: torch.Tensor, method: str,
+                          dtype: Optional[torch.dtype] = None) -> torch.Tensor:
     """Clean start latent for the next stage from a completed output-space latent.
 
     ``interpolate`` is the original expression, kept verbatim so it stays
     bitwise identical. ``sesqui_wan21`` runs the learned upscaler on the
     sampler's load device and leaves the result there for ``guider.sample``.
+    ``dtype`` (default: the stage latent's dtype) is the returned dtype.
     """
+    dtype = stage_samples.dtype if dtype is None else dtype
     if method == "interpolate":
         return resize_4d_tensor(
             source.to(device=stage_samples.device, dtype=torch.float32), hw
-        ).to(dtype=stage_samples.dtype)
+        ).to(dtype=dtype)
     device = _resolve_sampler_device(model, source.device)
-    return enlarge_completed_latent(source, hw, method, device=device).to(dtype=stage_samples.dtype)
+    return enlarge_completed_latent(source, hw, method, device=device).to(dtype=dtype)
+
+
+FIRST_STAGE_SOURCES = ("trajectory", "completed_planner_coupled_noise", "completed_planner_independent_noise")
+# Enlargement of the completed planner for a completed-planner first-stage source:
+# ``interpolate`` the planner predictions' interpolation (bilinear upsampling),
+# ``configured`` the run's latent_upscale_method (the later stages' enlargement).
+FIRST_STAGE_UPSCALES = ("interpolate", "configured")
+
+
+def validate_first_stage_controls(*, source: str, blend, steps, upscale: str, start_sigma, euler: bool,
+                                  band_locks: bool, compare_first_handoff: bool) -> None:
+    """Reject unsupported first-stage source, grid, enlargement and start-sigma combinations."""
+    if source not in FIRST_STAGE_SOURCES:
+        raise ValueError(f"first_stage_source must be one of {', '.join(FIRST_STAGE_SOURCES)}")
+    if (isinstance(blend, bool) or not isinstance(blend, (int, float))
+            or not 0.0 <= blend <= 1.0):
+        raise ValueError("first_stage_blend must lie in [0, 1]")
+    if isinstance(steps, bool) or not isinstance(steps, int) or not 0 <= steps <= 64:
+        raise ValueError("first_stage_steps must be an integer between 0 and 64")
+    if upscale not in FIRST_STAGE_UPSCALES:
+        raise ValueError(f"first_stage_upscale must be one of {', '.join(FIRST_STAGE_UPSCALES)}")
+    if (isinstance(start_sigma, bool) or not isinstance(start_sigma, (int, float))
+            or not math.isfinite(start_sigma) or not 0.0 <= start_sigma < 1.0):
+        raise ValueError("first_stage_start_sigma must be 0 (inherit the release sigma) or lie in (0, 1)")
+    if source != "trajectory" or steps:
+        what = (f"first_stage_source={source}" if source != "trajectory" else f"first_stage_steps={steps}")
+        if not euler:
+            raise ValueError(f"{what} needs the Euler first-stage sampler (other solvers replay the locked prefix "
+                             "with their multistep history)")
+        if band_locks:
+            raise ValueError(f"{what} requires coarse_lock_strength and mid_lock_strength of 0 (band locks pull "
+                             "toward the planner trajectory at planner sigmas)")
+        if compare_first_handoff:
+            raise ValueError("compare_first_handoff measures the planner-aligned trajectory release; use "
+                             "first_stage_source=trajectory and first_stage_steps=0 with it")
+    if start_sigma:
+        if source == "trajectory":
+            raise ValueError("first_stage_start_sigma needs a completed-planner first_stage_source: the trajectory "
+                             "source is the clean state at the release sigma and is not defined at another sigma")
+        if blend != 1.0:
+            raise ValueError("first_stage_start_sigma needs first_stage_blend=1: a blend contains the trajectory "
+                             "clean state, which is defined only at the release sigma")
+        if not steps:
+            raise ValueError("first_stage_start_sigma needs first_stage_steps > 0 (the planner schedule has no "
+                             "knots at an arbitrary start sigma)")
+
+
+def _completed_planner_first_source(trajectory_out, trajectory_clean, planner_out, hw, blend, model, dtype,
+                                    release_sigma, source, *, method: str = "interpolate",
+                                    stage_samples: Optional[torch.Tensor] = None, diagnostics=None):
+    """Output-space clean start of the first stage: ``C_r + blend * (C_planner - C_r)``.
+
+    ``C_r`` is the composition-locked clean state at the release (FP32,
+    internal space) and ``C_planner`` the completed planner latent (output
+    space) enlarged to the stage grid. Both are clean components at the
+    stage grid; the latent transform is affine per channel, so the blend is
+    taken in the internal space and mapped out once. Noise is added later
+    by the sampler's own noise scaling, exactly once.
+
+    ``method`` ``interpolate`` resizes the planner with the planner
+    predictions' interpolation; this is the original arithmetic, unchanged.
+    Another ``method`` (a learned latent upscaler, via
+    ``_enlarge_stage_source``) enlarges the output-space planner once: at
+    blend 1 that enlarged latent is the clean source directly (no latent
+    transform round trip), at blend 0 the trajectory source is returned
+    without enlarging, and between them the blend is taken in the internal
+    space as above (experimental: the two sources can differ in geometry
+    and high-frequency content).
+    """
+    learned = method != "interpolate"
+    # ``trajectory_clean`` None (blend 1 with diagnostics off): the trajectory
+    # state contributes nothing to the source, so it is neither reconstructed
+    # by the caller nor compared here.
+    compare = trajectory_clean is not None
+    if not compare and blend != 1.0:
+        raise ValueError("a partial first-stage blend needs the trajectory clean state")
+    device = trajectory_clean.device if compare else stage_samples.device
+    started = time.perf_counter()
+    if learned and blend == 0.0:
+        _LOGGER.info(
+            "Krea 2 first-stage source: %s blend=0 enlargement=%s skipped (the source is the trajectory clean "
+            "state) release_sigma=%.6f", source, method, release_sigma)
+        return trajectory_out
+    if learned:
+        enlarged = _enlarge_stage_source(model, planner_out, hw, stage_samples, method, dtype=torch.float32)
+        # At blend 1 without comparison the sampler receives ``enlarged`` itself.
+        planner = model.model.process_latent_in(enlarged.to(device=device)) if compare else None
+    else:
+        enlarged = None
+        planner = model.model.process_latent_in(
+            resize_4d_tensor(planner_out.to(device=device, dtype=torch.float32, non_blocking=True), hw))
+    seconds = time.perf_counter() - started
+    if blend == 1.0:
+        clean = planner
+    else:
+        clean = torch.lerp(trajectory_clean, planner, float(blend))
+    rms_delta = None
+    if compare:
+        with torch.no_grad():
+            delta = (planner - trajectory_clean).float()
+            rms_delta = float(delta.pow(2).mean().sqrt())
+            rms_traj = float(trajectory_clean.float().pow(2).mean().sqrt())
+            del delta
+        comparison = "completed_planner_minus_trajectory_rms=%.6g (relative %.6g, internal latent space at the " \
+                     "stage grid)" % (rms_delta, rms_delta / rms_traj if rms_traj > 0 else float("nan"))
+    else:
+        comparison = ("completed_planner_minus_trajectory_rms not computed (blend 1 uses no trajectory state; "
+                      "enable handoff_diagnostics to measure it)")
+    _LOGGER.info(
+        "Krea 2 first-stage source: %s blend=%g enlargement=%s planner_hw=%s stage_hw=%s "
+        "(output-space completed planner, enlargement host seconds %.3f, not synchronized) release_sigma=%.6f %s",
+        source, blend, method, tuple(int(v) for v in planner_out.shape[-2:]), tuple(int(v) for v in hw), seconds,
+        release_sigma, comparison)
+    if diagnostics is not None:
+        diagnostics.note_first_stage(enlargement=method, enlargement_host_seconds=seconds,
+                                     completed_planner_minus_trajectory_rms=rms_delta)
+    if learned and blend == 1.0:
+        # The learned enlargement is the clean source itself.
+        del planner, clean
+        return enlarged.to(dtype=dtype)
+    del planner, enlarged
+    return model.model.process_latent_out(clean).to(dtype=dtype)
 
 
 def _stage_seed(detail_seed: int, stage_index: int) -> int:
@@ -1513,8 +1667,54 @@ def _run_resolution_ladder(
     final_sampler_options: Optional[dict] = None,
     restart_stage_steps: int = 0,
     restart_noise: str = "coupled",
+    first_stage_source: str = "trajectory",
+    first_stage_blend: float = 1.0,
+    first_stage_steps: int = 0,
+    first_stage_upscale: str = "interpolate",
+    first_stage_start_sigma: float = 0.0,
 ) -> ScaleLockedSampleResult:
     """Refine through increasing resolutions, each stage finishing its image.
+
+    First-stage controls (Euler, zero band locks; every default reproduces
+    the previous first stage exactly):
+
+    * ``first_stage_steps`` N > 0 runs the first stage on N intervals from its
+      start sigma to 0, uniform in flow time (``restart_stage_sigmas``),
+      instead of the planner schedule's suffix after the release. The start
+      sigma, clean source, noise and initial state are unchanged. The grid is
+      not planner-aligned, so the planner-anchor (scale-lock) wrapper is not
+      installed for the stage; with zero band locks and every evaluated sigma
+      below the composition lock it returns the model prediction unchanged.
+    * ``first_stage_upscale`` ``configured`` enlarges the completed planner
+      of a completed-planner source with ``latent_upscale_method`` (once),
+      ``interpolate`` with the planner predictions' interpolation.
+    * ``first_stage_start_sigma`` s > 0 (completed-planner source, blend 1,
+      ``first_stage_steps`` > 0) starts the first stage at s instead of the
+      release knot. Later adaptive restarts keep their own domain: the
+      planner schedule from the release knot, as before.
+
+    ``first_stage_source`` selects the clean component of the first stage's
+    start state at the composition-lock release sigma (Euler only).
+    ``trajectory`` (default) is the clean state of the composition-locked
+    planner prefix: planner predictions after the release never reach it.
+    ``completed_planner_coupled_noise`` and
+    ``completed_planner_independent_noise`` replace it by
+    ``C_r + first_stage_blend * (C_planner - C_r)``, ``C_planner`` the
+    completed planner latent resized like the planner predictions, with the
+    same release sigma, first-stage schedule and first-stage evaluation
+    count. Later stages restart from the completed output of the stage below,
+    so their input changes with the source; with ``auto_refinement`` their
+    restart sigmas and evaluation counts are selected from that output and
+    can change too (without it, every later stage restarts at the release
+    sigma and the schedule is fixed). The coupled variant keeps the
+    trajectory's planner-lifted noise (a single-variable comparison of the
+    clean source, whose noise is correlated with the noise that generated the
+    completed planner); the independent variant draws fresh deterministic
+    forward noise, the stochastic process of an ordinary completed-latent
+    restart. That noise replaces the first stage's noise, so with
+    ``restart_noise = coupled`` every later stage, which lifts the previous
+    stage's noise, changes as well; with ``restart_noise = independent`` the
+    later stages' noise roots do not depend on the first-stage source.
 
     ``restart_noise`` selects the forward noise of completed-latent restarts
     (every stage after the first). ``coupled`` (legacy) lifts the previous
@@ -1565,6 +1765,13 @@ def _run_resolution_ladder(
     if not isinstance(model_sampling, comfy.model_sampling.CONST):
         raise ValueError("resolution stages require flow model sampling")
     euler = _normalize_sampler_name(sampler_name) == "euler"
+    validate_first_stage_controls(
+        source=first_stage_source, blend=first_stage_blend, steps=first_stage_steps, upscale=first_stage_upscale,
+        start_sigma=first_stage_start_sigma, euler=euler,
+        band_locks=config.lock_strength != 0.0 or config.mid_strength != 0.0,
+        compare_first_handoff=diagnostics is not None and diagnostics.compare_first_handoff)
+    first_stage_method = (latent_upscale_method if first_stage_upscale == "configured" and
+                          first_stage_source != "trajectory" else "interpolate")
     if (
         isinstance(highres_latent.get("noise_mask"), torch.Tensor)
         or config.spatial_mask is not None
@@ -1621,7 +1828,13 @@ def _run_resolution_ladder(
         # solver draws increments, also with add_noise disabled).
         independent_increments = finished is not None and restart_noise == "independent"
         independent_restart = independent_increments and torch.count_nonzero(lowres_noise).item() > 0
-        if independent_restart:
+        # completed_planner_independent_noise: the first stage's forward noise is drawn like an
+        # independent restart root (img2img root seed domain, stage 0; later restart stages use
+        # indices >= 1). The root is selected before the stage noise is built. Euler (required)
+        # draws no stochastic increments.
+        independent_first = (finished is None and first_stage_source == "completed_planner_independent_noise"
+                             and torch.count_nonzero(lowres_noise).item() > 0)
+        if independent_restart or independent_first:
             # A completed-latent restart is a new forward corruption
             # q(x_sigma | completed source). Its noise must not be lifted from
             # the field that generated that source, so draw a fresh
@@ -1663,6 +1876,14 @@ def _run_resolution_ladder(
                 provenance = ("coupled forward noise (lifted from the previous stage's noise; zero when noise "
                               "is disabled); stochastic increments share the run's stream")
             _LOGGER.info("Krea 2 restart stage %d noise: %s", index, provenance)
+        elif first_stage_source != "trajectory":
+            _LOGGER.info(
+                "Krea 2 first stage noise (%s): %s", first_stage_source,
+                "planner-coupled (lifted from the planner noise, as the trajectory source; correlated with the noise "
+                "that generated the completed planner: an isolation arm, not an ordinary forward corruption)"
+                if first_stage_source == "completed_planner_coupled_noise" else
+                "independent forward noise (root seed domain img2img_root[0]); Euler draws no increments; "
+                "restart_noise=coupled restarts lift this noise, restart_noise=independent restarts draw their own")
 
         stage_start = release
         stage_sigmas = sigmas[stage_start:]
@@ -1674,17 +1895,78 @@ def _run_resolution_ladder(
                 # planner prediction and cost no model evaluation.
                 stage_sigmas = sigmas
             elif release > 0:
-                initial = stage_samples
-                if torch.count_nonzero(initial) > 0:
-                    initial = model.model.process_latent_in(initial)
-                predictions = (
-                    resize_4d_tensor(
-                        anchors_x0[k].to(device=stage_samples.device, dtype=torch.float32, non_blocking=True), hw
+                # A full completed-planner transfer (blend 1) uses no trajectory
+                # state; reconstruct it only for a blend or a diagnostics comparison.
+                if first_stage_source == "trajectory" or first_stage_blend != 1.0 or diagnostics is not None:
+                    initial = stage_samples
+                    if torch.count_nonzero(initial) > 0:
+                        initial = model.model.process_latent_in(initial)
+                    predictions = (
+                        resize_4d_tensor(
+                            anchors_x0[k].to(device=stage_samples.device, dtype=torch.float32, non_blocking=True),
+                            hw,
+                        )
+                        for k in range(release)
                     )
-                    for k in range(release)
-                )
-                clean = flow_euler_locked_clean_state(initial, predictions, sigma_values[: release + 1])
-                start_latent = model.model.process_latent_out(clean).to(dtype=stage_samples.dtype)
+                    clean = flow_euler_locked_clean_state(initial, predictions, sigma_values[: release + 1])
+                    start_latent = model.model.process_latent_out(clean).to(dtype=stage_samples.dtype)
+                else:
+                    clean = start_latent = None
+                if first_stage_source != "trajectory":
+                    start_latent = _completed_planner_first_source(
+                        start_latent, clean, lowres_out["samples"], hw, first_stage_blend, model,
+                        stage_samples.dtype, sigma_values[release], first_stage_source,
+                        method=first_stage_method, stage_samples=stage_samples, diagnostics=diagnostics)
+                del clean
+            first_start = float(first_stage_start_sigma) if first_stage_start_sigma else sigma_values[release]
+            if first_stage_steps:
+                # Independent first-stage grid from the unchanged (or explicitly chosen) start sigma.
+                grid = restart_stage_sigmas(model, first_start, int(first_stage_steps), dtype=sigmas.dtype)
+                stage_sigmas = sigmas.new_tensor(grid.tolist())
+                retimed = stage_sigmas.tolist()  # off the planner grid: no planner-anchor wrapper
+            planned = len(sigma_values) - 1 - release
+            # Solver intervals: the grid the native sampler runs. The native
+            # solvers run the full schedule and the first ``release`` intervals
+            # are answered by planner predictions (no model evaluation); the
+            # Euler path starts at the release in closed form.
+            solver_intervals = len(stage_sigmas) - 1
+            substituted = release if not euler else 0
+            native_intervals = solver_intervals - substituted
+            if euler:
+                evaluations = f"model_evaluations={native_intervals}"
+                start_text = "start_sigma=%.6f (%s)" % (
+                    float(stage_sigmas[0]),
+                    "explicit first_stage_start_sigma" if first_stage_start_sigma else "release knot")
+            else:
+                evaluations = ("model_evaluations=solver-dependent (one or more per native interval; see the "
+                               "pass's native_forwards)")
+                start_text = "solver_start_sigma=%.6f (full schedule; native from the release knot)" % (
+                    float(stage_sigmas[0]))
+            _LOGGER.info(
+                "Krea 2 first stage: source=%s blend=%g enlargement=%s sampler=%s release_sigma=%.6f %s grid=%s "
+                "solver_intervals=%d planner_substituted_intervals=%d native_intervals=%d %s "
+                "(budget: %s; planner suffix after the release: %d) noise=%s",
+                first_stage_source, first_stage_blend if first_stage_source != "trajectory" else 0.0,
+                first_stage_method if first_stage_source != "trajectory" else "none (trajectory clean state)",
+                stage_sampler_name, sigma_values[release], start_text,
+                [round(float(v), 6) for v in stage_sigmas.tolist()], solver_intervals, substituted, native_intervals,
+                evaluations,
+                "explicit first_stage_steps" if first_stage_steps else "planner schedule suffix", planned,
+                "independent (img2img_root[0])" if independent_first else "planner-coupled")
+            if diagnostics is not None:
+                diagnostics.note_first_stage(
+                    source=first_stage_source, blend=float(first_stage_blend), sampler=stage_sampler_name,
+                    release_sigma=sigma_values[release],
+                    start_sigma=float(stage_sigmas[0]) if euler else sigma_values[release],
+                    solver_start_sigma=float(stage_sigmas[0]),
+                    start_sigma_origin=("first_stage_start_sigma" if first_stage_start_sigma else "release_knot"),
+                    grid=[float(v) for v in stage_sigmas.tolist()], requested_steps=int(first_stage_steps),
+                    solver_intervals=solver_intervals, planner_substituted_intervals=substituted,
+                    native_intervals=native_intervals,
+                    model_evaluations=native_intervals if euler else None, planner_suffix_steps=planned,
+                    budget="first_stage_steps" if first_stage_steps else "planner_schedule_suffix",
+                    enlargement=(first_stage_method if first_stage_source != "trajectory" else None),
+                    noise="independent img2img_root[0]" if independent_first else "planner_coupled")
         else:
             # Output-space latent: CFGGuider.inner_sample applies process_latent_in
             # and flow noise scaling re-noises it to the selected start sigma.
@@ -1812,12 +2094,18 @@ def _run_resolution_ladder(
         callback = make_preview_callback(model, len(stage_sigmas) - 1, stage_x0)
         observer = nullcontext()
         if diagnostics is not None:
+            # First stage with a completed-planner source: its actual clean source (enlarged, blended) is
+            # the stage source. An independent first-stage grid is never planner-locked.
+            first_completed = finished is None and first_stage_source != "trajectory"
+            if finished is None and euler:
+                diagnostics.save_first_stage_start(start_latent, hw)
             observer = diagnostics.capture_evaluations(
                 guider, sampler=sampler, stage=index, stage_hw=hw, sigmas=stage_sigmas,
                 noise=stage_noise, seed=seed, source=lowres_out["samples"] if finished is None else finished,
-                lock_sigma=config.full_lock_sigma if finished is None else None,
+                lock_sigma=config.full_lock_sigma if finished is None and retimed is None else None,
                 last_locked_step=release - 1 if finished is None and not euler else None,
-                enlarged_source=None if finished is None else start_latent, completed_source=finished,
+                enlarged_source=start_latent if finished is not None or first_completed else None,
+                completed_source=finished,
                 release_step=(0 if euler else release) if diagnostics.compare_first_handoff and index == 0 else None,
             )
         try:
@@ -2067,7 +2355,10 @@ def run_first_handoff_experiment(diagnostics, *, model, positive, negative, cfg,
                          comfy.samplers.sampler_object("euler"))
         nag_on = None
         if settings is not None:
-            widened = dataclasses.replace(settings, stage_scope="all", sigma_start=1.0, sigma_end=0.0)
+            # Widen the settings this role actually runs with: a role's stage
+            # override would otherwise restore its own window at install.
+            widened = dataclasses.replace(settings.for_role(nag_stage), stage_scope="all", sigma_start=1.0,
+                                          sigma_end=0.0)
             _, nag_on = run("first_prediction_nag_on", state_a, probe_sigmas, widened,
                             comfy.samplers.sampler_object("euler"))
         reference = reference.detach().cpu()
@@ -2211,6 +2502,8 @@ class Krea2HandoffDiagnostics:
         self.compare_first_handoff = mode == "compare_first_handoff"
         self.seed = int(seed)
         self.reference = None
+        self.first_stage = {}
+        self.first_stage_record: Optional[dict] = None
         self.directory = None
         self.records: list[dict] = []
         self.saved: list[str] = []
@@ -2318,6 +2611,47 @@ class Krea2HandoffDiagnostics:
             self._save(f"stage{stage}_completed", output_space)
             if final:
                 self._save("final_output", output_space)
+
+    def note_first_stage(self, **fields) -> None:
+        """Accumulate the first stage's provenance; logged by ``save_first_stage_start``."""
+        self.first_stage.update(fields)
+
+    def save_first_stage_start(self, start_latent: torch.Tensor, stage_hw) -> None:
+        """Record the clean source the first stage actually noises at its start sigma.
+
+        ``stage0_clean_start`` (output space) is exactly the latent passed to
+        the sampler, which adds noise once at the first-stage start sigma: the
+        trajectory release clean state, or the enlarged and blended completed
+        planner. ``source_beyond_planner_band_power_fraction`` is the share of
+        its (mean-removed, internal-space) spectral power at frequencies the
+        planner grid cannot represent: a measure of what the enlargement
+        added above the planner's resolution.
+        """
+        record = dict(getattr(self, "first_stage", {}))
+        with torch.no_grad():
+            internal = self.model.model.process_latent_in(
+                start_latent.detach().to(device="cpu", dtype=torch.float32))
+            plane = internal.squeeze(2) if internal.ndim == 5 else internal
+            centered = plane - plane.mean(dim=(-2, -1), keepdim=True)
+            power = torch.fft.fft2(centered, norm="ortho").abs().square_().sum(dim=(0, 1))
+            h, w = plane.shape[-2:]
+            reference = self.reference if self.reference is not None else plane
+            ph, pw = (int(v) for v in reference.shape[-2:])
+            fy = torch.fft.fftfreq(h).abs()[:, None]
+            fx = torch.fft.fftfreq(w).abs()[None, :]
+            beyond = (fy > 0.5 * ph / h) | (fx > 0.5 * pw / w)
+            total = float(power.sum())
+            record.update(
+                stage_hw=[int(v) for v in stage_hw], planner_hw=[ph, pw],
+                clean_start_rms=float(internal.pow(2).mean().sqrt()),
+                source_beyond_planner_band_power_fraction=(float(power[beyond].sum()) / total if total > 0
+                                                            else float("nan")))
+            self.log_patch_lattice("stage0_clean_start", internal)
+        # Kept apart from ``records`` (per-step stage records).
+        self.first_stage_record = record
+        _LOGGER.info("Krea 2 first-stage diagnostics: %s", record)
+        if self.save:
+            self._save("stage0_clean_start", start_latent)
 
     def log_restart(self, stage, source_hw, target_hw, decision, sigmas, release, elapsed):
         record = {
@@ -3133,6 +3467,11 @@ def _run_scale_locked_ksampler(
     restart_stage_steps: int = 0,
     restart_noise: str = "coupled",
     img2img_step_increment: int = 0,
+    first_stage_source: str = "trajectory",
+    first_stage_blend: float = 1.0,
+    first_stage_steps: int = 0,
+    first_stage_upscale: str = "interpolate",
+    first_stage_start_sigma: float = 0.0,
 ) -> ScaleLockedSampleResult:
     if steps < 1:
         raise ValueError("steps must be >= 1")
@@ -3241,6 +3580,33 @@ def _run_scale_locked_ksampler(
         raise ValueError("restart_stage_steps requires coarse_lock_strength and mid_lock_strength of 0")
     if restart_noise not in RESTART_NOISE_MODES:
         raise ValueError(f"restart_noise must be one of {', '.join(RESTART_NOISE_MODES)}")
+    if first_stage_source != "trajectory" and not (trajectory and stage_hw):
+        raise ValueError(f"first_stage_source={first_stage_source} needs a trajectory regeneration mode with an "
+                         f"intermediate resolution stage ({regeneration_mode} has no trajectory first stage)")
+    if isinstance(first_stage_steps, bool) or not isinstance(first_stage_steps, int) or first_stage_steps < 0:
+        raise ValueError("first_stage_steps must be a non-negative integer")
+    if first_stage_upscale not in FIRST_STAGE_UPSCALES:
+        raise ValueError(f"first_stage_upscale must be one of {', '.join(FIRST_STAGE_UPSCALES)}")
+    if (first_stage_steps or first_stage_start_sigma) and not (trajectory and stage_hw):
+        raise ValueError(f"first_stage_steps and first_stage_start_sigma need a trajectory regeneration mode with an "
+                         f"intermediate resolution stage ({regeneration_mode} has no trajectory first stage)")
+    if first_stage_upscale != "interpolate" and (
+            first_stage_source == "trajectory" or first_stage_blend == 0.0
+            or latent_upscale_method == "interpolate"):
+        # Nothing to enlarge with the configured method: the trajectory source
+        # interpolates planner predictions, blend 0 uses no planner, and an
+        # interpolate latent_upscale_method is the default enlargement.
+        _LOGGER.info("Scale-Locked first_stage_upscale=%s is inactive (first_stage_source=%s first_stage_blend=%g "
+                     "latent_upscale_method=%s)", first_stage_upscale, first_stage_source, first_stage_blend,
+                     latent_upscale_method)
+        first_stage_upscale = "interpolate"
+    if first_stage_steps or first_stage_source != "trajectory" or first_stage_start_sigma:
+        validate_first_stage_controls(
+            source=first_stage_source, blend=first_stage_blend, steps=first_stage_steps,
+            upscale=first_stage_upscale, start_sigma=first_stage_start_sigma,
+            euler=_normalize_sampler_name(highres_sampler_name) == "euler",
+            band_locks=config.lock_strength != 0.0 or config.mid_strength != 0.0,
+            compare_first_handoff=handoff_diagnostics == "compare_first_handoff" and denoise > 0.0)
     if restart_noise != "coupled" and not (trajectory and stage_hw):
         _LOGGER.info("Scale-Locked restart_noise=%s is inactive: %s has no completed-latent trajectory "
                      "restart stage", restart_noise, regeneration_mode)
@@ -3283,6 +3649,7 @@ def _run_scale_locked_ksampler(
 
     highres_latent = fix_latent_channels(model, latent_image)
     lowres_latent = make_lowres_latent(highres_latent, target_megapixels)
+    note_planner_latent(lowres_latent)
     if denoise <= 0.0:
         out = clean_latent(highres_latent)
         return ScaleLockedSampleResult(output=out, lowres_planner=clean_latent(lowres_latent), denoised_output=out)
@@ -3326,6 +3693,23 @@ def _run_scale_locked_ksampler(
             except ValueError as exc:
                 bound = "restart sigma" if not auto_refinement else "largest possible adaptive restart sigma"
                 raise ValueError(f"{exc} ({bound} {values[release]:.9g}, checked before sampling)") from exc
+    if ((first_stage_steps or first_stage_source != "trajectory") and trajectory and stage_hw
+            and config.full_lock_sigma is not None):
+        # The first stage's clean source exists only after at least one locked
+        # planner interval; validate the independent first-stage grid before
+        # any model evaluation.
+        values = [float(v) for v in sigmas.detach().cpu().tolist()]
+        release = full_lock_prefix_length(values, config.full_lock_sigma)
+        if release == 0:
+            raise ValueError("first_stage_source and first_stage_steps need a composition lock that covers at "
+                             "least one planner interval (the first stage has no clean source at release index 0)")
+        if first_stage_steps:
+            start = float(first_stage_start_sigma) if first_stage_start_sigma else values[release]
+            try:
+                restart_stage_sigmas(model, start, int(first_stage_steps), dtype=sigmas.dtype)
+            except ValueError as exc:
+                raise ValueError(f"first_stage_steps: {exc} (first-stage start sigma {start:.9g}, checked before "
+                                 f"sampling)") from exc
 
     if progressive:
         latent_format, channels = _latent_format_identity(model)
@@ -3482,6 +3866,11 @@ def _run_scale_locked_ksampler(
             final_sampler_name=final_sampler_name, final_sampler_options=final_sampler_options,
             restart_stage_steps=restart_stage_steps,
             restart_noise=restart_noise,
+            first_stage_source=first_stage_source,
+            first_stage_blend=first_stage_blend,
+            first_stage_steps=first_stage_steps,
+            first_stage_upscale=first_stage_upscale,
+            first_stage_start_sigma=first_stage_start_sigma,
         )
 
     single_stage_start = clock.begin_stage()

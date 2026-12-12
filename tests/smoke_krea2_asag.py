@@ -11,6 +11,7 @@ GPU backends or speed.
 """
 import argparse
 import importlib.util
+import inspect
 import json
 import math
 from pathlib import Path
@@ -1115,9 +1116,11 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     runtime = sys.modules[package_name + ".slrd_runtime"]
     nag = sys.modules[package_name + ".krea2_nag"]
     optional = list(node.INPUT_TYPES()["optional"])
-    # The asag socket is the last input; it occupies no widget slot.
-    assert optional[-1] == "asag", optional
+    # The asag socket occupies no widget slot; widgets added after it are appended, so every earlier
+    # widget keeps its saved position.
     assert optional[optional.index("img2img_step_increment") + 1] == "asag"
+    assert optional[optional.index("asag") + 1:] == ["first_stage_source", "first_stage_blend", "first_stage_steps",
+                                                       "first_stage_upscale", "first_stage_start_sigma"], optional
     widget_defaults = {name: spec[1]["default"] for name, spec in settings_node.INPUT_TYPES()["required"].items()}
     g = torch.Generator().manual_seed(11)
     pos_tensor = torch.randn(1, 3, 32, generator=g)
@@ -1126,9 +1129,9 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     requests = []
     original_report = nodes_module._report_krea2_nag
 
-    def capture(request):
+    def capture(request, context=None):
         requests.append(request)
-        return original_report(request)
+        return original_report(request, context)
 
     nodes_module._report_krea2_nag = capture
     calls = []
@@ -1275,7 +1278,10 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
                                         "concept_decomposition", "concept_competition_basis",
                                         "concept_content_strength", "concept_competition_strength",
                                         "competition_anchor", "concept_competition_anchor",
-                                        "anchored_fast_path"]
+                                        "anchored_fast_path", "resolution_compensation",
+                                        "resolution_reference", "resolution_reference_tokens",
+                                        "resolution_diagnostics", "resolution_diagnostics_path",
+                                        "correction_budget", "fusion_policy"]
     operator_kwargs = dict(preset="advanced", reference_mode="zero_conditioning", content_strength=0.0,
                            competition_strength=1.0, strength=1.0, stage_scope="all", sigma_end=0.0,
                            execution="partitioned")
@@ -1491,9 +1497,12 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
     import comfy_extras.nodes_sparse_attention as sparse_nodes
 
     def sparse(source, min_tokens):
-        return sparse_nodes.apply_block_sparse_attention(
+        apply_sparse = sparse_nodes.apply_block_sparse_attention
+        kwargs = {"spark_attn": False} if "spark_attn" in inspect.signature(apply_sparse).parameters else {}
+        return apply_sparse(
             source, tau=1.3, topk_ratio=0.0, vsa=False, start_percent=0.2, end_percent=1.0,
-            min_tokens=min_tokens, dense_blocks=set(), sink_conditioning="off", extra_tokens=0, verbose=False)
+            min_tokens=min_tokens, dense_blocks=set(), sink_conditioning="off", extra_tokens=0,
+            verbose=False, **kwargs)
 
     direct = build(preset="direct_semantic", sigma_end=0.0)
     legacy_settings = nag.NAGSettings(scale=2.0, tau=3.0, alpha=0.25)
@@ -1597,6 +1606,37 @@ def node_checks(torch, comfy, base, model, package, package_name, spectrum):
         assert reports[0]["forecast"] > 0, reports
         assert "ASAG" in reports[0]["nag"]["configuration"]
         summary["spectrum_constant"] = [{k: r[k] for k in ("actual", "forecast", "stage")} for r in reports]
+        # A ramp of an operator that acts in no block (here the gain ramp with gain 1) is dormant: the
+        # operator stays constant, so forecasts, regimes and output equal the run without the ramp.
+        from dataclasses import replace as _replace
+        plain = build(stage_scope="all", sigma_end=0.0)
+        assert plain.asag.text_attention_gain == 1.0
+        dormant = _replace(plain, asag=_replace(plain.asag, gain_ramp=(1.0, 0.0)))
+        assert dormant.asag.ramped and not dormant.constant_operator
+        dormant_reports = []
+        token = spectrum.reports.set(dormant_reports)
+        try:
+            dormant_result, dormant_request, _ = sample(selected, count=False, asag=dormant, steps=12,
+                                                        stage_megapixels="0.02")
+        finally:
+            spectrum.reports.reset(token)
+        assert [{k: r[k] for k in ("actual", "forecast", "stage")} for r in dormant_reports] \
+            == summary["spectrum_constant"], dormant_reports
+        assert all(o.settings.constant_operator and not o.asag.ramped for o in dormant_request.owners)
+        assert torch.equal(dormant_result[0]["samples"], result[0]["samples"])
+        summary["spectrum_dormant_ramp_parity"] = True
+        # An active ramp changes the operator with sigma: no forecast crosses it.
+        active = _replace(plain, stage_scope="planner_only",
+                          asag=_replace(plain.asag, global_ramp=(1.0, 0.5), ramp_domain="window"))
+        reports = []
+        token = spectrum.reports.set(reports)
+        try:
+            sample(selected, count=False, asag=active, steps=12, stage_megapixels="0.02")
+        finally:
+            spectrum.reports.reset(token)
+        assert reports[0]["fallback"] is None and reports[0]["nag"]["qualified"], reports[0]
+        assert reports[0]["nag"]["nag_forecast"] == 0, reports[0]["nag"]
+        summary["spectrum_active_ramp"] = {k: reports[0]["nag"][k] for k in ("nag_actual", "nag_forecast")}
         # A sigma-varying schedule changes the operator at every evaluation: no forecast crosses it.
         reports = []
         token = spectrum.reports.set(reports)

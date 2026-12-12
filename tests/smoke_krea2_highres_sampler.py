@@ -124,7 +124,7 @@ def main():
     nodes_module = sys.modules[package_name + ".nodes"]
     requests = []
     original = nodes_module._report_krea2_nag
-    nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+    nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
     try:
         _, nag_counts = run(sampler_name="sa_solver_pece", highres_sampler_name="sa_solver", nag_enabled=True, **ladder)
     finally:
@@ -145,7 +145,7 @@ def main():
     boundary = 0.5 * (snr_first + float(raw[0]))
     one_step = dict(steps=1, composition_lock_sigma=boundary, nag_enabled=True, nag_stage_scope="refinement_only")
     requests.clear()
-    nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+    nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
     try:
         # Euler planner -> SA-Solver refinement: released, guided.
         _, boundary_counts = run(sampler_name="euler", highres_sampler_name="sa_solver", **one_step)
@@ -205,7 +205,7 @@ def main():
         for planner, highres, switches in cases:
             reports, requests = [], []
             token = spectrum.reports.set(reports)
-            nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+            nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
             try:
                 # Uncounted: a forward hook on the transformer fails Spectrum's
                 # native model contract check.
@@ -254,7 +254,7 @@ def main():
         for planner, highres in (("euler", "sa_solver"), ("sa_solver", "sa_solver_pece")):
             reports, requests = [], []
             token = spectrum.reports.set(reports)
-            nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+            nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
             try:
                 run(selected, count=False, steps=12, composition_lock_sigma=0.9, stage_megapixels="0.02",
                     sampler_name=planner, highres_sampler_name=highres, nag_enabled=True,
@@ -512,7 +512,7 @@ def main():
         for label, (highres, final) in arms.items():
             reports, requests = [], []
             token = spectrum.reports.set(reports)
-            nodes_module._report_krea2_nag = lambda request: (requests.append(request), original(request))[1]
+            nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original(request, context))[1]
             try:
                 run(selected, count=False, steps=12, composition_lock_sigma=0.9, stage_megapixels="0.02",
                     sampler_name="sa_solver_pece", highres_sampler_name=highres, final_sampler_name=final,
@@ -672,7 +672,7 @@ def main():
     runtime._profiling_device = lambda: (hooks.__setitem__("device", hooks["device"] + 1), fake_cuda)[1]
     runtime._cuda_synchronize = lambda device: (hooks.__setitem__("sync", hooks["sync"] + 1), None)[1]
     runtime._cuda_reset_peak = lambda device: (hooks.__setitem__("reset", hooks["reset"] + 1), None)[1]
-    runtime._cuda_peak_gib = lambda device: (hooks.__setitem__("peak", hooks["peak"] + 1), 1.25)[1]
+    runtime._cuda_peak_gib = lambda device: (hooks.__setitem__("peak", hooks["peak"] + 1), (1.25, 2.5))[1]
     try:
         default_lines = logged(lambda: arm("sa_solver_pece", "sa_solver", **ladder))
         default_hooks = dict(hooks)
@@ -686,7 +686,7 @@ def main():
     assert len(timing) == len(profiled) == 3, (timing, profiled)  # planner, intermediate, final
     assert all("clock=host" in line and "sampling_call_seconds=" in line and "stage_seconds=" in line
                for line in timing), timing
-    assert all("clock=cuda_synchronized peak_allocated_gib=1.25" in line for line in profiled), profiled
+    assert all("clock=cuda_synchronized peak_allocated_gib=1.25 peak_reserved_gib=2.50" in line for line in profiled), profiled
     # One device lookup per run; each stage resets/reads the peak once and
     # synchronizes at stage start, call start, call end and stage end
     # (the planner's stage and call start coincide).
@@ -738,8 +738,16 @@ def main():
             assert "below the model's minimum sigma" in str(exc)
         else:
             raise AssertionError("knot below sigma_min accepted")
-    # One interval has no positive interior knot to check.
-    assert original_restart_sigmas(model, sigma_min * 0.5, 1).tolist()[-1] == 0.0
+    # One interval: its start is the only evaluated knot and is checked too
+    # (an explicit first-stage start sigma need not lie on a valid schedule).
+    assert original_restart_sigmas(model, sigma_min, 1).tolist() == [
+        float(torch.tensor(sigma_min, dtype=torch.float32)), 0.0]
+    try:
+        original_restart_sigmas(model, sigma_min * 0.5, 1)
+    except ValueError as exc:
+        assert "below the model's minimum sigma" in str(exc), exc
+    else:
+        raise AssertionError("one-interval grid below sigma_min accepted")
 
     # 11d. Independent grids with stochastic increments enabled.
     noise_requests = []

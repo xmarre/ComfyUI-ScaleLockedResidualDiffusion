@@ -20,7 +20,11 @@ Arithmetic is FP32 in bounded token chunks.
 from __future__ import annotations
 
 import contextlib
+from functools import lru_cache
+import importlib
 import inspect
+import logging
+import os
 import math
 import struct
 from dataclasses import dataclass
@@ -1130,6 +1134,7 @@ def text_mass_difference(lse_text: torch.Tensor, lse_ref: torch.Tensor, lse_imag
 # Per-token correction operators
 # ---------------------------------------------------------------------------
 NORMALIZATIONS = ("legacy_nag", "correction_l1", "correction_l2", "none")
+FUSION_POLICIES = ("inherit", "auto", "eager", "bound", "full")
 
 
 @dataclass(frozen=True)
@@ -1165,10 +1170,17 @@ class CorrectionSpec:
     parallel: float = 1.0
     expansive: float = 1.0
     contractive: float = 1.0
+    fusion_policy: str = "inherit"
 
     def __post_init__(self):
         if self.normalization not in NORMALIZATIONS:
             raise ValueError(f"normalization must be one of {', '.join(NORMALIZATIONS)}")
+        if self.fusion_policy not in FUSION_POLICIES:
+            raise ValueError(f"fusion_policy must be one of {', '.join(FUSION_POLICIES)}")
+
+    @property
+    def effective_fusion(self) -> str:
+        return resolve_fusion_policy(self.fusion_policy)
 
     @property
     def one_sided(self) -> bool:
@@ -1214,7 +1226,8 @@ DIAG_FIELDS = (
     "content_competition", # sum <content, competition>
     # Pooled correction population (blocks where a contrastive correction is injected).
     "correction_tokens", "correction_elements",
-    "correction_sq",       # sum (bounded pooled FP32 correction)^2 = sum (out - B)^2 before the cast
+    "correction_sq",       # sum (out - B)^2 before the cast: realized displacement, including the
+                           # FP32 rounding of the addition B + correction (see bounded_sq)
     "clipped",             # tokens whose bound factor < 1
     "factor_sum",          # sum of bound factors
     "parallel_sq",         # sum (parallel part of the pre-bound pooled correction)^2
@@ -1271,6 +1284,40 @@ DIAG_FIELDS = (
         "image_coefficient_min", "image_coefficient_max",
         "reference_coefficient_min", "reference_coefficient_max",
     )
+)
+DIAG_FIELDS = DIAG_FIELDS + (
+    # Pooled correction before projection and after projection (before the
+    # bound), on the correction population (appended).
+    "pre_projection_sq", "pre_bound_sq",
+    # Bounded correction attributed to the global and concept references by
+    # the realized per-token linear map of the projection and bound
+    # (correction_l1/l2 and none only; appended). In exact arithmetic the two
+    # attributed parts sum to the bounded correction; delivered_residual_sq
+    # holds sum (part_global + part_concept - bounded)^2 as evaluated in FP32.
+    "delivered_elements", "delivered_global_sq", "delivered_concept_sq", "delivered_dot",
+    "delivered_residual_sq",
+    # Bounded correction, on the correction population (appended): the FP32
+    # tensor the production arithmetic adds to B (bound factor x projected
+    # correction for correction_l1/l2, the projected correction for none,
+    # alpha (factor (B + C) - B) for legacy_nag), before the addition. For
+    # correction_l1/l2 and none, bounded_sq <= pre_bound_sq holds exactly
+    # (factor <= 1, monotone rounding). displacement_residual_sq is
+    # sum ((out - B) - bounded)^2: the rounding of the addition and the
+    # subtraction, zero in exact arithmetic.
+    "bounded_sq", "displacement_residual_sq",
+)
+DIAG_FIELDS = DIAG_FIELDS + (
+    # correction_budget=independent population (appended): rows whose global and concept contrasts
+    # were each projected and bounded relative to B and then added (apply_independent). These rows
+    # are not in the pooled correction population above; their delivered global/concept parts are
+    # the separately bounded corrections themselves (exact attribution, delivered_* fields).
+    "independent_tokens", "independent_elements",
+    "independent_correction_sq",           # sum (out - B)^2 before the cast
+    "independent_bounded_sq",              # sum (bounded_global + bounded_concept)^2
+    "independent_displacement_residual_sq",  # sum ((out - B) - (bounded_global + bounded_concept))^2
+) + tuple(
+    f"independent_{kind}_{name}" for kind in ("global", "concept") for name in (
+        "pre_projection_sq", "pre_bound_sq", "bounded_sq", "factor_sum", "clipped")
 )
 DIAG = {name: i for i, name in enumerate(DIAG_FIELDS)}
 _DIAG_MIN = tuple(DIAG[p + f] for p in ("global_ref_", "concept_ref_")
@@ -1383,6 +1430,69 @@ def sq_sum(x: torch.Tensor) -> torch.Tensor:
     return torch.linalg.vector_norm(x, dim=-1).double().square().sum()
 
 
+# Startup default for legacy callers and workflows without an explicit policy.
+FUSION = os.environ.get("SLRD_ASAG_FUSION", "off").lower()
+
+
+def resolve_fusion_policy(policy: str) -> str:
+    """Resolve an immutable request; backend/operand guards still decide dispatch."""
+    if policy == "inherit":
+        return FUSION if FUSION in ("bound", "full") else "off"
+    if policy in ("auto", "full"):
+        return "full"
+    if policy == "bound":
+        return "bound"
+    if policy == "eager":
+        return "off"
+    raise ValueError(f"fusion_policy must be one of {', '.join(FUSION_POLICIES)}")
+
+
+@lru_cache(maxsize=1)
+def _load_fusion():
+    try:
+        mod = importlib.import_module(f"{__package__}.krea2_asag_triton" if __package__ else "krea2_asag_triton")
+        if mod.supported():
+            return mod
+    except (ImportError, OSError) as exc:
+        logging.warning("ASAG fusion unavailable: %s", exc)
+    return None
+
+
+@lru_cache(maxsize=32)
+def _fusion_backend_rejection(reason):
+    logging.info("ASAG fusion backend unavailable: %s", reason)
+
+
+def fusion_backend(x, spec):
+    if spec.effective_fusion not in ("bound", "full"):
+        return None
+    if x.device.type != "cuda" or torch.version.hip:
+        reason = "requires NVIDIA CUDA"
+    elif torch.is_grad_enabled():
+        reason = "gradient recording enabled"
+    elif torch.are_deterministic_algorithms_enabled():
+        reason = "deterministic algorithms enabled"
+    elif spec.normalization not in ("correction_l1", "correction_l2"):
+        reason = "unsupported normalization"
+    elif not 0.01 <= spec.limit <= 10.0:
+        reason = "correction limit outside supported range"
+    elif torch.compiler.is_compiling():
+        reason = "torch compiler active"
+    else:
+        with torch.cuda.device(x.device):
+            if torch.cuda.is_current_stream_capturing():
+                reason = "CUDA graph capture active"
+            elif torch.cuda.get_device_capability(x.device)[0] < 8:
+                reason = "requires SM80 or newer"
+            else:
+                backend = _load_fusion()
+                if backend is not None:
+                    return backend
+                reason = "Triton backend import or version qualification failed"
+    _fusion_backend_rejection(reason)
+    return None
+
+
 def _norm(x: torch.Tensor, order: int) -> torch.Tensor:
     return torch.linalg.vector_norm(x, ord=order, dim=-1, keepdim=True)
 
@@ -1453,17 +1563,42 @@ def _parallel_coefficient(correction: torch.Tensor, base: torch.Tensor) -> torch
     return torch.where(live, dot / torch.where(live, energy, torch.ones_like(energy)), torch.zeros_like(dot))
 
 
+def attribution_supported(spec: CorrectionSpec) -> bool:
+    """Whether the delivered correction is a per-token linear map of the pre-projection correction."""
+    return spec.normalization != "legacy_nag"
+
+
 def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: CorrectionSpec,
-                     diag: Optional[torch.Tensor] = None) -> torch.Tensor:
+                     diag: Optional[torch.Tensor] = None,
+                     components: Optional[tuple] = None) -> torch.Tensor:
     """Inject ``correction`` into ``base`` (both FP32 (..., tokens, features)).
 
     ``correction`` may be modified in place. Returns the FP32 result. Exact
     identities: a zero correction returns ``base`` exactly for every
     normalization; ``legacy_nag`` with ``alpha = 0`` returns ``base``; the
     neutral projection leaves ``correction`` unchanged.
+
+    ``components`` (diagnostics only, with ``diag``): ``(global, concept)``
+    pre-projection parts that sum to ``correction``. For correction_l1/l2
+    and none the bounded correction is ``L_t(correction)``, where ``L_t``
+    is the per-token linear map fixed by the realized projection sign and
+    bound factor (the factor is held fixed: the attribution decomposes the
+    realized map, not the bound's dependence on the correction). ``L_t`` of
+    each part is accumulated; in exact arithmetic they sum to the bounded
+    correction, and the FP32 residual of that sum is accumulated as
+    ``delivered_residual_sq``. Neither is the realized displacement
+    ``out - base``, which also contains the rounding of the addition
+    (``correction_sq``; its difference from the bounded correction is
+    ``displacement_residual_sq``). The output is unchanged.
     """
+    attribute = components is not None and diag is not None and attribution_supported(spec)
+    expansive_sign = None
+    if diag is not None:
+        diag[DIAG["pre_projection_sq"]] += sq_sum(correction)
     if spec.project and (not spec.projection_identity or diag is not None):
         coef = _parallel_coefficient(correction, base)
+        if attribute and spec.one_sided:
+            expansive_sign = coef > 0
         if diag is not None:
             parallel = base * coef
             diag[DIAG["parallel_sq"]] += sq_sum(parallel)
@@ -1491,6 +1626,8 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
                 correction.addcmul_(base, coef.mul_(scale.sub_(o)))
                 del scale
         del coef
+    if diag is not None:
+        diag[DIAG["pre_bound_sq"]] += sq_sum(correction)
 
     norm = spec.normalization
     if norm == "legacy_nag":
@@ -1499,25 +1636,101 @@ def apply_correction(base: torch.Tensor, correction: torch.Tensor, spec: Correct
         guided_n = _norm(guided, 1).clamp_min_(torch.finfo(torch.float32).eps)
         factor = base_n.mul_(spec.tau).div_(guided_n).clamp_max_(1.0)
         del guided_n
-        result = guided.mul_(factor).sub_(base).mul_(spec.alpha).add_(base)
+        bounded = guided.mul_(factor).sub_(base).mul_(spec.alpha)
     elif norm == "none":
         factor = None
-        result = correction.add_(base)
+        bounded = correction
     else:
         order = 1 if norm == "correction_l1" else 2
+        if spec.effective_fusion in ("bound", "full") and diag is None:
+            backend = fusion_backend(base, spec)
+            if backend is not None:
+                result = backend.try_bound(base, correction, order, spec.limit)
+                if result is not None:
+                    return result
         factor = _bound_factor(base, correction, order, spec.limit)
-        result = correction.mul_(factor).add_(base)
+        bounded = correction.mul_(factor)
+    # The addition is performed in place below (same operations as without
+    # diagnostics); the bounded tensor is copied only for diagnostics.
+    measured = bounded.clone() if diag is not None else None
+    result = bounded.add_(base)
     if diag is not None:
         tokens = base.numel() // max(1, base.shape[-1])
         diag[DIAG["correction_tokens"]] += tokens
         diag[DIAG["correction_elements"]] += base.numel()
-        diag[DIAG["correction_sq"]] += sq_sum(result - base)
+        displacement = result - base
+        diag[DIAG["correction_sq"]] += sq_sum(displacement)
+        diag[DIAG["bounded_sq"]] += sq_sum(measured)
+        diag[DIAG["displacement_residual_sq"]] += sq_sum(displacement.sub_(measured))
+        del displacement
         if factor is None:
             diag[DIAG["factor_sum"]] += tokens
         else:
             diag[DIAG["factor_sum"]] += factor.double().sum()
             diag[DIAG["clipped"]] += (factor < 1.0).sum()
+        if attribute:
+            parts = [_delivered_part(base, part, spec, expansive_sign, factor) for part in components]
+            diag[DIAG["delivered_elements"]] += base.numel()
+            diag[DIAG["delivered_global_sq"]] += sq_sum(parts[0])
+            diag[DIAG["delivered_concept_sq"]] += sq_sum(parts[1])
+            diag[DIAG["delivered_dot"]] += (parts[0] * parts[1]).sum(-1).double().sum()
+            diag[DIAG["delivered_residual_sq"]] += sq_sum(parts[0].add_(parts[1]).sub_(measured))
+            del parts
+        del measured
     return result
+
+
+def apply_independent(base: torch.Tensor, global_c: torch.Tensor, concept_c: torch.Tensor, spec: CorrectionSpec,
+                      diag: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """``B + bound(C_global) + bound(C_concept)``, each projected and bounded relative to ``B`` on its own.
+
+    The result is computed as ``(apply(B, C_g) - B) + apply(B, C_c)`` with or without ``diag``.
+    With ``diag`` the rows join the ``independent_*`` population (one token population; per-term
+    projection and bound statistics) and the delivered attribution (the two bounded corrections as
+    realized: ``apply(B, C) - B``); the pooled correction population is not touched.
+    """
+    if diag is None:
+        return apply_correction(base, global_c, spec).sub_(base).add_(apply_correction(base, concept_c, spec))
+    applied = []
+    for kind, correction in (("global", global_c), ("concept", concept_c)):
+        part = new_diagnostics(base.device)
+        applied.append(apply_correction(base, correction, spec, part))
+        for name in ("pre_projection_sq", "pre_bound_sq", "bounded_sq", "factor_sum", "clipped"):
+            diag[DIAG[f"independent_{kind}_{name}"]] += part[DIAG[name]]
+    delivered_g = applied[0].sub_(base)
+    delivered_c = applied[1] - base
+    # The same operations as without diagnostics: (apply_g - B) + apply_c.
+    result = delivered_g.clone().add_(applied[1])
+    tokens = base.numel() // max(1, base.shape[-1])
+    joint = delivered_g + delivered_c
+    displacement = result - base
+    diag[DIAG["independent_tokens"]] += tokens
+    diag[DIAG["independent_elements"]] += base.numel()
+    diag[DIAG["independent_correction_sq"]] += sq_sum(displacement)
+    diag[DIAG["independent_bounded_sq"]] += sq_sum(joint)
+    diag[DIAG["independent_displacement_residual_sq"]] += sq_sum(displacement.sub_(joint))
+    diag[DIAG["delivered_elements"]] += base.numel()
+    diag[DIAG["delivered_global_sq"]] += sq_sum(delivered_g)
+    diag[DIAG["delivered_concept_sq"]] += sq_sum(delivered_c)
+    diag[DIAG["delivered_dot"]] += (delivered_g * delivered_c).sum(-1).double().sum()
+    diag[DIAG["delivered_residual_sq"]] += sq_sum(joint.sub_(result - base))
+    return result
+
+
+def _delivered_part(base, part, spec, positive, factor):
+    """``L_t(part)``: the realized projection and bound of one token applied to one part (linear)."""
+    out = part.clone()
+    if spec.project and not spec.projection_identity:
+        k = _parallel_coefficient(part, base)
+        o = spec.orthogonal
+        if not spec.one_sided:
+            scale = spec.parallel * spec.expansive - o
+        else:
+            scale = torch.where(positive, spec.parallel * spec.expansive, spec.parallel * spec.contractive) - o
+        out.mul_(o).addcmul_(base, k * scale)
+    if factor is not None:
+        out.mul_(factor)
+    return out
 
 
 def decomposed_contrast(image: torch.Tensor, text: torch.Tensor, mass: torch.Tensor,
@@ -1653,3 +1866,304 @@ def _continuous_contrast(image, text, mass, ref_text, ref_mass, content, competi
 
 def token_step(per_token_elements: int, chunk_elements: int = CHUNK_ELEMENTS) -> int:
     return max(1, chunk_elements // max(1, per_token_elements))
+
+
+# ---------------------------------------------------------------------------
+# Resolution diagnostics: per-(block, head) image-query partition statistics
+# ---------------------------------------------------------------------------
+# Sums over (batch row, image token) samples of one evaluation. LSEs are in
+# natural-log logit units; "lme" is the log-mean-exp L - log(N) of a
+# partition, so L = log(N) + lme separates the cardinality term from the
+# score distribution. logit = L_T - L_I is the native log-odds of text
+# attention; logit_eff adds the applied text-key offset. Probabilities,
+# log-odds and LSEs are accumulated separately (their means are not
+# interchangeable).
+RES_FIELDS = (
+    "count",
+    "lse_image", "lse_image_sq", "lse_text", "lse_text_sq",
+    "logit", "logit_sq", "logit_eff",
+    "mass", "mass_sq", "mass_eff",
+)
+RES = {name: i for i, name in enumerate(RES_FIELDS)}
+# Per text-reference stream (zero where that reference is not evaluated: a
+# reference partition exists only where its correction coefficient is > 0).
+REF_FIELDS = (
+    "count", "lse_ref", "lse_ref_sq", "logit_ref", "mass_ref", "mass_ref_eff", "diff_eff", "diff_eff_sq",
+)
+REF = {name: i for i, name in enumerate(REF_FIELDS)}
+# Histogram of the native per-(token, head) log-odds, per block; values
+# outside [lo, hi) go to the edge bins.
+RES_HIST_RANGE = (-24.0, 8.0)
+RES_HIST_BINS = 64
+# Spatial summary: a RES_GRID x RES_GRID grid of normalized query positions,
+# per block, averaged over heads: count, logit, lse_text, lse_image.
+RES_GRID = 4
+RES_SPATIAL_FIELDS = ("count", "logit", "lse_text", "lse_image")
+# Route of each measured block, against the same evaluation with resolution
+# diagnostics off: "operator" runs the same partitioned path it would run
+# anyway; "measurement_only" has no operator and would run its native route
+# (its output is the exact partition recombination of native attention, not
+# the native kernel's); "rerouted_operator" has an operator that the
+# unmeasured evaluation would execute through its backend (execution=auto
+# without another partition consumer).
+RES_ROUTES = ("operator", "measurement_only", "rerouted_operator")
+# 4: correction records carry the independent-budget population (wider DIAG_FIELDS vector).
+RESOLUTION_RECORD_VERSION = 4
+
+
+def resolution_bins(img_ids: torch.Tensor, grid: int = RES_GRID):
+    """(bins, grid_hw) on the ids' device, without host synchronization.
+
+    ``img_ids`` is Krea 2's (batch, tokens, 3) position tensor of the
+    generated image (axis 1 row, axis 2 column). Every batch row has the same
+    grid, so row 0 defines it. ``bins`` holds each token's flat spatial bin.
+    """
+    rows, cols = img_ids[0, :, 1], img_ids[0, :, 2]
+    height = rows.amax() + 1
+    width = cols.amax() + 1
+    r = torch.div(rows * grid, height, rounding_mode="floor").clamp_(0, grid - 1)
+    c = torch.div(cols * grid, width, rounding_mode="floor").clamp_(0, grid - 1)
+    return (r * grid + c).long(), torch.stack((height, width)).double()
+
+
+def _histogram(values: torch.Tensor) -> torch.Tensor:
+    """Counts of ``values`` (FP32) in the RES_HIST bins, edge bins clamped; FP64, no host sync.
+
+    ``torch.histc`` with explicit bounds bins in shared memory without a host
+    read; under strict deterministic algorithms (no ``warn_only``) the
+    deterministic ``scatter_add_`` path is used instead.
+    """
+    lo, hi = RES_HIST_RANGE
+    flat = values.reshape(-1).clamp(lo, hi)
+    if torch.are_deterministic_algorithms_enabled() and not torch.is_deterministic_algorithms_warn_only_enabled():
+        width = (hi - lo) / RES_HIST_BINS
+        index = flat.sub(lo).div_(width).floor_().clamp_(0, RES_HIST_BINS - 1).long()
+        return torch.zeros(RES_HIST_BINS, dtype=torch.float64, device=values.device).scatter_add_(
+            0, index, torch.ones_like(index, dtype=torch.float64))
+    # FP32 counts are exact below 2**24 per call (one chunk of one block).
+    return torch.histc(flat, bins=RES_HIST_BINS, min=lo, max=hi).double()
+
+
+class ResolutionRecord:
+    """On-device statistics of one evaluation; transferred to the host in one copy.
+
+    ``stats`` (blocks, heads, RES_FIELDS): image-query partition statistics.
+    ``refs`` (blocks, heads, references, REF_FIELDS): per text-reference stream.
+    ``correction`` (blocks, DIAG_FIELDS): the injected correction of each
+    block, measured where it is formed (baseline, pre-projection,
+    pre-bound and bounded correction squares, bound activations).
+    ``hist`` (blocks, bins): native log-odds histogram. ``spatial``
+    (blocks, grid cells, RES_SPATIAL_FIELDS): head-summed statistics by
+    normalized query position.
+    """
+
+    def __init__(self, meta: dict, blocks: int, heads: int, device, bins=None, grid_hw=None, references=()):
+        self.meta = dict(meta)
+        self.references = tuple(references)
+        self.meta["references"] = list(self.references)
+        self.stats = torch.zeros((blocks, heads, len(RES_FIELDS)), dtype=torch.float64, device=device)
+        self.refs = torch.zeros((blocks, heads, len(self.references), len(REF_FIELDS)), dtype=torch.float64,
+                                device=device)
+        self.correction = torch.zeros((blocks, len(DIAG_FIELDS)), dtype=torch.float64, device=device)
+        self.hist = torch.zeros((blocks, RES_HIST_BINS), dtype=torch.float64, device=device)
+        self.spatial = torch.zeros((blocks, RES_GRID * RES_GRID, len(RES_SPATIAL_FIELDS)), dtype=torch.float64,
+                                   device=device)
+        self.bins = bins
+        self.grid_hw = grid_hw
+        self.routes = {}        # block -> RES_ROUTES entry
+        self.coefficients = {}  # (block, reference) -> correction strength x schedule x operator weight
+
+    def note_route(self, block: int, route: str) -> None:
+        if route not in RES_ROUTES:
+            raise ValueError(f"unknown resolution-record route {route!r}")
+        previous = self.routes.setdefault(block, route)
+        if previous != route:
+            raise RuntimeError(f"block {block} was measured on two routes in one evaluation")
+
+    def note_coefficient(self, block: int, reference: str, value: float) -> None:
+        self.coefficients[(block, reference)] = float(value)
+
+    def accumulate(self, block: int, lse_text, lse_image, log_offset: float, token_slice, lse_refs=None) -> None:
+        """Add one chunk: (B, H, c) LSEs of image queries ``token_slice`` of ``block``.
+
+        ``lse_refs``: {reference kind: (B, H, c) LSE} of the evaluated text references.
+        """
+        st = self.stats[block]
+        lt, li = lse_text.float(), lse_image.float()
+        logit = lt - li
+        mass = torch.sigmoid(logit)
+        eff = logit + log_offset if log_offset else logit
+        mass_eff = torch.sigmoid(eff) if log_offset else mass
+
+        def put(target, index, value):
+            # FP64 accumulation (per-chunk temporaries; the chunk bounds their size).
+            target[:, index] += value.sum(dim=(0, 2), dtype=torch.float64)
+
+        st[:, RES["count"]] += lt.shape[0] * lt.shape[2]
+        for name, value in (("lse_image", li), ("lse_image_sq", li.square()), ("lse_text", lt),
+                            ("lse_text_sq", lt.square()), ("logit", logit), ("logit_sq", logit.square()),
+                            ("logit_eff", eff), ("mass", mass), ("mass_sq", mass.square()),
+                            ("mass_eff", mass_eff)):
+            put(st, RES[name], value)
+        for kind, lse_ref in (lse_refs or {}).items():
+            if kind not in self.references:
+                raise RuntimeError(f"resolution record has no reference stream {kind!r}")
+            rf = self.refs[block, :, self.references.index(kind)]
+            lr = lse_ref.float()
+            logit_ref = lr - li
+            rf[:, REF["count"]] += lr.shape[0] * lr.shape[2]
+            diff = text_mass_difference(lt, lr, li, log_offset)
+            for name, value in (("lse_ref", lr), ("lse_ref_sq", lr.square()), ("logit_ref", logit_ref),
+                                ("mass_ref", torch.sigmoid(logit_ref)),
+                                ("mass_ref_eff", torch.sigmoid(logit_ref + log_offset) if log_offset
+                                 else torch.sigmoid(logit_ref)),
+                                ("diff_eff", diff), ("diff_eff_sq", diff.square())):
+                put(rf, REF[name], value)
+            del lr, logit_ref, diff
+        self.hist[block] += _histogram(logit)
+        if self.bins is not None:
+            # Head- and batch-summed per-token values, reduced into the grid
+            # cells by a one-hot product (no atomics).
+            bins = self.bins[token_slice]
+            cells = (bins.unsqueeze(-1) == torch.arange(RES_GRID * RES_GRID, device=bins.device)).to(torch.float64)
+            per_token = torch.stack((
+                torch.full((lt.shape[2],), float(lt.shape[0] * lt.shape[1]), dtype=torch.float64, device=lt.device),
+                logit.sum(dim=(0, 1), dtype=torch.float64), lt.sum(dim=(0, 1), dtype=torch.float64),
+                li.sum(dim=(0, 1), dtype=torch.float64)), dim=-1)
+            self.spatial[block] += cells.transpose(0, 1) @ per_token
+            del cells, per_token
+
+    def correction_slot(self, block: int) -> torch.Tensor:
+        """The DIAG_FIELDS accumulator of ``block`` (a view; pass to ``apply_correction``)."""
+        return self.correction[block]
+
+    def to_host(self) -> dict:
+        """Host copy of the record: every tensor in one device-to-host transfer."""
+        parts = [self.stats, self.refs, self.correction, self.hist, self.spatial]
+        if self.grid_hw is not None:
+            parts.append(self.grid_hw.to(torch.float64))
+        flat = torch.cat([t.reshape(-1) for t in parts]).cpu()
+        host, offset = [], 0
+        for t in parts:
+            host.append(flat[offset:offset + t.numel()].reshape(t.shape))
+            offset += t.numel()
+        meta = dict(self.meta)
+        if self.grid_hw is not None:
+            meta["grid_hw"] = tuple(int(v) for v in host[5].tolist())
+        blocks = sorted(self.routes)
+        meta["block_routes"] = {int(b): self.routes[b] for b in blocks}
+        meta["measurement_only_blocks"] = [int(b) for b in blocks if self.routes[b] == "measurement_only"]
+        # Blocks whose execution differs from the unmeasured evaluation: output parity needs none.
+        meta["rerouted_blocks"] = [int(b) for b in blocks if self.routes[b] != "operator"]
+        meta["coefficients"] = {f"{kind}:{block}": value for (block, kind), value in sorted(self.coefficients.items())}
+        return {"version": RESOLUTION_RECORD_VERSION, "meta": meta, "fields": RES_FIELDS, "stats": host[0],
+                "ref_fields": REF_FIELDS, "refs": host[1], "correction_fields": DIAG_FIELDS,
+                "correction": host[2], "hist": host[3], "hist_range": RES_HIST_RANGE,
+                "spatial_fields": RES_SPATIAL_FIELDS, "spatial": host[4], "grid": RES_GRID,
+                "blocks_measured": blocks}
+
+
+def summarize_resolution(host: dict) -> dict:
+    """Scalar summary of one transferred record (means over their own populations)."""
+    st = host["stats"]
+    count = st[..., RES["count"]].clamp_min(1.0)
+    meta = host["meta"]
+    n_img, n_txt = meta["image_tokens"], meta["text_tokens"]
+
+    def mean(name):
+        return (st[..., RES[name]].sum() / st[..., RES["count"]].sum().clamp_min(1.0)).item()
+
+    measured = st[..., RES["count"]].sum(-1) > 0
+    per_block = (st[..., RES["logit"]].sum(-1) / count.sum(-1))[measured]
+    lse_image, lse_text = mean("lse_image"), mean("lse_text")
+    out = {
+        "lse_image": lse_image, "lme_image": lse_image - math.log(n_img),
+        "lse_text": lse_text, "lme_text": lse_text - math.log(n_txt),
+        "logit": mean("logit"), "logit_eff": mean("logit_eff"),
+        "mass": mean("mass"), "mass_eff": mean("mass_eff"),
+        "logit_block_min": per_block.min().item() if per_block.numel() else float("nan"),
+        "logit_block_max": per_block.max().item() if per_block.numel() else float("nan"),
+        "measurement_only_blocks": len(meta.get("measurement_only_blocks", ())),
+        "rerouted_blocks": len(meta.get("rerouted_blocks", ())),
+    }
+    head_means = (st[..., RES["logit"]] / count)[measured]
+    out["logit_head_std"] = head_means.std().item() if head_means.numel() > 1 else 0.0
+    references = {}
+    refs = host["refs"]
+    tokens = dict(meta.get("reference_streams") or ())
+    for index, kind in enumerate(meta.get("references") or ()):
+        rf = refs[..., index, :]
+        population = rf[..., REF["count"]].sum()
+        if population <= 0:
+            continue
+
+        def rmean(name):
+            return (rf[..., REF[name]].sum() / population).item()
+
+        n_ref = tokens.get(kind) or 0
+        lse_ref = rmean("lse_ref")
+        diff = rmean("diff_eff")
+        entry = {"lse_ref": lse_ref, "lme_ref": lse_ref - math.log(n_ref) if n_ref else float("nan"),
+                 "logit_ref": rmean("logit_ref"), "mass_ref": rmean("mass_ref"),
+                 "mass_ref_eff": rmean("mass_ref_eff"), "diff_eff": diff,
+                 "diff_eff_rms": math.sqrt(max(0.0, rmean("diff_eff_sq")))}
+        # Competition-only positive-anchored references, before projection and bound:
+        # B + correction = I + [p' + c (p' - q')] (T - I). Per block over its (token, head)
+        # samples, then averaged over the blocks where the reference contributes.
+        coefficients = [(int(key.split(":")[1]), value) for key, value in (meta.get("coefficients") or {}).items()
+                        if key.split(":")[0] == kind]
+        terms, mixtures = [], []
+        for block, value in coefficients:
+            cnt = rf[block, :, REF["count"]].sum()
+            if cnt > 0:
+                term = value * (rf[block, :, REF["diff_eff"]].sum() / cnt).item()
+                # The reference partition covers the same (token, head) samples as the block's own.
+                mass_eff = (st[block, :, RES["mass_eff"]].sum() / st[block, :, RES["count"]].sum()).item()
+                terms.append(term)
+                mixtures.append(mass_eff + term)
+        if terms:
+            entry["competition_term_mean"] = sum(terms) / len(terms)
+            entry["mixture_coefficient_mean"] = sum(mixtures) / len(mixtures)
+        references[kind] = entry
+    if references:
+        out["references"] = references
+    c = host["correction"].sum(0)
+    d = DIAG
+    elements = c[d["elements"]].item()
+    corrected = c[d["correction_elements"]].item()
+    if elements > 0:
+        out["base_rms"] = math.sqrt(c[d["base_sq"]].item() / elements)
+    if corrected > 0:
+        out["correction_pre_projection_rms"] = math.sqrt(c[d["pre_projection_sq"]].item() / corrected)
+        out["correction_pre_bound_rms"] = math.sqrt(c[d["pre_bound_sq"]].item() / corrected)
+        out["correction_bounded_rms"] = math.sqrt(c[d["bounded_sq"]].item() / corrected)
+        out["correction_rms"] = math.sqrt(c[d["correction_sq"]].item() / corrected)
+        out["displacement_residual_rms"] = math.sqrt(c[d["displacement_residual_sq"]].item() / corrected)
+        tokens_c = c[d["correction_tokens"]].item()
+        out["bound_active_fraction"] = c[d["clipped"]].item() / tokens_c if tokens_c else float("nan")
+        out["bound_factor_mean"] = c[d["factor_sum"]].item() / tokens_c if tokens_c else float("nan")
+    independent = c[d["independent_elements"]].item()
+    if independent > 0:
+        tokens_i = c[d["independent_tokens"]].item()
+        entry = {"correction_rms": math.sqrt(c[d["independent_correction_sq"]].item() / independent),
+                 "bounded_rms": math.sqrt(c[d["independent_bounded_sq"]].item() / independent),
+                 "displacement_residual_rms":
+                     math.sqrt(c[d["independent_displacement_residual_sq"]].item() / independent)}
+        for kind in ("global", "concept"):
+            entry[kind] = {
+                "pre_projection_rms": math.sqrt(c[d[f"independent_{kind}_pre_projection_sq"]].item() / independent),
+                "pre_bound_rms": math.sqrt(c[d[f"independent_{kind}_pre_bound_sq"]].item() / independent),
+                "bounded_rms": math.sqrt(c[d[f"independent_{kind}_bounded_sq"]].item() / independent),
+                "bound_active_fraction": c[d[f"independent_{kind}_clipped"]].item() / tokens_i,
+                "bound_factor_mean": c[d[f"independent_{kind}_factor_sum"]].item() / tokens_i}
+        out["independent_budget"] = entry
+    hist = host["hist"].sum(0)
+    total = hist.sum().item()
+    if total > 0:
+        lo, hi = host["hist_range"]
+        width = (hi - lo) / hist.numel()
+        cdf = hist.cumsum(0) / total
+        for q in (0.1, 0.5, 0.9):
+            index = int(torch.searchsorted(cdf, torch.tensor(q, dtype=cdf.dtype)).item())
+            out[f"logit_q{int(q * 100)}"] = lo + (index + 0.5) * width
+    return out

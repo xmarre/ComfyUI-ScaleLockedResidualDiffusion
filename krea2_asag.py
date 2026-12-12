@@ -31,6 +31,7 @@ documentation for the published methods it draws on.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import dataclasses
 import math
 from typing import Optional
 
@@ -49,6 +50,19 @@ except ImportError:  # loaded as a standalone module (tests)
         ops = _util.module_from_spec(_spec)
         _sys.modules[_name] = ops
         _spec.loader.exec_module(ops)
+try:
+    from . import krea2_semantic as semantic
+except ImportError:  # standalone (tests)
+    from importlib import util as _util2
+    from pathlib import Path as _Path2
+    import sys as _sys2
+    _name2 = (__name__.rpartition(".")[0] + ".krea2_semantic") if "." in __name__ else "krea2_semantic"
+    semantic = _sys2.modules.get(_name2)
+    if semantic is None:
+        _spec2 = _util2.spec_from_file_location(_name2, _Path2(__file__).with_name("krea2_semantic.py"))
+        semantic = _util2.module_from_spec(_spec2)
+        _sys2.modules[_name2] = semantic
+        _spec2.loader.exec_module(semantic)
 
 REFERENCE_MODES = ("zero_conditioning", "image_only", "provided_conditioning")
 # backend_key_bias: rebalancing through the block's own attention backend with
@@ -56,7 +70,8 @@ REFERENCE_MODES = ("zero_conditioning", "image_only", "provided_conditioning")
 # partitioned_int8: partitioned execution whose image-key partition (the only
 # partition quadratic in image tokens) uses Comfy Kitchen INT8 attention with
 # log-sum-exp output; every text-key partition stays on the exact kernel.
-EXECUTIONS = ("auto", "backend", "partitioned", "backend_key_bias", "partitioned_int8")
+PARTITION_EXECUTIONS = ("partitioned", "partitioned_int8", "partitioned_spark")
+EXECUTIONS = ("auto", "backend", "partitioned", "backend_key_bias", "partitioned_int8", "partitioned_spark")
 COMPETITION_BASES = ops.COMPETITION_BASES
 CONCEPT_DECOMPOSITIONS = ("inherit", "independent")
 # Execution of positive-anchored competition-only references (no effect on the
@@ -66,6 +81,9 @@ CONCEPT_DECOMPOSITIONS = ("inherit", "independent")
 # instead of falling back; "lse_only" and "arithmetic_only" are the isolated
 # A/B arms (both strict).
 ANCHORED_FAST_PATHS = ("off", "auto", "required", "lse_only", "arithmetic_only")
+# Reference image-token count of resolution compensation: the planner's
+# image-token count of the same run, or a fixed count.
+RESOLUTION_REFERENCES = ("planner", "fixed_tokens")
 PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_semantic", "matched_prompt",
            "advanced")
 
@@ -76,6 +94,8 @@ PRESETS = ("legacy_nag", "direct_semantic", "semantic_rebalance", "projected_sem
 MAX_EFFECTIVE_STRENGTH = 1000.0   # strength (or concept) x its content/competition weight x block x stage
 MAX_LOG_ODDS_OFFSET = 30.0        # |log g| x block x stage
 MAX_TEXT_RESIDUAL = 10.0          # text_residual_strength x block x stage
+# |signed token residual coefficient| x block multiplier (residual_parameterization=signed_coefficient).
+MAX_TOKEN_RESIDUAL_COEFFICIENT = 32.0
 
 # Runtime ranges of the scalar fields. They equal the node widget ranges and
 # also apply to linked inputs and programmatic configurations: every value in
@@ -88,7 +108,30 @@ RANGES = {
     "text_residual_strength": (0.0, 1.0), "refinement_strength_scale": (0.0, 4.0),
     "concept_content_strength": (0.0, 4.0), "concept_competition_strength": (0.0, 4.0),
     "competition_anchor": ops.ANCHOR_RANGE, "concept_competition_anchor": ops.ANCHOR_RANGE,
+    "resolution_compensation": (0.0, 2.0),
 }
+RESOLUTION_REFERENCE_TOKENS = (1, 1 << 24)
+# How the global and concept contrasts share the correction bound. shared: the
+# sum C_g + C_c is projected and bounded once (the original operator).
+# independent: each contrast is projected and bounded relative to B on its own
+# and the two bounded corrections are added, so the concept contrast does not
+# consume the global contrast's budget (the sum can reach twice the limit).
+CORRECTION_BUDGETS = ("shared", "independent")
+
+# Operator ramps: per-operator multipliers linear in a progress u in [0, 1],
+# m(u) = end + (start - end) * u, applied on top of the sigma schedule, block
+# and stage multipliers. (1, 1) is the exact identity (constant operator).
+# Domains of u:
+#   pass:   the sampler sigmas of the current pass (``sample_sigmas``):
+#           u = (sigma - s_last) / (s_first - s_last), s_first the first and
+#           s_last the last evaluated knot (the penultimate entry); the first
+#           evaluation of a pass gets ``start`` and its last ``end``.
+#   window: the guided sigma window, u = (sigma - sigma_end) / (sigma_start -
+#           sigma_end), the domain of ``sigma_schedule``.
+RAMP_OPERATORS = ("global", "concept", "gain", "compensation")
+RAMP_DOMAINS = ("pass", "window")
+RAMP_RANGE = (0.0, 4.0)
+NEUTRAL_RAMP = (1.0, 1.0)
 
 # Defaults of the reference-operator fields: the symmetric basis, and a
 # concept contrast that inherits the global operator.
@@ -228,10 +271,36 @@ class ASAGConfig:
     refinement_strength_scale: float = 1.0
     block_selection: str = "all"
     diagnostics: bool = False
+    # Resolution compensation (appended; 0 = off): every image-query/text-key
+    # logit gets beta * log(N / N_ref), N the evaluation's image-token count.
+    resolution_compensation: float = 0.0
+    resolution_reference: str = "planner"
+    resolution_reference_tokens: int = 4096
+    # Per-(block, head) partition statistics of image queries (measures in
+    # every in-window evaluation, also when no correction is configured).
+    resolution_diagnostics: bool = False
+    # Directory for the per-evaluation records ("" logs summaries only).
+    resolution_diagnostics_path: str = ""
+    # Operator ramps (appended; (1, 1) = constant): (start, end) multipliers of
+    # the global contrast, concept contrast, text-attention log gain and
+    # resolution-compensation offset, in ``ramp_domain`` progress.
+    global_ramp: tuple = NEUTRAL_RAMP
+    concept_ramp: tuple = NEUTRAL_RAMP
+    gain_ramp: tuple = NEUTRAL_RAMP
+    compensation_ramp: tuple = NEUTRAL_RAMP
+    ramp_domain: str = "pass"
     preset: str = "advanced"
     # Private snapshots of the optional CONDITIONING tensors (installation copies them again).
     reference: Optional[torch.Tensor] = field(default=None, repr=False)
     concept: Optional[torch.Tensor] = field(default=None, repr=False)
+    # Bound of the global and concept contrasts (CORRECTION_BUDGETS).
+    correction_budget: str = "shared"
+    # Selective token guidance (krea2_semantic.TokenGuidanceConfig) or None.
+    token_guidance: Optional[object] = field(default=None, repr=False)
+    # Matched counterfactual references: ((input name, positive fingerprints it was derived from), ...).
+    matched_sources: tuple = field(default=(), repr=False)
+    # Execution policy only; never changes the mathematical operator.
+    fusion_policy: str = "inherit"
 
     def __post_init__(self):
         set_ = lambda n, v: object.__setattr__(self, n, v)  # noqa: E731
@@ -241,6 +310,8 @@ class ASAGConfig:
             raise ASAGUnsupported(f"normalization must be one of {', '.join(ops.NORMALIZATIONS)}")
         if self.execution not in EXECUTIONS:
             raise ASAGUnsupported(f"execution must be one of {', '.join(EXECUTIONS)}")
+        if self.fusion_policy not in ops.FUSION_POLICIES:
+            raise ASAGUnsupported(f"fusion_policy must be one of {', '.join(ops.FUSION_POLICIES)}")
         if self.sigma_schedule not in ops.SIGMA_SCHEDULES:
             raise ASAGUnsupported(f"sigma_schedule must be one of {', '.join(ops.SIGMA_SCHEDULES)}")
         if self.preset not in PRESETS:
@@ -252,11 +323,52 @@ class ASAGConfig:
             raise ASAGUnsupported(f"anchored_fast_path must be one of {', '.join(ANCHORED_FAST_PATHS)}")
         if self.concept_decomposition not in CONCEPT_DECOMPOSITIONS:
             raise ASAGUnsupported(f"concept_decomposition must be one of {', '.join(CONCEPT_DECOMPOSITIONS)}")
-        for name in ("projection_enabled", "diagnostics"):
+        if self.resolution_reference not in RESOLUTION_REFERENCES:
+            raise ASAGUnsupported(f"resolution_reference must be one of {', '.join(RESOLUTION_REFERENCES)}")
+        tokens = self.resolution_reference_tokens
+        if (isinstance(tokens, bool) or not isinstance(tokens, int)
+                or not RESOLUTION_REFERENCE_TOKENS[0] <= tokens <= RESOLUTION_REFERENCE_TOKENS[1]):
+            raise ASAGUnsupported(
+                f"resolution_reference_tokens must be an integer in [{RESOLUTION_REFERENCE_TOKENS[0]}, "
+                f"{RESOLUTION_REFERENCE_TOKENS[1]}]")
+        if not isinstance(self.resolution_diagnostics_path, str):
+            raise ASAGUnsupported("resolution_diagnostics_path must be a string")
+        for name in ("projection_enabled", "diagnostics", "resolution_diagnostics"):
             if type(getattr(self, name)) is not bool:
                 raise ASAGUnsupported(f"{name} must be a boolean")
         for name, (lo, hi) in RANGES.items():
             set_(name, _finite(getattr(self, name), name, lo, hi))
+        if not isinstance(self.matched_sources, tuple) or any(
+                not (isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
+                     and isinstance(item[1], tuple) and item[1]) for item in self.matched_sources):
+            raise ASAGUnsupported("matched_sources must be ((input name, positive fingerprints), ...)")
+        if self.correction_budget not in CORRECTION_BUDGETS:
+            raise ASAGUnsupported(f"correction_budget must be one of {', '.join(CORRECTION_BUDGETS)}")
+        token = self.token_guidance
+        if token is not None and not isinstance(token, semantic.TokenGuidanceConfig):
+            raise ASAGUnsupported("token_guidance must be a krea2_semantic.TokenGuidanceConfig")
+        if token is not None and not token.identity and self.execution in ("backend", "backend_key_bias"):
+            raise ASAGUnsupported(
+                "token guidance needs partition statistics of the positive text keys: use execution=partitioned, "
+                "partitioned_int8 or auto")
+        if (token is not None and not token.identity and token.budget == "shared_with_asag"
+                and self.independent_budget):
+            raise ASAGUnsupported(
+                "token guidance budget=shared_with_asag joins the ASAG correction before its bound, but "
+                "correction_budget=independent bounds the global and concept contrasts separately: use token "
+                "budget=independent or correction_budget=shared")
+        if self.independent_budget and self.execution in ("backend", "backend_key_bias"):
+            raise ASAGUnsupported(
+                "correction_budget=independent bounds the global and concept contrasts separately in the "
+                "partitioned path: use execution=partitioned, partitioned_int8 or auto")
+        if self.ramp_domain not in RAMP_DOMAINS:
+            raise ASAGUnsupported(f"ramp_domain must be one of {', '.join(RAMP_DOMAINS)}")
+        for kind in RAMP_OPERATORS:
+            name = f"{kind}_ramp"
+            ramp = getattr(self, name)
+            if not isinstance(ramp, (tuple, list)) or len(ramp) != 2:
+                raise ASAGUnsupported(f"{name} must be a (start, end) pair")
+            set_(name, tuple(_finite(v, f"{name} {edge}", *RAMP_RANGE) for v, edge in zip(ramp, ("start", "end"))))
         try:
             ops.parse_block_spec(self.block_selection)
             ops.parse_block_spec(self.text_residual_blocks)
@@ -269,6 +381,14 @@ class ASAGConfig:
             )
         if self.concept_strength > 0.0 and self.concept is None:
             raise ASAGUnsupported("concept_strength > 0 needs the concept_conditioning input")
+        if self.execution == "backend" and self.compensates:
+            raise ASAGUnsupported(
+                "resolution_compensation > 0 needs execution=partitioned, partitioned_int8, backend_key_bias or "
+                "auto (it is a text-key logit offset)")
+        if self.resolution_diagnostics and self.execution in ("backend", "backend_key_bias"):
+            raise ASAGUnsupported(
+                "resolution_diagnostics needs partition statistics: use execution=partitioned, partitioned_int8 "
+                "or auto")
         if self.execution == "backend" and self.rebalances:
             raise ASAGUnsupported(
                 "text_attention_gain != 1 needs execution=partitioned, partitioned_int8, backend_key_bias or auto (exact "
@@ -310,6 +430,48 @@ class ASAGConfig:
         return math.log(self.text_attention_gain)
 
     @property
+    def ramped(self) -> bool:
+        """Some operator ramp is not constant (its multiplier varies with progress)."""
+        return any(self.ramp(kind)[0] != self.ramp(kind)[1] for kind in RAMP_OPERATORS)
+
+    def ramp(self, kind: str) -> tuple:
+        return getattr(self, f"{kind}_ramp")
+
+    def ramp_peak(self, kind: str) -> float:
+        return max(self.ramp(kind))
+
+    def without_dormant_ramps(self, plan: "OperatorPlan") -> "ASAGConfig":
+        """This configuration with the ramps of operators inactive in ``plan`` made neutral.
+
+        A ramp of an operator that acts in no block of the stage (global or
+        concept contrast, rebalancing, compensation) changes nothing; it is
+        replaced by the neutral ramp so that it does not make the stage's
+        operator sigma-dependent. Returns ``self`` when nothing changes.
+        """
+        active = {"global": any(plan.global_contrast), "concept": any(plan.concept_contrast),
+                  "gain": any(plan.rebalance), "compensation": plan.compensation}
+        dormant = {f"{kind}_ramp": NEUTRAL_RAMP for kind in RAMP_OPERATORS
+                   if not active[kind] and self.ramp(kind)[0] != self.ramp(kind)[1]}
+        return dataclasses.replace(self, **dormant) if dormant else self
+
+    def ramp_multipliers(self, progress: Optional[float]) -> tuple:
+        """(global, concept, gain, compensation) multipliers at ``progress`` u.
+
+        ``progress`` None (constant ramps only) gives the start values, which
+        equal the end values. Exactly 1.0 for neutral ramps.
+        """
+        out = []
+        for kind in RAMP_OPERATORS:
+            start, end = self.ramp(kind)
+            if start == end:
+                out.append(start)
+            else:
+                if progress is None:
+                    raise ValueError("a non-constant operator ramp needs the evaluation's progress")
+                out.append(end + (start - end) * progress)
+        return tuple(out)
+
+    @property
     def uses_global_text_reference(self) -> bool:
         return self.strength > 0.0 and self.reference_mode != "image_only"
 
@@ -323,7 +485,28 @@ class ASAGConfig:
 
     @property
     def rebalances(self) -> bool:
-        return self.text_attention_gain != 1.0
+        return self.text_attention_gain != 1.0 and self.ramp_peak("gain") > 0.0
+
+    @property
+    def compensates(self) -> bool:
+        """Resolution compensation is configured (it acts where N != N_ref)."""
+        return self.resolution_compensation > 0.0 and self.ramp_peak("compensation") > 0.0
+
+    def compensation_active(self, stage: str) -> bool:
+        """Whether compensation can be non-zero in ``stage``.
+
+        With the planner reference the planner's offset is log(1) = 0 by
+        construction, so the planner pass is never changed or re-routed.
+        """
+        if not self.compensates:
+            return False
+        return not (stage == "planner" and self.resolution_reference == "planner")
+
+    def compensation_offset(self, image_tokens: int, reference_tokens: int) -> float:
+        """beta * log(N / N_ref), the text-key logit offset of one evaluation."""
+        if image_tokens <= 0 or reference_tokens <= 0:
+            raise ASAGUnsupported("resolution compensation needs positive image-token counts")
+        return self.resolution_compensation * math.log(image_tokens / reference_tokens)
 
     @property
     def concept_inherits(self) -> bool:
@@ -361,7 +544,7 @@ class ASAGConfig:
     @property
     def global_contrast(self) -> bool:
         """Whether the global contrast can be non-zero."""
-        if self.strength <= 0.0 or not self._correction_survives:
+        if self.strength <= 0.0 or not self._correction_survives or self.ramp_peak("global") <= 0.0:
             return False
         if self.reference_mode == "image_only":
             return True
@@ -369,7 +552,8 @@ class ASAGConfig:
 
     @property
     def concept_contrast(self) -> bool:
-        if self.concept_strength <= 0.0 or not self._correction_survives:
+        if (self.concept_strength <= 0.0 or not self._correction_survives
+                or self.ramp_peak("concept") <= 0.0):
             return False
         return not self.concept_operator.zero
 
@@ -400,9 +584,33 @@ class ASAGConfig:
         return self.global_contrast or self.concept_contrast
 
     @property
+    def token_active(self) -> bool:
+        """Token guidance with some group gain other than 1."""
+        return self.token_guidance is not None and not self.token_guidance.identity
+
+    @property
+    def independent_budget(self) -> bool:
+        """Both contrasts can act and are bounded separately."""
+        return self.correction_budget == "independent" and self.global_contrast and self.concept_contrast
+
+    @property
     def identity(self) -> bool:
         """True when ASAG cannot change any model output (for any block plan)."""
-        return not self.corrects and not self.rebalances and self.text_residual_strength == 0.0
+        return (not self.corrects and not self.rebalances and self.text_residual_strength == 0.0
+                and not self.compensates and not self.resolution_diagnostics and not self.token_active)
+
+    def without_operators(self) -> "ASAGConfig":
+        """This configuration with every ASAG operator neutral and token guidance kept.
+
+        Used for a pass where token guidance acts outside the ASAG stage scope:
+        no contrast, rebalancing, text residual, compensation or measurement.
+        """
+        return dataclasses.replace(
+            self, strength=0.0, concept_strength=0.0, text_attention_gain=1.0, text_residual_strength=0.0,
+            resolution_compensation=0.0, resolution_diagnostics=False, anchored_fast_path="off",
+            reference=None, concept=None, refinement_strength_scale=1.0, correction_budget="shared",
+            matched_sources=(),
+            **{f"{kind}_ramp": NEUTRAL_RAMP for kind in RAMP_OPERATORS})
 
     @property
     def text_global_contrast(self) -> bool:
@@ -430,7 +638,8 @@ class ASAGConfig:
     @property
     def needs_partitions(self) -> bool:
         """Whether some block of a full-strength plan needs partition statistics."""
-        return self.decomposition_active or self.rebalance_needs_partitions
+        return (self.decomposition_active or self.rebalance_needs_partitions or self.token_active
+                or self.independent_budget)
 
     @property
     def correction_spec(self) -> ops.CorrectionSpec:
@@ -439,6 +648,7 @@ class ASAGConfig:
             alpha=self.nag_alpha, project=self.projection_enabled,
             orthogonal=self.orthogonal_retention, parallel=self.parallel_retention,
             expansive=self.expansive_retention, contractive=self.contractive_retention,
+            fusion_policy=self.fusion_policy,
         )
 
     def plan(self, blocks: int, stage: str) -> "OperatorPlan":
@@ -459,25 +669,30 @@ class ASAGConfig:
         # text reference with its own (or inherited) decomposition weights; an
         # image_only global contrast keeps its direct coefficient.
         global_decomposition = self.global_operator.weight if self.reference_mode != "image_only" else 1.0
-        contrasts = (("strength", self.strength, global_decomposition),
-                     ("concept_strength", self.concept_strength, self.concept_operator.weight))
+        # Operator ramps multiply each coefficient by at most their peak.
+        contrasts = (("strength", self.strength, global_decomposition, self.ramp_peak("global")),
+                     ("concept_strength", self.concept_strength, self.concept_operator.weight,
+                      self.ramp_peak("concept")))
+        gain_peak = self.ramp_peak("gain")
         for index, (weight, res) in enumerate(zip(correction, residual)):
-            composed = (weight, res, abs(self.log_gain) * weight,
-                        *(value * factor * weight for _, value, factor in contrasts))
+            composed = (weight, res, abs(self.log_gain) * weight * gain_peak,
+                        *(value * factor * peak * weight for _, value, factor, peak in contrasts))
             if not all(math.isfinite(v) for v in composed):
                 raise ASAGUnsupported(f"block {index}: a composed ASAG coefficient is not finite")
-            for name, value, factor in contrasts:
-                if value * factor * weight > MAX_EFFECTIVE_STRENGTH:
+            for name, value, factor, peak in contrasts:
+                if value * factor * peak * weight > MAX_EFFECTIVE_STRENGTH:
                     raise ASAGUnsupported(
                         f"{name} {value:g} x block {index} multiplier {correction_blocks[index]:g} x stage "
                         f"multiplier {scale:g}" + (f" x decomposition weight {factor:g}"
                                                     if factor != 1.0 else "")
+                        + (f" x ramp peak {peak:g}" if peak != 1.0 else "")
                         + f" exceeds the supported effective strength {MAX_EFFECTIVE_STRENGTH:g}"
                     )
-            if self.rebalances and abs(self.log_gain) * weight > MAX_LOG_ODDS_OFFSET:
+            if self.rebalances and abs(self.log_gain) * weight * gain_peak > MAX_LOG_ODDS_OFFSET:
                 raise ASAGUnsupported(
                     f"text_attention_gain {self.text_attention_gain:g} x block {index} multiplier "
-                    f"{correction_blocks[index]:g} x stage multiplier {scale:g} gives a log-odds offset beyond "
+                    f"{correction_blocks[index]:g} x stage multiplier {scale:g} x gain ramp peak {gain_peak:g} "
+                    f"gives a log-odds offset beyond "
                     f"+/-{MAX_LOG_ODDS_OFFSET:g}"
                 )
             if res > MAX_TEXT_RESIDUAL:
@@ -487,6 +702,58 @@ class ASAGConfig:
                     f"{MAX_TEXT_RESIDUAL:g}"
                 )
         active = tuple(w > 0.0 for w in correction)
+        token = token_groups = ()
+        if self.token_active:
+            tg = self.token_guidance
+            token_groups = tg.group_block_multipliers(blocks)
+            for index, multipliers in enumerate(token_groups):
+                for (name, _, value), multiplier in zip(tg.active_groups, multipliers):
+                    if tg.signed_coefficients:
+                        if abs(value) * multiplier > MAX_TOKEN_RESIDUAL_COEFFICIENT:
+                            raise ASAGUnsupported(
+                                f"token group {name!r} residual coefficient {value:g} x block {index} multiplier "
+                                f"{multiplier:g} exceeds +/-{MAX_TOKEN_RESIDUAL_COEFFICIENT:g}")
+                    elif abs(math.log(value)) * multiplier > MAX_LOG_ODDS_OFFSET:
+                        raise ASAGUnsupported(
+                            f"token group {name!r} gain {value:g} x block {index} multiplier {multiplier:g} gives a "
+                            f"log-odds offset beyond +/-{MAX_LOG_ODDS_OFFSET:g}")
+                    # An effective selective gain below semantic.REWRITE_MIN_EFFECTIVE_GAIN is not rejected:
+                    # the runtime evaluates that block by log-space recombination (exact, no cancellation).
+                # Bound the composed parameter on every shared row for all
+                # possible schedule weights in [0,1]. Linear parameters sharing
+                # a slot are correlated; gain-form residuals use monotone
+                # coefficient bounds, which are conservative for mixed signs.
+                if tg.overlap_regions:
+                    peaks = tuple(tg.parameter(value) * m
+                                  for (_, _, value), m in zip(tg.active_groups, multipliers))
+                    gain_residual = tg.mode == "independent_residual" and not tg.signed_coefficients
+                    limit = (math.expm1(MAX_LOG_ODDS_OFFSET) if gain_residual else
+                             MAX_TOKEN_RESIDUAL_COEFFICIENT if tg.signed_coefficients else MAX_LOG_ODDS_OFFSET)
+                    for members, _ in tg.overlap_regions:
+                        if len(members) < 2:
+                            continue
+                        if gain_residual:
+                            values = [math.expm1(peaks[k]) for k in members]
+                        else:
+                            by_slot = {}
+                            for k in members:
+                                by_slot.setdefault(tg.slot_of[k], []).append(peaks[k])
+                            values = [math.fsum(items) for items in by_slot.values()]
+                        if (math.fsum(max(0.0, v) for v in values) > limit
+                                or math.fsum(min(0.0, v) for v in values) < -limit):
+                            names = ", ".join(tg.active_groups[k][0] for k in members)
+                            raise ASAGUnsupported(
+                                f"overlapping token groups {names} at block {index} exceed the supported "
+                                f"composed {'residual coefficient' if gain_residual or tg.signed_coefficients else 'log-odds offset'} "
+                                f"bound +/-{limit:g}")
+            # Per block: the largest group multiplier (> 0 where some group can act).
+            token = tuple(max(m) if m else 0.0 for m in token_groups)
+            if not any(m > 0.0 for m in token):
+                token = token_groups = ()
+        if stage == "native" and self.compensates and self.resolution_reference == "planner":
+            raise ASAGUnsupported(
+                "resolution_reference=planner needs the Scale-Locked sampler (native sampling has no planner); "
+                "use resolution_reference=fixed_tokens")
         return OperatorPlan(
             stage=stage, stage_scale=scale, correction=correction, residual=residual,
             global_contrast=tuple(a and self.global_contrast for a in active),
@@ -496,6 +763,12 @@ class ASAGConfig:
             global_operator=self.global_operator if self.global_decomposition_active else None,
             concept_operator=self.concept_operator if self.concept_decomposition_active else None,
             partition_rebalance=self.rebalance_needs_partitions,
+            compensation=self.compensation_active(stage),
+            measures=self.resolution_diagnostics,
+            partition_compensation=self.execution != "backend_key_bias",
+            token=token,
+            token_groups=token_groups,
+            independent_budget=self.independent_budget,
         )
 
     def stage_scale(self, stage: str) -> float:
@@ -510,8 +783,8 @@ class ASAGConfig:
             parts.append(f"nag_tau={self.nag_tau:g} nag_alpha={self.nag_alpha:g}")
         parts.append(f"text_attention_gain={self.text_attention_gain:g}")
         if self.projection_enabled:
-            parts.append(f"projection(orthogonal={self.orthogonal_retention:g}, parallel={self.parallel_retention:g}, "
-                         f"expansive={self.expansive_retention:g}, contractive={self.contractive_retention:g})")
+            parts.append(f"projection(orthogonal={self.orthogonal_retention!r}, parallel={self.parallel_retention!r}, "
+                         f"expansive={self.expansive_retention!r}, contractive={self.contractive_retention!r})")
         if self.decomposes or self.competition_basis != "symmetric":
             parts.append(f"content_strength={self.content_strength:g} competition_strength={self.competition_strength:g}"
                          f" competition_basis={self.competition_basis}"
@@ -531,8 +804,25 @@ class ASAGConfig:
                          f"text_residual_blocks={self.text_residual_blocks}")
         parts.append(f"sigma_schedule={self.sigma_schedule} blocks={self.block_selection} "
                      f"refinement_strength_scale={self.refinement_strength_scale:g} execution={self.execution}")
+        parts.append(f"fusion_policy={self.fusion_policy} "
+                     f"fusion_requested={ops.resolve_fusion_policy(self.fusion_policy)}")
         if self.anchored_fast_path != "off":
             parts.append(f"anchored_fast_path={self.anchored_fast_path}")
+        if self.compensates:
+            reference = ("planner" if self.resolution_reference == "planner"
+                         else f"fixed_tokens({self.resolution_reference_tokens})")
+            parts.append(f"resolution_compensation={self.resolution_compensation:g} "
+                         f"resolution_reference={reference}")
+        if self.resolution_diagnostics:
+            parts.append("resolution_diagnostics=on")
+        if self.correction_budget != "shared":
+            parts.append(f"correction_budget={self.correction_budget}")
+        if self.token_guidance is not None:
+            parts.append(self.token_guidance.describe())
+        ramps = [f"{kind}={self.ramp(kind)[0]:g}->{self.ramp(kind)[1]:g}" for kind in RAMP_OPERATORS
+                 if self.ramp(kind) != NEUTRAL_RAMP]
+        if ramps:
+            parts.append(f"ramps({self.ramp_domain}: " + " ".join(ramps) + ")")
         return "ASAG " + " ".join(parts)
 
 
@@ -558,6 +848,22 @@ class OperatorPlan:
     global_operator: Optional[ReferenceOperator]
     concept_operator: Optional[ReferenceOperator]
     partition_rebalance: bool    # rebalancing through partitions (not a backend key bias)
+    # Resolution compensation can act in this stage (every guided block; its
+    # offset is resolved per evaluation from the image-token count).
+    compensation: bool = False
+    # resolution_diagnostics: in-window evaluations run partitioned to measure.
+    measures: bool = False
+    partition_compensation: bool = True  # compensation through partitions (not a backend key bias)
+    # Token guidance: per block the largest group block multiplier (empty: no token guidance in this stage)
+    # and, per block, the multiplier of each active group (TokenGuidanceConfig.active_groups order).
+    token: tuple = ()
+    token_groups: tuple = ()
+    # The global and concept contrasts are bounded separately (correction_budget=independent).
+    independent_budget: bool = False
+
+    @property
+    def token_active(self) -> bool:
+        return any(m > 0.0 for m in self.token)
 
     @property
     def blocks(self) -> int:
@@ -566,8 +872,13 @@ class OperatorPlan:
     @property
     def identity(self) -> bool:
         """No block of this stage can change any model output."""
-        return not (any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
-                    or any(r > 0.0 for r in self.residual))
+        return not (self.operates or self.compensation or self.measures or self.token_active)
+
+    @property
+    def operates(self) -> bool:
+        """Some block has an operator other than resolution compensation and measurement."""
+        return (any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
+                or any(r > 0.0 for r in self.residual))
 
     @property
     def needs_global_text(self) -> bool:
@@ -601,6 +912,10 @@ class OperatorPlan:
         """
         if self.partition_rebalance and any(self.rebalance):
             return True
+        if self.measures or (self.compensation and self.partition_compensation) or self.token_active:
+            return True
+        if self.independent_budget and any(self.global_contrast) and any(self.concept_contrast):
+            return True
         if self.global_operator is not None and self.text_reference and any(self.global_contrast):
             return True
         return self.concept_operator is not None and any(self.concept_contrast)
@@ -608,7 +923,8 @@ class OperatorPlan:
     @property
     def changes_image_rows(self) -> bool:
         """Some block of this stage corrects or rebalances image rows."""
-        return any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
+        return (any(self.global_contrast) or any(self.concept_contrast) or any(self.rebalance)
+                or self.compensation or self.measures or self.token_active)
 
     def corrects(self, block: int) -> bool:
         return self.global_contrast[block] or self.concept_contrast[block]
@@ -624,12 +940,33 @@ def conditioning_tensor(conditioning, name: str) -> Optional[torch.Tensor]:
     if not isinstance(entry, (list, tuple)) or len(entry) != 2 or not isinstance(entry[1], dict):
         raise ASAGUnsupported(f"{name} entry is malformed")
     tensor, options = entry
-    unknown = sorted(str(k) for k in options if k not in ("pooled_output", "attention_mask"))
+    # Semantic provenance of a Krea 2 Semantic Text Encode output is metadata only.
+    unknown = sorted(str(k) for k in options if k not in ("pooled_output", "attention_mask",
+                                                          semantic.METADATA_KEY, semantic.COUNTERFACTUAL_KEY))
     if unknown:
         raise ASAGUnsupported(f"{name} cannot carry {', '.join(unknown)}; connect a plain text-encoded prompt")
     if not torch.is_tensor(tensor) or tensor.ndim != 3 or tensor.shape[1] < 1 or not tensor.is_floating_point():
         raise ASAGUnsupported(f"{name} must be a (batch, tokens, features) Krea 2 text conditioning")
     return tensor.detach().clone()
+
+
+def conditioning_sources(conditioning, name: str) -> Optional[tuple]:
+    """(name, positive fingerprints) of a conditioning that advertises a matched counterfactual, else None.
+
+    The advertised record is verified against the entry's own tensor; ordinary conditioning
+    (no record) is accepted unchanged.
+    """
+    if conditioning is None:
+        return None
+    tensor, options = conditioning[0]
+    try:
+        provenance = semantic.counterfactual_provenance(options)
+        if provenance is None:
+            return None
+        semantic.verify_counterfactual(tensor, provenance, name)
+    except semantic.SemanticUnsupported as exc:
+        raise ASAGUnsupported(f"{name}: {exc}") from None
+    return (name, tuple(provenance["source_fingerprints"]))
 
 
 def build_config(preset: str, **widgets) -> ASAGConfig:
@@ -642,8 +979,13 @@ def build_config(preset: str, **widgets) -> ASAGConfig:
     if preset not in PRESETS:
         raise ASAGUnsupported(f"preset must be one of {', '.join(PRESETS)}")
     values = dict(widgets)
-    reference = conditioning_tensor(values.pop("reference_conditioning", None), "reference_conditioning")
-    concept = conditioning_tensor(values.pop("concept_conditioning", None), "concept_conditioning")
+    reference_in = values.pop("reference_conditioning", None)
+    concept_in = values.pop("concept_conditioning", None)
+    reference = conditioning_tensor(reference_in, "reference_conditioning")
+    concept = conditioning_tensor(concept_in, "concept_conditioning")
+    sources = tuple(item for item in (conditioning_sources(reference_in, "reference_conditioning"),
+                                      conditioning_sources(concept_in, "concept_conditioning"))
+                    if item is not None)
     if not values.pop("text_residual_enabled", True):
         values["text_residual_strength"] = 0.0
     values.update(PRESET_FIELDS[preset])
@@ -654,7 +996,7 @@ def build_config(preset: str, **widgets) -> ASAGConfig:
             "matched_prompt contrasts the positive prompt with the reference_conditioning input; connect an "
             "encoded prompt that keeps the context and removes or replaces the targeted attribute"
         )
-    return ASAGConfig(preset=preset, reference=reference, concept=concept, **values)
+    return ASAGConfig(preset=preset, reference=reference, concept=concept, matched_sources=sources, **values)
 
 
 def with_window(config: ASAGConfig, **changes) -> ASAGConfig:

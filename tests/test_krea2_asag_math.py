@@ -361,3 +361,89 @@ def test_configuration_validation_and_identity():
     legacy = nag.NAGSettings(scale=2.0, tau=3.0, alpha=0.25)
     assert legacy.describe() == ("scale(phi)=2 (positive coefficient 3) tau=3 alpha=0.25 stage_scope=all "
                                  "sigma_window=[0, 1]")
+
+
+def test_nvtx_ranges_are_opt_in_stage_scoped_and_exception_safe(monkeypatch):
+    from contextlib import contextmanager
+
+    events = []
+
+    @contextmanager
+    def fake_range(label):
+        events.append(("enter", label))
+        try:
+            yield
+        finally:
+            events.append(("exit", label))
+
+    monkeypatch.setattr(torch.cuda.nvtx, "range", fake_range)
+    cuda = torch.device("cuda")
+    monkeypatch.setattr(nag, "_NVTX_STAGE", "")
+    with nag.profile_range("final", cuda, "test"):
+        pass
+    monkeypatch.setattr(nag, "_NVTX_STAGE", "final")
+    with nag.profile_range("planner", cuda, "test"):
+        pass
+    with nag.profile_range("final", torch.device("cpu"), "test"):
+        pass
+    assert events == []
+    with pytest.raises(RuntimeError, match="intentional"):
+        with nag.profile_range("final", cuda, "outer"):
+            with nag.profile_range("final", cuda, "inner"):
+                raise RuntimeError("intentional")
+    assert events == [
+        ("enter", "SLRD/final/outer"), ("enter", "SLRD/final/inner"),
+        ("exit", "SLRD/final/inner"), ("exit", "SLRD/final/outer"),
+    ]
+    monkeypatch.setattr(nag, "_NVTX_STAGE", "all")
+    with nag.profile_range("planner", cuda, "test"):
+        pass
+    assert events[-2:] == [("enter", "SLRD/planner/test"), ("exit", "SLRD/planner/test")]
+
+
+def test_projection_description_preserves_dispatch_precision():
+    value = math.nextafter(1., 0.)
+    config = asag.ASAGConfig(projection_enabled=True, expansive_retention=value)
+    assert f"expansive={value!r}" in config.describe()
+    assert not config.correction_spec.projection_identity
+    assert asag.ASAGConfig(projection_enabled=True).correction_spec.projection_identity
+
+
+
+@pytest.mark.parametrize("startup", ["off", "bound", "full", "unrecognized"])
+def test_fusion_policy_is_per_config(monkeypatch, startup):
+    monkeypatch.setattr(ops, "FUSION", startup)
+    inherited = asag.ASAGConfig()
+    expected = startup if startup in ("bound", "full") else "off"
+    assert inherited.correction_spec.effective_fusion == expected
+    for policy, route in (("auto", "full"), ("full", "full"), ("bound", "bound"), ("eager", "off")):
+        cfg = asag.build_config("advanced", fusion_policy=policy)
+        assert cfg.correction_spec.effective_fusion == route
+        assert asag.with_window(cfg, strength=1.5).correction_spec.effective_fusion == route
+        assert f"fusion_policy={policy}" in cfg.describe()
+    assert inherited.correction_spec.effective_fusion == expected
+    assert ops.FUSION == startup
+    with pytest.raises(ValueError, match="fusion_policy"):
+        asag.ASAGConfig(fusion_policy="invalid")
+    with pytest.raises(ValueError, match="fusion_policy"):
+        ops.CorrectionSpec(fusion_policy="invalid")
+
+
+def test_explicit_eager_never_calls_fusion_backend(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(ops, "FUSION", "full")
+    calls = []
+
+    def backend(base, spec):
+        calls.append(spec.fusion_policy)
+        return SimpleNamespace(try_bound=lambda *args: None)
+
+    monkeypatch.setattr(ops, "fusion_backend", backend)
+    base = torch.ones(1, 2, 8)
+    correction = torch.full_like(base, 0.1)
+    expected = ops.apply_correction(base, correction.clone(), ops.CorrectionSpec(fusion_policy="eager"))
+    for policy in ("bound", "auto", "full", "inherit"):
+        result = ops.apply_correction(base, correction.clone(), ops.CorrectionSpec(fusion_policy=policy))
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    assert calls == ["bound", "auto", "full", "inherit"]
+    assert ops.FUSION == "full"

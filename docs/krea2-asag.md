@@ -284,6 +284,51 @@ Two executions implement it:
 
 Rebalancing is rejected with `execution = backend`.
 
+### Resolution compensation (experimental)
+
+`resolution_compensation = beta` adds, for image queries in every block of
+every in-window evaluation, the text-key logit offset
+
+```
+b = beta * log(N / N_ref)        logit(p') = logit(p) + b
+```
+
+where `N` is the evaluation's image-token count (one token per 2 x 2 latent
+cell after Krea 2's patch padding; 16 x 16 output pixels with the 8x VAE)
+and `N_ref` is the reference count. It is the operator of
+`text_attention_gain` with a resolution-dependent gain `(N / N_ref)^beta`,
+added to the gain's own offset, and it applies to the positive context and to
+every text reference alike. Duplicating every image key `r` times multiplies
+the image partition sum by `r` and leaves the normalized image output
+unchanged; `beta = 1` then restores the reference odds, and the joint
+attention output, exactly. Real resolution changes are not duplication; how
+Krea 2's log-odds actually scale is measured with resolution diagnostics and
+the resolution probe (see the
+[research record](research/krea2-asag-resolution-conditioning-2026-12-08.md)).
+
+- `resolution_reference = planner` uses the planner's token count of the
+  same Scale-Locked run. The planner's offset is 0, so the planner is never
+  changed or re-routed. Native sampling (`Krea 2 ASAG Apply`) has no planner
+  and rejects it.
+- `resolution_reference = fixed_tokens` uses `resolution_reference_tokens`
+  (4096 = 1024 x 1024 output).
+
+Compensation is independent of `strength`, `block_selection`,
+`sigma_schedule` and `refinement_strength_scale` (a pass with stage
+multiplier 0 still receives it inside its window); text queries are never
+changed. Its offset is not a temperature: within the text and image
+partitions the attention distributions are unchanged. With a text reference,
+both masses move by the same offset, so the competition `p - q` is not
+monotone in `beta` (it decreases again once both masses saturate). It needs
+`partitioned`, `partitioned_int8`, `backend_key_bias` or `auto` execution;
+where a block already runs partitioned it adds no attention work, otherwise
+`auto` re-routes the compensated evaluations through partitions. An
+evaluation whose offset is 0 (its token count equals `N_ref`) and that has
+no other operator runs native attention without resolving any kernel. The
+offset each block applies (its rebalancing offset plus `b`; offsets of
+opposite sign cancel) must stay within 30 nats. The pass log reports
+`resolution_compensation=<tokens>tok:<offset>` and `reference_tokens`.
+
 ### Content and competition
 
 For a text reference `R` (zero, provided or concept), with image-key attention
@@ -523,6 +568,184 @@ output stage should retain native speed and rendering. With no guidance on
 that stage, there is no ASAG reference stream or attention override from
 this integration.
 
+### Stage overrides
+
+`Krea 2 ASAG Stage Override (Scale-Locked)` takes an ASAG configuration and
+replaces settings for one role: `planner`, `intermediate`, `final`, or both
+refinement roles (`refinement`). Every replacement is optional; an unset
+value inherits the shared `Krea 2 ASAG Settings` value.
+
+| Widget | Replaces | Inherit |
+|---|---|---|
+| `sigma_start`, `sigma_end` | the role's sigma window | `sigma_window = inherit` |
+| `strength_scale` | `refinement_strength_scale` (refinement roles only) | -1 |
+| `resolution_compensation` | `beta` | -1 |
+| `strength` | global contrast strength | -1 |
+| `concept_strength` | concept contrast strength | -1 |
+| `text_attention_gain` | text attention gain | -1 |
+| `sigma_schedule` | the shared sigma schedule | `inherit` |
+| `*_ramp_start`, `*_ramp_end` | an operator ramp (below) | both -1 |
+| `ramp_domain` | the ramp progress domain | `inherit` |
+
+The widgets after `resolution_compensation` are appended optional inputs, so
+saved workflows keep their behavior: the window is replaced (the previous,
+mandatory behavior; `sigma_window = replace` is the default) and nothing else
+changes. Values below -1, or a ramp with only one edge set, are rejected.
+
+**Inheritance and precedence.** A role's configuration is the shared
+configuration with that role's replacements applied to a copy; the shared
+configuration is never modified, and no role's values reach another role.
+The last override node addressing a role replaces that role's whole override:
+a `refinement` override followed by a `final` override leaves the
+intermediate role with the `refinement` values and the final role with only
+the `final` node's values (its inherited fields take the shared values, not
+the earlier `refinement` values). An explicit 0 (for example `strength = 0`)
+disables that operator in the role; -1 inherits.
+
+**Absolute values and the stage multiplier.** `strength`, `concept_strength`
+and `text_attention_gain` are absolute values of the role. In refinement roles
+the stage multiplier (`refinement_strength_scale`, or the override's
+`strength_scale`) still multiplies the global and concept strengths, the log
+of the gain and the text residual, exactly as for the shared values, so a
+legacy `strength_scale` keeps its meaning. To set a refinement strength
+directly, leave `strength_scale` at 1 (or inherit a shared 1) and set
+`strength`. The planner has no stage multiplier; a planner override rejects
+`strength_scale`. Resolution compensation is not multiplied by the stage
+multiplier.
+
+**Role-local validation.** Every overridden role's configuration is validated
+when the node runs, with the same rules as the shared settings: a role
+`concept_strength > 0` needs `concept_conditioning` on the Settings node, a
+role `text_attention_gain != 1` needs partition statistics or a key-bias
+route, and a strict `anchored_fast_path` (`required`, `lse_only`,
+`arithmetic_only`) needs an eligible reference in every guided role (use
+`auto` when some role has none, for example a role with `strength = 0`).
+Reference streams are installed per role: a concept stream is propagated only
+in roles whose concept contrast is active.
+
+**Selection.** An override selects its role even when `stage_scope` excludes
+it, so `stage_scope = planner_only` with a `final` override guides the planner
+and the final pass only. Windows are absolute flow sigmas of each evaluation,
+as for the shared window; a composition-locked step evaluates no model and
+consumes no schedule state. Native sampling rejects overrides. The
+first-handoff experiment (`compare_first_handoff`) widens the window of the
+role's own settings, so its guided first prediction is guided whatever the
+role's override window.
+
+**Logging.** The sampler logs the resolved configuration of every role before
+sampling (`Krea 2 ASAG resolved <role> configuration: ...`) and, after each
+pass, the configuration the pass actually ran with and one entry per guided
+evaluation: its sigma (where read), the schedule-times-stage weight, the ramp
+multipliers (when ramped) and the compensation offset.
+
+### Operator ramps
+
+A ramp multiplies one operator by `m(u) = end + (start - end) u`, `u` in
+[0, 1], on top of the sigma schedule, block and stage multipliers:
+
+| Ramp | Multiplies |
+|---|---|
+| `global` | the global contrast coefficient |
+| `concept` | the concept contrast coefficient |
+| `gain` | `log(text_attention_gain)`: the odds multiplier is `gain^m`, a geometric interpolation in odds |
+| `compensation` | the resolution-compensation offset `beta log(N / N_ref)` |
+
+`ramp_domain` defines `u`:
+
+- `pass` (default): `u = (sigma - s_last) / (s_first - s_last)`, where
+  `s_first` and `s_last` are the first and last evaluated knots of the pass's
+  sampler sigmas (`sample_sigmas`, the penultimate entry being the last
+  evaluated knot). The first evaluation of a pass gets `start`, its last
+  evaluation `end`; a one-evaluation pass gets `start`. Solver sub-steps
+  between knots get intermediate values; values outside the knots are clamped.
+  For a first trajectory stage with a non-Euler solver, the pass's sigmas
+  include the composition-locked knots (answered by planner predictions).
+- `window`: `u` is the position in the role's guided sigma window, the domain
+  of `sigma_schedule`.
+
+With two final-stage evaluations and `pass`, `start` and `end` are exactly
+the two applied multipliers. Ramps change nothing at `(1, 1)` (the default):
+the coefficients are multiplied by exactly 1. A ramp with peak 0 disables its
+operator; a reference whose ramp is 0 at an evaluation is neither encoded nor
+propagated in that evaluation. Composed-coefficient bounds use the ramp peak;
+the composed text-key offset (ramped gain plus ramped compensation) is checked
+at every evaluation. Ramped operators are not constant, so Spectrum never
+shares forecast history between evaluations with different multipliers. The
+`pass` domain reads the pass's sigma list once per sigma tensor (a small host
+read).
+
+A ramp is effective only where its operator acts in some block of the role's
+stage: the global or concept contrast, rebalancing (`text_attention_gain`
+other than 1) or resolution compensation. A non-constant ramp of an operator
+that acts nowhere in that stage (strength 0, gain 1, compensation 0, or a
+stage multiplier of 0) is dormant: it is made neutral when the stage is
+installed, so the stage runs, reads sigmas and reports its forecaster regime
+exactly as without the ramp, and the per-pass effective configuration omits
+it.
+
+A batch evaluated with different sigmas per row is accepted only when every
+row gets the same ramp multipliers (constant ramps, or rows clamped to the
+same `u`); otherwise it is rejected, as for a sigma-varying `sigma_schedule`.
+
+A non-constant ramp can be 0 at every evaluation a pass actually makes, for
+example a `pass` ramp that starts at 0 in one-evaluation passes, or a
+`window` ramp whose zero edge is the only evaluated sigma. Those evaluations
+are inside the sigma window but run natively; the pass reports them
+(`zero_operator_in_window_forwards`) and warns that its effective operator
+was zero at each, rather than that no sigma was inside the window. A run in
+which no evaluation of any pass was guided is still rejected after sampling,
+with the cause stated. Whether a `pass` ramp reaches its nonzero values
+depends on the pass's evaluation count, which adaptive restart schedules fix
+only during sampling; it is not rejected beforehand.
+
+### Concept guidance with a matched counterfactual
+
+The concept contrast compares the positive prompt with `concept_conditioning`
+and is independent of the global (appearance) reference. For a semantic
+attribute, encode a counterfactual of the same realized prompt that removes
+the attribute (omission) or states the competing attribute (opposition), and
+change nothing else; expand wildcards once and derive both prompts from the
+same text. Omission and opposition are different interventions.
+
+At fixed Q/K/V, a competition-only contrast changes only how much each image
+token attends to text in aggregate, `(p - q)(T - I)` in the positive-anchored
+basis: it cannot by itself prefer the tokens that differ between the prompts.
+The content part, `q (T - R)` (positive-anchored) or `m (T - R)` (symmetric),
+is the difference of what the image reads from the two texts and is where a
+matched counterfactual can be attribute-specific. Neither part is spatially
+localized by construction: contextual text encoding and later blocks spread a
+one-attribute prompt difference over all tokens.
+
+`concept_decomposition = independent` gives the concept its own basis and
+weights; `concept_content_strength`, `concept_competition_strength` and
+`concept_competition_anchor` select competition-only, content-only or both.
+A content-bearing concept reads its reference value output, so it uses the
+full reference partition even when the global reference uses the value-free
+fast path; `arithmetic_only` continues to serve the eligible global reference
+(the concept term is never dropped). Cost per guided block: one reference
+text-stream propagation (reference text queries over the reference text and
+image keys) plus one image-query reference partition with value output over
+the concept's text keys; no extra image-key attention. Restrict it in stages
+and blocks with Stage Override values (`concept_strength`, ramps) and
+`block_selection`.
+
+The global and concept corrections share one bound. With `diagnostics` on, the
+log reports each reference's weighted correction, their RMS ratio and cosine
+before projection and bound (`joint_references`), the pooled bound statistics,
+and `delivered_attribution`: the bounded correction split by the realized
+per-token linear map of the projection and bound (for `correction_l1`,
+`correction_l2` and `none`; `concept_energy_share` is the concept part's
+projection on the bounded correction). The map holds each token's realized
+bound factor and projection sign fixed, so in exact arithmetic the two parts
+sum to the bounded correction; evaluated in FP32 they do so up to rounding,
+reported as `attribution_residual_rms`. The attribution decomposes the
+bounded correction tensor, not the realized output displacement `out - B`,
+which also contains the rounding of the addition (see
+`realization_residual_rms`). It is not the correction each reference would
+deliver alone. `legacy_nag` normalization is affine in the correction and is
+reported as unattributable. Diagnostics read every reference value output, so
+they need `anchored_fast_path = off` or `auto`.
+
 ### Compute at refinement resolutions
 
 Partitioned execution already shares the expensive image-key/image-query
@@ -577,6 +800,7 @@ them; the log reports each route and its blocks.
 | Comfy Kitchen Sol (per block) | no | yes | no | no |
 | KJ Sage, global Sage | yes | yes | no | no |
 | Sol-Krea2 override | no | yes | no | no |
+| Spark-Attn override | no | yes | no | no |
 | Other dense global functions | yes | no | no | no |
 | Unrecognized per-block methods | no | yes | no | no |
 
@@ -604,9 +828,11 @@ ASAG lays out every attention call according to its route:
 - `partitioned_int8`: `partitioned`, except that the image-key partition
   (image queries over image keys) uses Comfy Kitchen INT8 attention with
   log-sum-exp output. Every text-key partition (positive text, references),
-  every reference text row and the positive text rows on square-only routes
-  stay on the exact kernel. Opt-in only: `auto` never selects it, and no
-  preset uses it. See [Quantized image-key partition](#quantized-image-key-partition).
+  and every reference text row use the exact kernel. Opt-in only: `auto` never
+  selects it, and no preset uses it. See [Quantized image-key partition](#quantized-image-key-partition).
+- `partitioned_spark` (experimental): uses grouped Comfy Kitchen Spark for
+  eligible image-key partitions and the qualified `partitioned_int8` kernel
+  otherwise. See [Grouped Spark image-key partition](#grouped-spark-image-key-partition).
 - `auto` (default): keeps the selected routes (`backend`) unless the operator
   needs partition statistics (rebalancing, or non-neutral content/competition
   weights), in which case it uses `partitioned`. When every block's route is
@@ -631,6 +857,50 @@ establishes the tested conventions, not speed or memory behavior at production
 sequence lengths. When no kernel qualifies, `partitioned`, rebalancing and the
 decomposition fail at the first guided evaluation with the reasons; `auto`
 without such needs falls back to `backend`.
+
+### Grouped Spark image-key partition
+
+Select Spark in Model Sparse Attention (core or standalone), then select
+`partitioned_spark` in the ASAG settings. This requires a Comfy Kitchen build
+with `spark_attention_with_lse` from [Comfy Kitchen #408](https://github.com/Comfy-Org/comfy-kitchen/pull/408)
+and the qualified INT8 fallback. For guided
+image-key partitions, the selector's minimum length applies to the actual,
+unpadded image-token count. Its inclusive sigma window, dense block exclusions
+and keep ratio apply per evaluation. Unguided attention uses the installed
+selector with its normal policy. `partitioned_int8` keeps its image-key
+kernel when Spark is selected.
+
+Comfy Kitchen evaluates selected blocks and represents each remaining block
+with a weighted key/value and logit bias. The grouped kernel returns the
+image output and the matching normalizer. For each query, if `c` is the
+kernel's current base-2 exponent origin, `l` its 255-scaled probability sum,
+and `q_hat` the dequantized query, the returned natural-log normalizer is
+`(c + log2(l / 255)) * ln(2) + scale * dot(q_hat, key_center)`.
+This restores the score origin before mixing the image result with exact
+text partitions. Both positive and reference mixtures reuse the same
+image-query/image-key output and normalizer. Token groups remain exact text
+partitions, and `preserve_text_mass` preserves mass relative to this
+approximate image distribution. Its agreement with the dense distribution
+and matched-seed image quality need separate measurement. Routing over
+query-block × key-block scores still costs quadratic work in the number of
+blocks. The current grouping planner may synchronize in CUDA eigensolvers.
+
+For partitioned execution under a Spark override without reference text
+streams, positive text queries use one rectangular dense call. A verified
+inherited dense selector is used where compatible. With active reference
+streams, positive and reference text rows use identical two-partition
+arithmetic in the exact kernel. This avoids asymmetric rounding and full
+image K/V copies to concatenate reference keys. Image queries against
+reference text keys continue to use exact partitions.
+Check `spark_partition_calls`, `quantized_partition_calls`,
+`spark_partition_fallbacks` and `positive_text_backends` in the sampling
+log or pass provenance. These distinguish a Spark launch from a selected
+override and record the reason for dense guided execution. CUDA launch
+errors propagate normally. For operator-level qualification, run
+`python tools/benchmark_spark_asag.py --help`. This measures signed image
+normalizer errors, selective text mixture, competition and the bounded
+correction for synthetic or captured post-RoPE Q/K/V fixtures. It does not
+establish full-model image quality.
 
 ### Quantized image-key partition
 
@@ -707,9 +977,15 @@ context, so `B - R_g` equals `p (T - I)` only up to the backend's error.
 
 **Unsupported compositions** are rejected before sampling:
 
-- ComfyUI's Model Sparse Attention (BlockSparseAttention) node, in either
-  order with ASAG or NAG and with any token threshold: it re-installs its own
-  attention override at every sampling step. Bypass the node.
+- Model Sparse Attention (core or standalone) modes other than `spark-attn`,
+  stacked sparse overrides, or mismatched callback ownership. Select the dense
+  fallback first and apply one Spark-Attn patch. In native Krea 2 its generic
+  dispatcher does not use the chunked producer's cross-step statistics.
+  Spark serves square backend contexts and ordinary calls at its own eligibility
+  thresholds. ASAG operators requiring LSE (including token log-odds guidance)
+  use their existing partitioned execution on guided blocks; this explicitly
+  replaces Spark there, rather than approximating the guidance or silently
+  ignoring it. `backend_key_bias` remains unsupported with Spark.
 - Sol-Krea2 with `image_only` references, concept guidance, `partitioned`
   or `partitioned_int8` execution, rebalancing or decomposition, or a zero reference without a
   snapshotted length (the native Apply node has no positive prompt at
@@ -828,7 +1104,7 @@ blocks `all`.
 | `correction_limit` | 1.0 | 0.01–10 | Maximum correction-to-baseline norm ratio (`correction_*`). |
 | `nag_tau`, `nag_alpha` | 2.5, 0.25 | 1–10, 0–1 | Only for `legacy_nag`. |
 | `text_attention_gain` | 1.0 | 0.05–20 | Odds multiplier `g` for text keys. |
-| `execution` | auto | auto, backend, partitioned, backend_key_bias, partitioned_int8 | See [Execution](#execution-and-backends). |
+| `execution` | auto | auto, backend, partitioned, backend_key_bias, partitioned_int8, partitioned_spark | See [Execution](#execution-and-backends). |
 | `projection_enabled` | false | | Enables the projection (all retentions 1: no effect). |
 | `orthogonal_retention`, `parallel_retention` | 1.0 | 0–4 | Projection weights. |
 | `expansive_retention`, `contractive_retention` | 1.0 | 0–4 | Parallel-component weight for `k > 0` / `k < 0`. |
@@ -853,11 +1129,18 @@ blocks `all`.
 | `competition_anchor` | 0.75 | 0.5–1 | Anchor `a` of the `continuous` global basis (and of the concept contrast with `inherit`); ignored with other bases. |
 | `concept_competition_anchor` | 0.75 | 0.5–1 | Anchor of a `continuous` concept basis (`independent` only). |
 | `anchored_fast_path` | off | off, auto, required, lse_only, arithmetic_only | Execution of positive-anchored competition-only references; see [Anchored fast path](#anchored-fast-path). |
+| `resolution_compensation` | 0.0 | 0–2 | Exponent `beta`; see [Resolution compensation](#resolution-compensation-experimental). |
+| `resolution_reference` | planner | planner, fixed_tokens | Reference token count `N_ref`. |
+| `resolution_reference_tokens` | 4096 | 1–16777216 | `N_ref` for `fixed_tokens`. |
+| `resolution_diagnostics` | false | | Per-(block, head) partition statistics; see [Resolution diagnostics](#resolution-diagnostics). |
+| `resolution_diagnostics_path` | "" | directory | Where resolution records are saved (empty: log only). |
+| `correction_budget` | shared | shared, independent | `shared`: the global and concept contrasts are projected and bounded together. `independent`: each is projected and bounded relative to `B` on its own and the bounded corrections are added (the sum can reach twice `correction_limit`); with both contrasts active it needs partitioned execution. See [Krea 2 selective semantic guidance](krea2-semantic-guidance.md#independent-concept-budget). |
 
 The widgets `expansive_retention` to `competition_strength` follow
 `diagnostics`, and `competition_basis` to `concept_competition_anchor`
-follow the two conditioning sockets, and `anchored_fast_path` follows
-`concept_competition_anchor`, so workflows saved without them keep
+follow the two conditioning sockets, `anchored_fast_path` follows
+`concept_competition_anchor`, the `resolution_*` widgets follow
+`anchored_fast_path`, and `correction_budget` follows them, so workflows saved without them keep
 their widget slots and load with the defaults above, which reproduce the
 earlier behavior exactly.
 
@@ -934,7 +1217,7 @@ Each value is averaged over its own population, which its name states:
 | `global_reference_rms`, `global_raw_contrast_rms` | blocks with the global contrast (before weights) |
 | `concept_raw_contrast_rms` | blocks with the concept contrast (before weights) |
 | `content_rms`, `competition_rms`, `content_competition_cosine` | decomposed contrasts only (unweighted components, global and concept pooled) |
-| `pooled_correction_rms`, `clip_fraction`, `mean_bound_factor`, `pre_bound_*` | blocks that inject a contrastive correction: the bounded FP32 sum of the global and concept corrections relative to the baseline, before the cast to the model dtype; it excludes the rebalancing displacement |
+| `pooled_correction_rms`, `bounded_correction_rms`, `realization_residual_rms`, `clip_fraction`, `mean_bound_factor`, `pre_bound_*` | blocks that inject a contrastive correction. `bounded_correction_rms` is the bounded (and projected) correction tensor that is added to the baseline; it never exceeds the pre-bound correction for `correction_l1`, `correction_l2` and `none`. `pooled_correction_rms` is the realized displacement `out - B` in FP32 before the cast to the model dtype; it also contains the rounding of the addition and can therefore exceed the pre-bound correction where no bound is active (for example a correction far below the baseline's FP32 resolution). `realization_residual_rms` is the RMS of their difference. All exclude the rebalancing displacement |
 | `native_attention_rms`, `rebalance_displacement_rms` | rebalanced rows whose native attention was measured (`partitioned`) |
 | `text_mass_native`, `text_mass_adjusted` | (token, head) samples of partitioned blocks |
 | `total_displacement_rms` | output minus native attention, over every guided row whose native attention is known: correction-only blocks (where it equals the correction) and measured rebalancing |
@@ -965,6 +1248,114 @@ estimate for them. Diagnostics accumulate on the device (no per-block host
 synchronization), are transferred once per pass, add no attention
 evaluations, and change no output.
 
+### Resolution diagnostics
+
+`resolution_diagnostics` measures, at every in-window evaluation and in every
+block, the image-query partition statistics per head: sums of the image and
+text log-sum-exps `L_I`, `L_T` and their squares, and the native and
+effective (offset) text log-odds `L_T - L_I` and masses. For every text
+reference stream it records `L_R`, its log-odds and masses and the
+cancellation-free effective mass difference `p' - q'` (a reference partition
+exists only where that reference's correction coefficient is above 0). Where
+a block forms a correction, it records the baseline `B`, the pooled
+correction before projection, after projection (before the bound) and after
+the bound (`correction_bounded_rms`, the tensor added to `B`), the realized
+displacement `out - B` (`correction_rms`, which includes the FP32 rounding
+of the addition) and the RMS of their difference
+(`displacement_residual_rms`), the bound activations and mean bound factor.
+Bound monotonicity (`correction_bounded_rms <= correction_pre_bound_rms` for
+`correction_l1`, `correction_l2` and `none`) holds for the bounded
+correction, not for the realized displacement. Records carry a format
+version; the analysis rejects records of another version (re-measure). For a competition-only
+positive-anchored reference it also reports, before projection and bound,
+the competition term `c (p' - q')` and the complete mixture coefficient
+`p' + c (p' - q')` of `T - I`.
+It also keeps a per-block histogram of the native log-odds (64 bins on
+[-24, 8], edge bins clamp) and a 4 x 4 grid of normalized query positions per
+block (log-odds, `L_T`, `L_I`, summed over heads). Log-sum-exps, log-odds and
+probabilities are separate fields; their means are not interchangeable.
+`lme = L - log(N)` separates the cardinality term from the score
+distribution. A record describes one sigma: a batch whose rows have
+different sigmas is rejected.
+
+Each record also lists the route of every measured block, compared with the
+same evaluation with resolution diagnostics off (`unmeasured_execution`):
+`operator` (the block runs the same partitioned path anyway),
+`measurement_only` (no operator; the block would run its native kernel), or
+`rerouted_operator` (the block has an operator, but the unmeasured
+evaluation would execute it through its backend: `execution = auto` with no
+other consumer of partition statistics). `rerouted_blocks` lists every block
+that is not `operator`.
+
+After each pass one line per evaluation reports role, sigma, grid, token
+counts, applied offset, execution with and without the measurement and the
+number of rerouted blocks,
+mean `L_I`, `lme_image`, `L_T`, `lme_text`, mean and histogram quantiles
+(0.5-nat bins) of the log-odds, mean native and effective masses, the
+per-block range of mean log-odds and the spread over heads, each reference's
+values and effective coefficient, and the baseline and correction RMS values
+and bound activation. With `resolution_diagnostics_path` the full records are
+saved with `torch.save`, one file per pass under a unique name (timestamp
+and random id), written to a temporary name and renamed into place.
+
+**Output parity.** Measurement needs partition statistics. An `operator`
+block is measured without changing its output (bitwise). A rerouted block
+computes partition recombinations instead of its backend's kernel (with
+`partitioned_int8`, an INT8 image partition), so its output, and the input
+of every later block, can differ slightly. Diagnostics are therefore
+output-neutral only when `rerouted_blocks` is empty; keep them off for
+image-quality comparisons unless that holds for the exact configuration.
+
+Cost: reductions accumulate in FP64, chunk by chunk; the histogram and
+position grid use no global floating-point atomics; no host read is issued
+per block (not profiled on a GPU). The evaluation's
+sigmas are read once per evaluation and every record is transferred to the
+host in one copy after the pass. The reductions touch every (image token,
+head) of every measured block: their cost at high resolutions is not
+negligible and has not been measured on a GPU. `partitioned_int8` measures
+with the INT8 image log-sum-exp (approximate, within its qualification
+bound). Not available with `backend` or `backend_key_bias` execution.
+
+`Krea 2 ASAG Resolution Probe (research)` runs one measured model evaluation
+per (grid scale, sigma, noise seed) of a completed source latent with the
+connected model and conditioning, in one of two modes:
+
+- `native_attention` (default): every ASAG operator neutral (strength and
+  concept strength 0, gain 1, no text residual, no compensation, fast path
+  off), whatever the connected settings; measures native text/image
+  competition. No reference stream exists in this mode.
+- `production_asag`: the connected operator as configured, at stage
+  multiplier 1 over the full sigma range; measures its reference streams and
+  the correction it delivers. Each measurement is its own one-evaluation
+  pass over the window [0, 1]: a `pass`-domain ramp is at its start
+  multiplier at every probed sigma, and a `window`-domain ramp at `u = sigma`
+  rather than at its position in the configured window. The probe therefore
+  measures the operator at those multipliers (recorded per evaluation and
+  stated in the analysis as `ramp_semantics`), not the late evaluations of a
+  multi-step production pass or a role's own window.
+
+`native_attention` also makes every ramp neutral.
+
+The analysis groups records by provenance (experiment, mode, operator, role,
+route, text and reference streams, batch, reference tokens, source size) and
+fits,
+within each group, the slopes against `log(N)` per block, head and sigma:
+`beta = -slope` of the log-odds (quantiles over `beta`), the `L_I`, `lme`,
+`L_T` slopes, a per-position `beta` grid (empty cells excluded), and, where
+present, the reference log-odds and mass-difference slopes and the slope of
+`log` correction RMS. Its analysis is returned as JSON and, with
+`output_path`, saved with the records under unique names. Use
+`resolution_reference = fixed_tokens` for compensation inside the probe.
+
+Every probe invocation (and every sampler pass) has its own `experiment_id`,
+and records of different experiments are never pooled into one fit: prompts,
+references, checkpoints, LoRAs and source latents can differ without changing
+any other recorded field. Probe records also carry SHA-256 fingerprints of
+the positive conditioning, the reference conditioning and the source latent
+for auditing; checkpoint and LoRA weights are not fingerprinted. Pooling
+records across experiments (for example to calibrate `beta` from several
+prompts) is not supported by the analysis.
+
 ## Compatibility
 
 - Shares the NAG runtime: the same stage and window logic, ModeExplorer
@@ -976,8 +1367,8 @@ evaluations, and change no output.
   (`zero_conditioning` or `provided_conditioning`), no concept guidance, no
   rebalancing or decomposition. `image_only` (the default preset's reference)
   is rejected.
-- Model Sparse Attention (BlockSparseAttention) and multi-GPU work splitting
-  are rejected (see [Execution](#execution-and-backends)).
+- Only verified spark-attn mode is qualified from Model Sparse Attention;
+  other sparse modes and multi-GPU work splitting are rejected (see [Execution](#execution-and-backends)).
 - Batches are guided per row with one sigma weight; references are broadcast
   to the batch.
 
@@ -1001,8 +1392,8 @@ evaluations, and change no output.
 - *"... exceeds the supported effective strength"* / *"log-odds offset"*: a
   composed coefficient of the named block is too large; lower the strength,
   block multiplier or `refinement_strength_scale`.
-- *"cannot be combined with Model Sparse Attention"*: bypass the
-  BlockSparseAttention node.
+- *"cannot verify Model Sparse Attention"*: select the dense fallback first,
+  then one spark-attn patch; other sparse modes and stacked overrides remain unsupported.
 - *"partitioned execution is unavailable on ..."*: no fused log-sum-exp
   kernel passed the self-check for that device and dtype; use
   `execution = backend` and `text_attention_gain = 1`.
@@ -1045,6 +1436,30 @@ evaluations, and change no output.
 Verified on CPU with the real ComfyUI Krea 2 model code and a small randomly
 initialized model:
 
+- Per-role overrides: inheritance from the shared settings only, last-node
+  precedence per role, explicit zero versus inherit, role-local reference and
+  execution validation, configuration immutability, a planner role that
+  rebalances while refinement roles keep the shared configuration object,
+  and the legacy positional override call (window only). Ramps: exact
+  identity at (1, 1), endpoint multipliers at the first and last evaluated
+  knot of each pass, window-domain equivalence with the sigma schedule,
+  composed-offset checks, mixed-sigma rows with different multipliers
+  rejected in both domains for every ramped operator, dormant ramps neutral
+  (Spectrum forecasts, regimes and output equal to the run without them),
+  effective-zero evaluations reported as such. Delivered global/concept
+  attribution reconstructs the bounded correction for every bounded
+  normalization and projection, with its FP32 residual reported.
+- Through the Scale-Locked sampler: planner evaluations after the
+  composition-lock release leave the trajectory refinement bitwise unchanged
+  (different completed planners, identical final outputs); the
+  completed-planner first-stage source propagates them, its blend 0 is
+  bitwise the trajectory source, and its independent noise is deterministic.
+  The first stage's noise tensor is the trajectory's with the coupled source
+  and a different, single fresh draw with the independent source; later
+  stages' noise follows it with `restart_noise = coupled` and is bitwise
+  independent of the source with `restart_noise = independent`.
+  None of this measures image quality
+  ([research record](research/krea2-asag-semantic-stage-policy-2026-12-08.md)).
 - Every operator against a dense block-by-block reference implementation
   (maximum absolute error below 1e-5 in FP32), including the decomposition,
   one-sided projection and key-bias rebalancing.
@@ -1109,6 +1524,28 @@ initialized model:
 - Block, sigma and stage scheduling, FP32 window boundaries, batch
   independence, interruption cleanup, repeatability, the native apply node,
   and Spectrum forecasting with constant and ramped schedules.
+- Resolution compensation: exactly the shared text-key offset (bitwise equal
+  to the matching `text_attention_gain`, alone and with a positive-anchored
+  reference); the duplication control (restored attention and anchored
+  operator) and non-monotone competition in exact arithmetic; an equal-token
+  evaluation is bitwise native without resolving a kernel; composed offsets
+  bounded per block; the planner reference leaves the planner bitwise
+  unchanged through the sampler.
+- Stage overrides select their role and window; only -1 inherits; the
+  first-handoff experiment's guided first prediction is guided under a role
+  override that excludes the released sigma (unguided before this fix).
+- Resolution diagnostics: record statistics against direct computation (two
+  reference streams, chunking, position grid, histogram paths); correction
+  statistics leave `apply_correction` bitwise unchanged and equal the pass
+  diagnostics; bounded correction never above the pre-bound correction and
+  the realized displacement within FP32 rounding of it (near-zero,
+  cancelling and clipped corrections; attribution residual reported); bitwise output parity where every block runs its operator
+  (including `arithmetic_only`); measurement-only and mixed-route runs within
+  6e-6 of native and listed as such; mixed-sigma batches rejected; one record
+  per guided evaluation, saved under unique names.
+- Resolution probe: both measurement modes through the real model; `beta`
+  quantiles of heterogeneous exponents; provenance separation; empty cells
+  excluded.
 
 `partitioned_int8` (CPU, stand-in kernels): it is resolved only when
 requested. Its image-key kernel receives only image-over-image problems. An
@@ -1132,4 +1569,281 @@ do not run:
   one-time FP64 self-check;
 - Comfy Kitchen INT8 key-bias execution and its prepared-mask path;
 - Comfy Kitchen INT8 attention with `return_lse`;
-- the Triton LSE-only kernel on CUDA, and its time and memory effect.
+- the Triton LSE-only kernel on CUDA, and its time and memory effect;
+- the GPU cost of resolution diagnostics, and any effect of resolution
+  compensation on real images.
+
+
+
+## CUDA timeline profiling
+
+Set the process environment variable `SLRD_NVTX=final` before launching
+ComfyUI to annotate final-role predictions and partitioned ASAG attention.
+Use `SLRD_NVTX=all` for every role or unset it for normal execution.
+Other individual resolved roles (for example `planner`, `intermediate`)
+can be selected by name. CPU execution is not annotated.
+
+The NVTX ranges identify model predictions, attention blocks, image-key
+backends, positive and reference text work, token-key attention, selective
+recombination, correction construction/bounding and output writes. They
+are host ranges, not synchronized GPU timings; use CUDA kernel launch
+correlation in the profiler to measure device work. The annotations neither
+change operator math nor synchronize CUDA. Keep production timing runs
+separate from instrumented captures.
+
+### Optional fused execution and matched qualification
+
+The process setting `SLRD_ASAG_FUSION` defaults to `off`. Set it before
+starting ComfyUI. No node inputs, saved schedules or operator defaults change.
+
+* `bound` uses one Triton program per token to scale and inject contiguous
+  FP32 corrections after projection, including the two separate applications
+  of independent budgets. It supports L1 and L2, widths 16 through 8192
+  and limits 0.01 through 10. Zero corrections preserve the base.
+* `full` also fuses one shared positive-anchored competition term, including
+  continuous anchor 1 resolved to that operator. It requires identity projection,
+  a shared direction, no diagnostics or measurement record and either native
+  text or one or two executed selective partitions. The existing routing
+  decision selects subtraction or log-space recombination. Both coupled and
+  preserve-text-mass policies work with the existing overlap resolution,
+  equal-gain unions and complement handling. The first launch computes the
+  small per-head weights and stable signed mass difference. The second mixes
+  values, constructs the baseline and correction, bounds across all heads
+  and writes directly into the image slice. It applies the resolved competition
+  and reference coefficients in order. Reference text rows always propagate.
+* Other combinations keep the general arithmetic, with the standalone bound
+  where eligible. Legacy NAG, measurement slots and diagnostic reductions
+  use the reference bound. Execution requires inference on NVIDIA SM80 or
+  newer and compatible Triton (3.6 or newer). Unsupported layouts, missing
+  Triton, deterministic algorithms and capture exclude the fused launch.
+  Compiler failures reported by Triton warn and fall back. CUDA execution
+  errors propagate. The existing Spark graph exclusion still applies.
+
+The scaled bound extracts exponents including subnormals, uses the joint
+ordinary-range test and scales by two exact powers of two. Reduction trees,
+transcendental functions and final dtype rounding can cause differences.
+Use these options only after testing the installed build. The fused unit
+is one existing query span. The partition budget and its rounding remain
+unchanged. At most five FP32 scalars per head per query are live in the
+statistics buffer, separate from the attention outputs. A dispatch miss
+reuses those outputs at the original eager chunk size.
+
+For operator qualification, run from the extension directory in the same
+Python environment as ComfyUI. The first command requires pytest and
+selects native GPU execution of the kernel tests. The benchmark accepts
+a trusted post-RoPE fixture via `--fixture` (see `--help`). Use the workflow's
+actual dtype and keep ratio. The default groups model two execution partitions.
+
+```bash
+(cd tests && TRITON_INTERPRET=0 SLRD_ASAG_FUSION=off python -m pytest -q --rootdir=. --confcutdir=. test_krea2_asag_fusion.py)
+CK_SPARK_EIGH=torch SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --compare-fusion --dtype float16
+CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --dtype float16
+```
+
+The benchmark reports first invocation separately, then warmed wall,
+submission and CUDA-event samples, allocation deltas and reserved peaks.
+Submission includes any internal synchronization. The correction comparison
+holds full-length dense image and exact text partitions fixed. The image
+comparison includes grouping and uses sampled FP64 rows. Reserved peaks
+include allocator history. Compare each size in a fresh process for
+independent peaks. Check the packed-solver counts and the Kitchen routing
+comparison before drawing conclusions about the sparse crossover.
+
+For same-seed whole-workflow comparisons, export
+`SLRD_BENCH_REEXECUTE=1` before launch. This registers an always-changing
+cache fingerprint on Krea2TurboFlowAlignedRegenerate only. Remove it and
+restart after timing. Disable NVTX and tracing. Use the same frozen expanded
+prompt, reference conditioning, weights, noise, seed, sampler, steps,
+resolution ladder, dense exceptions and keep ratio throughout. Restart
+between arms with these process settings.
+
+| Arm | CK_SPARK_EIGH | SLRD_ASAG_FUSION |
+| --- | --- | --- |
+| A | torch | off |
+| B | batched | off |
+| C | torch | full |
+| D | batched | full |
+
+Record the first run separately. Discard two warmups and compare at least
+five executions per arm by median and spread. Verify fresh sampling logs,
+`spark_partition_calls`, `spark_batched_solves`, `spark_basis_fallbacks`,
+`quantized_partition_calls`, `reference_propagations`, `token_kernel_calls`,
+`fused_spans` and `fused_queries`. Fusion eligibility is per operator and
+block. A fallback is not evidence of candidate performance. With fusion
+requested, INFO messages identify operator, backend and span eligibility
+misses and standalone bound dispatch. Tensor-layout messages use metadata
+only; they do not inspect device values or synchronize CUDA.
+Use ordinary execution for end-to-end generation latency. Separately enable
+`stage_profiling` for synchronized planner, intermediate and final timings
+and allocated peaks. Compare sampling sums, elapsed generation, and energy
+integrated over equal workload boundaries when available. Keep the two
+timing regimes separate. Retain the output latent and lossless image for
+each arm. Check replay variability within A before comparing latent deltas,
+composition, identity, anatomy, texture and prompt attributes across arms.
+Keep the existing threshold, dense blocks and reference-LSE policy until
+measured throughput, numerical agreement and real images support a change.
+
+When the v1 Kitchen counters report that a requested batched basis fell
+back to the PyTorch eigensolver, the block still returns Spark attention
+and the realized route is still `spark`: both solvers return a basis of
+the same top invariant subspace, and the grouping, budget and exact
+attention over retained keys are unchanged. The counters are provenance
+for benchmark arms; a nonzero `spark_basis_fallbacks` means the arm did not
+measure the batched solver.
+
+## Matched intermediate Spark qualification
+
+Keep a qualified batched solver and full fusion enabled in both arms. Set
+`CK_SPARK_EIGH=batched`, `SLRD_ASAG_FUSION=full` and
+`SLRD_BENCH_REEXECUTE=1` before starting ComfyUI. Change only the Spark
+selector's `min_tokens` between arms. It compares the unpadded image length.
+The sigma window and dense exceptions still apply.
+
+For a 28-block model with dense blocks 0, 1 and 27, the following counts
+assume 12, 4 and 2 native predictions respectively, all eligible by sigma,
+and one active reference. Each pair is grouped Spark / dense INT8.
+
+| Image tokens | Minimum 32768 | Minimum 16384 | Fused spans and reference propagations per arm |
+| --- | --- | --- | --- |
+| 7776 | 0 / 336 | 0 / 336 | 336 each |
+| 23940 | 0 / 112 | 100 / 12 | 112 each |
+| 73926 | 50 / 6 | 50 / 6 | 56 each |
+
+Use realized native predictions to interpret the counts. Forecasts skip
+block execution. Require one batched solve per Spark call and zero basis
+fallbacks for this timing comparison. Keep the keep ratio fixed. A 5% budget
+selects 19 of 375 tiles at 23940 and 58 of 1156 at 73926 before forced
+diagonal coverage. Tail representatives and a partially filled last tile
+make realized exact coverage vary. Compare warmed same-seed repeats in
+alternating order. Use the stage log and a separate `stage_profiling` run
+for synchronized times and process-wide peak allocated and reserved GiB.
+Check intermediate reconstruction and final image quality against repeat
+variation in the dense control before lowering a production threshold.
+
+The benchmark fingerprint is a JSON string. Each new server submission
+drops the benchmark sampler's previous `is_changed` memo on a copy if a
+history prompt includes it. Direct executor callers must provide a fresh
+prompt without that memo. Unset only `SLRD_BENCH_REEXECUTE` and restart
+for ordinary caching with the optimized solver and guidance still enabled.
+
+### Isolating attention costs
+
+Run from the extension directory. Substitute the configured keep fraction.
+Start at the intermediate length. Only bracket a crossover where the result
+would change routing. For example, these commands measure a synthetic
+refinement layout and a separate reference comparison.
+
+```bash
+CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --tokens 23940 --keep .05 --routes --repeats 7 > intermediate.jsonl
+CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --tokens 23940 73926 --keep .05 --compare-reference > reference.jsonl
+```
+
+For a planner with a single union, supply its active rows and effective
+gain with `--groups` and its own `--strength`. Synthetic runs use random
+queries and expanded GQA keys and values. They can identify timing cliffs.
+Use real activations to assess approximation. A single optional capture
+requires full fusion eligibility, a single global reference, continuous
+unit-anchor competition with strength one, a unit correction L2 limit and
+the preserve-text-mass selective rewrite. Set this before a separate launch.
+
+```bash
+export SLRD_SPARK_FIXTURE="intermediate:2:$HOME/krea-intermediate-b2.pt"
+```
+
+The first qualifying call writes private prompt-derived tensors to a new
+file and synchronizes the device. Existing files are skipped. Keep the
+file local. Unset the variable and restart before measuring generation.
+Use a trusted local fixture with the matching Kitchen build.
+
+```bash
+CK_SPARK_EIGH=batched SLRD_ASAG_FUSION=off python tools/benchmark_spark_asag.py --fixture "$HOME/krea-intermediate-b2.pt" --keep .05 --routes --compare-reference > block.jsonl
+```
+
+The captured scale, effective gains, text and reference lengths and strength
+override synthetic defaults. Both image arms include preparation and LSE.
+`batched_qualified` requires v1 counters for the first call, both warmups
+and every measured call. Check `matches_timed_sample` before interpreting
+the untimed routing replay. FP64 image attention uses sampled original
+queries across all keys. The guided comparison shares exact text providers.
+`--compare-reference` times full and qualified LSE-only reference calls
+alone and with the fused writer over fixed dense image and token partitions.
+It measures coefficient and output differences. Reference text rows still
+propagate. A missing provider reports its rejection reasons. The first call
+of each arm may reuse earlier provider qualification and compilation.
+Allocator peaks include history, and unavailable allocation counters are null.
+
+A fixture qualifies one block of one evaluation. To measure every Spark
+block of a real generation, set a shadow record path before a separate
+launch.
+
+```bash
+export SLRD_SPARK_SHADOW="$HOME/krea-spark-shadow.jsonl"
+```
+
+Each block that realizes Spark also runs the image-key kernel the same block
+uses without Spark, on the same tensors, and appends one line: stage role,
+image tokens, evaluation, block, Spark minus dense LSE quantiles over all
+rows and heads, `mass_bound_p99` (a quarter of the p99 absolute LSE error,
+which bounds the change of either ASAG text mass for those rows) and the
+image output relative RMS. The image keeps the Spark result. The extra
+dense call synchronizes and holds one more image output, so unset the
+variable and restart before measuring time or memory. Summarize per stage
+and block; `outlier_blocks` lists blocks whose median error is at least
+three times the stage median.
+
+```bash
+python krea2_spark_shadow.py "$HOME/krea-spark-shadow.jsonl"
+```
+
+Compare a stage newly admitted by a lower `min_tokens` with a stage that
+already uses Spark at the same keep fraction. The newly admitted stage
+should show no larger LSE error or output error, and no outlier block.
+
+The eager correction step divides a 2²⁴-element budget by four full-width
+vectors per token. For batch one and 48 heads of width 128 this gives 682
+queries, about 16 MiB per full-width FP32 temporary. Multiple temporaries
+can coexist. The partition budget separately counts output and LSE bytes
+and rounds down to eager steps with a one-step minimum. Full fusion uses
+the resulting span directly. A projection miss logs round-trip retention
+values because any enabled non-unit retention changes the operator.
+
+Every ASAG float widget declares a `round` grid, so the frontend snaps
+stepped and dragged values to exact decimals. Values saved before the grid
+existed, or set through the API, are used exactly as stored: a retention of
+`0.9999999999999999` is not an identity projection and disables full fusion.
+Re-enter the value in the widget, or disable the projection when every
+retention is meant to be 1, to restore the identity route.
+
+For a separate trace, enable `SLRD_NVTX=all` and `CK_SPARK_NVTX=1`.
+A compatible model overlay can add `COMFY_KREA2_NVTX=1`. Summarize a
+warm Nsight Systems SQLite export with the following command.
+
+```bash
+python tools/summarize_krea2_trace.py capture.sqlite > krea2-summary.json
+```
+
+With a native Krea 2 forward range available, `native_forward_markers` reports
+how many such entries occurred inside each sampler prediction. A prediction
+can contain zero native entries when served by a forecast, or multiple
+entries when the guider evaluates several branches. Missing instrumentation
+produces no marker summary for that stage.
+
+Compare process and launch correlations, kernel counts, host synchronization
+and summed GPU durations for each stage. Overlap and launch gaps require
+separate elapsed-time measurements. Share only the summary for attribution.
+
+
+
+### Correction execution policy
+
+The optional ASAG Settings `fusion_policy` selects the correction implementation independently of the attention partition route (`execution`).
+
+| Policy | Requested implementation |
+| --- | --- |
+| `inherit` (default) | Startup default from `SLRD_ASAG_FUSION` (`bound` or `full`); eager when unset. |
+| `eager` | Eager correction arithmetic only. |
+| `bound` | Fused correction bound when supported, otherwise eager. |
+| `full` | Full correction fusion when supported, otherwise fused bound or eager. |
+| `auto` | The currently qualified full/bound/eager dispatch cascade. |
+
+The choice belongs to the immutable ASAG settings and also applies to an independently bounded token correction. Explicit choices override the startup default without altering any process-global setting. Existing saved/API workflows that omit the optional field retain their startup-default behavior. The selection never changes the attention kernel, correction coefficients, projection, or reference propagation. Backend, operand, diagnostics, gradient, and capture guards remain in force; selecting a fused implementation does not guarantee that it will execute. Pass provenance includes the requested policy and the resolved fusion request; the fused-span counter records realized full-fusion dispatch. For reproducible comparisons, choose an explicit policy and check the realized execution.
