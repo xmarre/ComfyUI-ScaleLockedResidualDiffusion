@@ -254,6 +254,11 @@
           "name": "wildcard_provenance",
           "type": "WILDCARD_PROVENANCE",
           "link": null
+        },
+        {
+          "name": "semantic_selection",
+          "type": "SEMANTIC_SELECTION_V1",
+          "link": null
         }
       ],
       "outputs": [
@@ -517,6 +522,11 @@
           "name": "asag",
           "type": "KREA2_ASAG",
           "link": 9
+        },
+        {
+          "name": "semantic_policy",
+          "type": "SEMANTIC_POLICY_V1",
+          "link": null
         }
       ],
       "outputs": [

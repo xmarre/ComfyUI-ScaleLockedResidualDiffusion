@@ -28,6 +28,93 @@ _PROVENANCE_TOOLTIP = (
     "expansion (never by searching for the text). A record of another text is rejected.")
 
 
+def _control(value, kind):
+    data = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(data, dict) or data.get("version") != 1 or data.get("kind") != kind:
+        raise ValueError(f"Expected semantic {kind} v1. Update both extensions and reconnect the Text Box.")
+    return data
+
+
+def _validated_options(node, supplied, excluded):
+    schema = node.INPUT_TYPES()
+    fields = {**schema["required"], **schema["optional"]}
+    if not isinstance(supplied, dict):
+        raise ValueError("Semantic options must be an object")
+    result = {key: spec[1]["default"] for key, spec in fields.items()
+              if key not in excluded and len(spec) > 1 and "default" in spec[1]}
+    for key, value in supplied.items():
+        if key in excluded or key not in fields:
+            raise ValueError(f"Unsupported semantic setting {key}")
+        kind, *opts = fields[key]
+        options = opts[0] if opts else {}
+        if isinstance(kind, (tuple, list)):
+            valid = value in kind
+        elif kind in ("INT", "FLOAT"):
+            valid = (type(value) in ((int,) if kind == "INT" else (float, int))
+                     and options.get("min", -1e30) <= value <= options.get("max", 1e30))
+        else:
+            valid = type(value) is {"BOOLEAN": bool, "STRING": str}.get(kind)
+        if not valid:
+            raise ValueError(f"Invalid semantic setting {key}={value!r}")
+    return {**result, **supplied}
+
+
+def _selection_key(selection):
+    return hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
+
+
+def controlled_policy(node, conditioning, policy):
+    data = _control(policy, "policy")
+    selection = _control(data["selection"], "selection")
+    opts = _validated_options(node, data["options"], {
+        "semantic_conditioning", "asag", "semantic_policy", "groups", "group_gains", "group_strengths",
+        "group_coefficients", "group_overrides"})
+    by_name = {g["name"]: g for g in data["groups"]}
+    names = {g["name"] for g in selection["groups"]}
+    if (len(by_name) != len(data["groups"]) or len(names) != len(selection["groups"])
+            or set(by_name) != names):
+        raise ValueError("Semantic policy group mismatch")
+    if type(data.get("include_inline", True)) is not bool:
+        raise ValueError("Invalid inline selection flag")
+    for item in by_name.values():
+        if type(item["enabled"]) is not bool:
+            raise ValueError("Invalid group enable flag")
+        if not isinstance(item["overrides"], dict):
+            raise ValueError("Semantic group overrides must be an object")
+    metadata = semantic.metadata_of(conditioning)
+    if metadata is None:
+        if names or not conditioning:
+            raise ValueError("Semantic policy expects annotated conditioning")
+        return {"enabled": False}
+    if metadata.selection_key != _selection_key(selection):
+        raise ValueError("Semantic policy and conditioning belong to different selections")
+    if names != {g.name for g in metadata.groups if g.source == "explicit"}:
+        raise ValueError("Semantic policy names do not match resolved explicit groups")
+    selected, lines = [], []
+    signed = opts.get("mode") == "independent_residual" and opts.get("residual_parameterization") == "signed_coefficient"
+    for resolved in metadata.groups:
+        name = resolved.name
+        item = by_name.get(name)
+        if item is None:
+            if data.get("include_inline", True):
+                selected.append(name)
+            continue
+        if not item["enabled"]:
+            continue
+        selected.append(name)
+        values = []
+        for key, value in item["overrides"].items():
+            if key not in semantic.GROUP_OVERRIDE_KEYS or not str(value) or any(c.isspace() for c in str(value)):
+                raise ValueError(f"Invalid override {key}")
+            if (signed and key in ("gain", "strength")) or (not signed and key == "coefficient"):
+                continue
+            values.append(f"{key}={value}")
+        if values:
+            lines.append(f"{name}: " + " ".join(values))
+    return dict(opts, enabled=bool(selected) and opts.get("enabled", True), groups=",".join(selected),
+                group_gains="", group_strengths="", group_coefficients="", group_overrides="\n".join(lines))
+
+
 class Krea2SemanticTextEncode:
     """CLIPTextEncode for Krea 2 with tokenizer-aligned semantic targets."""
 
@@ -67,11 +154,19 @@ class Krea2SemanticTextEncode:
                            "each annotation to its own tokens (see Krea 2 Weighted Prompt Encode). Literal "
                            "parentheses must then be written \\( and \\). Off: the text is encoded as written."}),
             "wildcard_provenance": (WILDCARD_PROVENANCE_TYPE, {"forceInput": True, "tooltip": _PROVENANCE_TOOLTIP}),
+            "semantic_selection": ("SEMANTIC_SELECTION_V1", {"forceInput": True}),
         }, "hidden": _GRAPH_HIDDEN}
 
     def encode(self, clip, text, targets, case_sensitive, whole_word, occurrences, counterfactual, replacement,
                counterfactual_groups="", inline_weights=False, wildcard_provenance=None, prompt=None,
-               unique_id=None):
+               unique_id=None, semantic_selection=None):
+        if semantic_selection is not None:
+            selection = _control(semantic_selection, "selection")
+            options = _validated_options(self, selection["options"], {
+                "text", "targets", "clip", "wildcard_provenance", "semantic_selection"})
+            result = encode_semantic(clip, text, selection=selection, wildcard_provenance=wildcard_provenance,
+                                     graph=(prompt, unique_id), **options)
+            return {"result": result[:3], "ui": {"semantic_report": [result[2]]}}
         return encode_semantic(clip, text, targets, case_sensitive=case_sensitive, whole_word=whole_word,
                                occurrences=occurrences, counterfactual=counterfactual, replacement=replacement,
                                counterfactual_groups=counterfactual_groups, inline_weights=inline_weights,
@@ -201,7 +296,7 @@ def routed_wildcard_provenance(record, text, graph, label):
 def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=True, occurrences="all",
                     counterfactual="none", replacement="", counterfactual_groups="", inline_weights=False,
                     label="Krea 2 Semantic Text Encode", neutral_metadata=False, wildcard_provenance=None,
-                    graph=None):
+                    graph=None, selection=None):
     """``(conditioning, counterfactual or None, targets_json, clean prompt)`` of one prompt.
 
     The single implementation behind both encode nodes. With ``inline_weights`` the inline annotations
@@ -228,9 +323,12 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
             if not wildcards.producer:
                 logger.info("%s: the wildcard record's producer node could not be identified in the executed "
                             "graph; it is verified against the text only", label)
-        if inline_weights or wildcards is not None:
+        bounds = ()
+        if selection is not None:
+            groups, bounds = semantic.authored_groups(selection, text, wildcards, wildcard_provenance)
+        if inline_weights or wildcards is not None or bounds:
             inline, mapping = semantic.wildcard_mapping(text, wildcards, inline_weights,
-                                                        reserved=[g.name for g in groups])
+                                                        reserved=[g.name for g in groups], extra_bounds=bounds)
         if inline is not None:
             text, annotated = inline.clean, inline.annotated
             if not inline.annotations:
@@ -254,10 +352,14 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
         metadata = semantic.resolve(clip.tokenizer, tokens, text, groups, case_sensitive=case_sensitive,
                                     whole_word=whole_word, occurrences=occurrences, inline=inline,
                                     wildcards=wildcards, mapping=mapping)
+        if selection is not None:
+            metadata = replace(metadata, selection_key=_selection_key(selection))
         conditioning, metadata = semantic.attach(conditioning, metadata)
     except semantic.SemanticUnsupported as exc:
         raise ValueError(f"{label}: {exc}") from None
     report = metadata.describe()
+    if selection is not None:
+        report["aligned_prompt"] = semantic._nfc(semantic._escape_roundtrip(text))
     other = None
     if counterfactual != "none":
         try:
@@ -551,6 +653,7 @@ class Krea2TokenGuidance:
                 "group_coefficients": ("STRING", {"default": "", "advanced": True,
                     "tooltip": "residual_parameterization=signed_coefficient: per-group coefficients "
                                "'subject=0.5, background=-1'."}),
+                "semantic_policy": ("SEMANTIC_POLICY_V1", {"forceInput": True}),
             },
         }
 
@@ -561,7 +664,26 @@ class Krea2TokenGuidance:
               partition_chunk_mb=semantic.PARTITION_CHUNK_MB, group_overrides="", mass_policy="coupled",
               consolidation="off", provenance="off", asag=None, strength=0.0, group_strengths="",
               selective_route="auto", residual_parameterization="gain", residual_coefficient=0.0,
-              group_coefficients=""):
+              group_coefficients="", semantic_policy=None):
+        if semantic_policy is not None:
+            values = locals().copy()
+            for key in ("self", "semantic_policy"):
+                del values[key]
+            values.update(controlled_policy(self, semantic_conditioning, semantic_policy))
+            result = self.apply(**values)
+            info = {"enabled": values["enabled"], "selected": values["groups"] if values["enabled"] else ""}
+            if values["enabled"]:
+                settings = result[0]
+                token = settings.asag.token_guidance
+                info["effective"] = token.describe()
+                info["eligible"] = {
+                    role: [name for (name, _, _), schedule in zip(token.active_groups, token.active_schedules)
+                           if semantic._stage_enabled(schedule.stage_scope, role, settings.asag_stage_enabled(role))]
+                    for role in krea2_nag.STAGES}
+                info["execution"] = settings.asag.execution
+                if token.mode == "selective_log_odds":
+                    info["composition"] = "Shared rows multiply odds only for simultaneous, fully active gains."
+            return {"result": result, "ui": {"semantic_settings": [json.dumps(info, indent=2)]}}
         if not enabled:
             return (asag,)
         if asag is not None and (not isinstance(asag, krea2_nag.NAGSettings) or asag.asag is None):
