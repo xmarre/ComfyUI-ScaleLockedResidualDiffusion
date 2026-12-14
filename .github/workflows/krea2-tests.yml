@@ -61,6 +61,7 @@ on:
       - "tests/test_krea2_extended_guidance.py"
       - "tests/test_krea2_wildcard_targets.py"
       - "tests/integration_krea2_wildcard_execution.py"
+      - "tests/integration_semantic_center.py"
       - "tests/smoke_benchmark_cache.py"
       - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
@@ -133,6 +134,7 @@ on:
       - "tests/test_krea2_extended_guidance.py"
       - "tests/test_krea2_wildcard_targets.py"
       - "tests/integration_krea2_wildcard_execution.py"
+      - "tests/integration_semantic_center.py"
       - "tests/smoke_benchmark_cache.py"
       - "tests/_krea2_fake_tokenizer.py"
       - "tests/smoke_krea2_semantic.py"
@@ -265,6 +267,15 @@ jobs:
           path: _impact
       - name: Wildcard targets through the real queue path (Impact handler and processor, executor, cache)
         run: python tests/integration_krea2_wildcard_execution.py --comfy-root _comfy --impact-root _impact
+      - name: Check out State Manager semantic document transport (companion integration)
+        uses: actions/checkout@v4
+        with:
+          repository: xmarre/ComfyUI-DoRA-Dynamic-LoRA-Loader
+          ref: 0e3ba64e019b55cfbbdcf020347ef61619a18c97
+          path: _dora
+          persist-credentials: false
+      - name: Semantic Control Center real queue and cache equivalence (DoRA + Impact + SLRD, CPU)
+        run: python tests/integration_semantic_center.py --comfy-root _comfy --impact-root _impact --dora-root _dora
       - name: Prompt weighting with ModeExplorer, ReDiverse and Spectrum (real ComfyUI, CPU)
         env:
           MODEEXPLORER_SCALE_LOCKED: ${{ github.workspace }}
