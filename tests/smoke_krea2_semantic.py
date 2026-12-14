@@ -293,6 +293,29 @@ def checks(torch, model, package, package_name):
     selective = token_settings(mode="selective_log_odds", gain=1.0, group_gains="id=1.3, hair=0.7",
                                execution="partitioned")
     got, (owner, stats) = run(selective)
+    selection = dict(version=1, kind="selection", template=text,
+                     options=dict(counterfactual="remove", counterfactual_groups="id"),
+                     groups=[dict(name="id", targets=[dict(mode="all", phrase="ohwx_person")]),
+                             dict(name="hair", targets=[dict(mode="selected", start=text.index("red"),
+                                                             end=text.index("red") + 8)])])
+    controlled, other, info = encode.encode(clip, text, "", True, True, "all", "none", "",
+                                            semantic_selection=selection)["result"]
+    assert torch.equal(controlled[0][0], conditioning[0][0])
+    assert torch.equal(other[0][0], counterfactual[0][0])
+    assert json.loads(info)["groups"] == json.loads(report)["groups"]
+    policy = dict(version=1, kind="policy", selection=selection,
+                  options=dict(mode="selective_log_odds", gain=1.0, execution="partitioned"),
+                  groups=[dict(name=name, enabled=True, overrides=dict(gain=value)) for name, value in groups.items()])
+    cfg = token_node.apply(controlled, **token_defaults, semantic_policy=policy)["result"][0]
+    matched, (_, matched_stats) = run(cfg, positive=controlled)
+    assert torch.equal(matched, got)
+    assert matched_stats.token_partition_calls == stats.token_partition_calls
+    for group in policy["groups"]:
+        group["enabled"] = False
+    assert token_node.apply(controlled, **token_defaults, semantic_policy=policy)["result"] == (None,)
+    summary["control_center"] = dict(max_error=float((matched - got).abs().max()),
+                                     partitions=matched_stats.token_partition_calls)
+
     ref, _ = run(None, override=dense_override)
     native, _ = run(None)
     error = float((got - ref).abs().max())

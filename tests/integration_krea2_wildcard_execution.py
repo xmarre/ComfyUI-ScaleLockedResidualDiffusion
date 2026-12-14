@@ -327,6 +327,32 @@ def graph(workflow, pid, template, seed, targets, *, mode="populate", encoder=SE
 
 # ------------------------------------------------------------------------------------------ cases
 
+def authored_execution(queue):
+    template = "waving, __wave__, red, __wave__, red"
+    workflow = Workflow()
+    workflow.node("clip", "TestKrea2Clip", {})
+    graph(workflow, "11", template, 37, "")
+    groups = []
+    for name, target in (("second", "__wave__"), ("color", "red")):
+        pos = template.rindex(target)
+        groups.append(dict(name=name, targets=[dict(mode="selected", start=pos, end=pos+len(target))]))
+    selection = dict(version=1, kind="selection", template=template, options={}, groups=groups)
+    inputs = workflow.nodes["e11"]["widgets"]
+    inputs["semantic_selection"] = json.dumps(selection)
+    result = queue.run(workflow)
+    assert result.success, result.errors
+    report = targets_capture(result, "p")
+    assert report["prompt"] == "waving, waving, red, waving, red"
+    for group, word in zip(report["groups"], ("waving", "red")):
+        occurrence, = group["occurrences"]
+        assert occurrence["start"] == report["prompt"].rindex(word)
+    selection["template"] = "foreign " + template
+    inputs["semantic_selection"] = json.dumps(selection)
+    failure = error_text(queue.run(workflow))
+    assert "traceable" in failure, failure
+    return [g["rows"] for g in report["groups"]]
+
+
 def two_generations(queue, wildcards):
     """Two queued generations with different selections: each carries its own expansion record."""
     template = "a woman, __positions__, soft light"
@@ -705,7 +731,7 @@ def main():
         "StringSubstring": nodes_string.StringSubstring,
     })
     queue = Queue(execution, server)
-    summary = {"producer_rules": producer_rules(package_name),
+    summary = {"authored": authored_execution(queue), "producer_rules": producer_rules(package_name),
                "route_rules": route_rules(package_name, wildcards),
                "routed_execution": routed_execution(queue),
                "two_generations": two_generations(queue, wildcards),
