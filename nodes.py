@@ -14,6 +14,7 @@ import comfy.model_base
 from .slrd_core import build_nested_noise, clone_latent, full_lock_prefix_length, init_scale_lock_state, latent_target_hw_from_megapixels, intermediate_stage_hw, parse_stage_megapixels, plan_stage_megapixels, resize_4d_tensor, resize_mask
 from .resolution import DISPLAY_NAME as RESOLUTION_DISPLAY_NAME, MAX_MEGAPIXELS, NODE_ID as RESOLUTION_NODE_ID, ResolutionSelectorUncapped
 from .diagnostic_load import SLRDLoadKrea2HandoffDiagnostics
+from .krea2_seed_variance import Krea2SemanticSeedVariance
 from .krea2_flow import patch_lattice_metrics, remove_patch_lattice
 from . import krea2_nag
 from .asag_nodes import ASAG_TYPE, NODE_CLASS_MAPPINGS as ASAG_NODE_CLASS_MAPPINGS, \
@@ -2776,6 +2777,7 @@ NODE_CLASS_MAPPINGS = {
     "ScaleLockedDetailerHookProvider": ScaleLockedDetailerHookProvider,
     "SLRDLoadKrea2HandoffDiagnostics": SLRDLoadKrea2HandoffDiagnostics,
     "Krea2SpectralCalibration": Krea2SpectralCalibration,
+    "Krea2SemanticSeedVariance": Krea2SemanticSeedVariance,
     **ASAG_NODE_CLASS_MAPPINGS,
 }
 
@@ -2790,6 +2792,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ScaleLockedDetailerHookProvider": "Scale-Locked Detailer Hook Provider",
     "SLRDLoadKrea2HandoffDiagnostics": "Scale-Locked Load Krea 2 Handoff Diagnostics",
     "Krea2SpectralCalibration": "Krea 2 Spectral Calibration (Scale-Locked)",
+    "Krea2SemanticSeedVariance": "Krea 2 Semantic Seed Variance (Scale-Locked)",
     **ASAG_NODE_DISPLAY_NAME_MAPPINGS,
 }
 
