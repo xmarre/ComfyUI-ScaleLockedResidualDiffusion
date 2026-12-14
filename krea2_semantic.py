@@ -138,6 +138,7 @@ class SemanticUnsupported(ValueError):
 class TargetGroup:
     name: str
     phrases: tuple
+    selectors: tuple = ()
 
 
 def parse_targets(text: str) -> tuple:
@@ -772,6 +773,7 @@ class SemanticMetadata:
     annotated_prompt: str = ""
     # Verified wildcard expansion record of the processed prompt (None: no record connected).
     wildcards: Optional[WildcardProvenance] = None
+    selection_key: str = ""
 
     def group(self, name: str) -> ResolvedGroup:
         for g in self.groups:
@@ -917,14 +919,14 @@ class _Alignment:
 
 
 def wildcard_mapping(processed: str, provenance: Optional[WildcardProvenance], inline_weights: bool,
-                     reserved=()):
+                     reserved=(), extra_bounds=()):
     """``(inline prompt or None, map)`` for a processed prompt with a verified expansion record.
 
     ``map(position)`` gives the tokenized-text position of a processed-text boundary (None inside
     syntax). With ``inline_weights`` the inline annotations are parsed with every expansion protected
     as data, so an expansion's ``(``, ``)`` or ``:`` is literal text.
     """
-    bounds = set()
+    bounds = set(extra_bounds)
     if provenance is not None:
         for e in provenance.expansions:
             bounds.update((e.start, e.end))
@@ -947,6 +949,97 @@ def wildcard_mapping(processed: str, provenance: Optional[WildcardProvenance], i
     return None, lambda k: None if esc_map[k] is None else nfc_map[esc_map[k]]
 
 
+def authored_groups(selection, processed, provenance, record):
+    """Project code point ranges through verified top-level substitutions only."""
+    template = selection["template"]
+    if not isinstance(template, str):
+        raise SemanticUnsupported("expected a plain semantic template")
+    groups, names, bounds = [], set(), set()
+    offsets = None
+    for item in selection["groups"]:
+        name = item["name"]
+        if not _NAME.fullmatch(name) or name in names:
+            raise SemanticUnsupported(f"invalid or duplicate semantic group {name!r}")
+        names.add(name)
+        selectors = []
+        for target in item["targets"]:
+            mode = target["mode"]
+            if mode not in ("selected", "first", "all"):
+                raise SemanticUnsupported("unknown occurrence mode")
+            if "phrase" in target:
+                if mode == "selected":
+                    raise SemanticUnsupported("selected occurrence requires an anchor")
+                phrase = target["phrase"]
+            else:
+                a, b = target["start"], target["end"]
+                if type(a) is not int or type(b) is not int or not 0 <= a < b <= len(template):
+                    raise SemanticUnsupported("invalid semantic range")
+                phrase = template[a:b]
+            if not isinstance(phrase, str) or not phrase.strip():
+                raise SemanticUnsupported("empty semantic target")
+            if mode != "selected":
+                selectors.append((phrase, mode, None))
+                continue
+            if offsets is None:
+                offsets = _source_offsets(template, processed, provenance, record)
+            if a not in offsets or b not in offsets:
+                raise SemanticUnsupported("select the entire wildcard reference")
+            start, end = offsets[a], offsets[b]
+            bounds.update((start, end))
+            selectors.append((phrase, mode, (start, end)))
+        if selectors:
+            groups.append(TargetGroup(name, tuple(t[0] for t in selectors), tuple(selectors)))
+    return tuple(groups), bounds
+
+
+def _source_offsets(template, processed, provenance, record):
+    if provenance is None:
+        if template != processed:
+            raise SemanticUnsupported("template changed without verified expansion provenance")
+        return {k: k for k in range(len(template) + 1)}
+    data = json.loads(record)
+    if (not provenance.producer or provenance.untraceable or
+            data.get("source_sha256") != hashlib.sha256(template.encode()).hexdigest()):
+        raise SemanticUnsupported("exact selection requires traceable expansions from this template and producer")
+    src, dst = 0, provenance.routed_offset
+    offsets = {}
+    for e in sorted((e for e in provenance.expansions if e.parent is None), key=lambda e: e.start):
+        stop = src + e.start - dst
+        if (stop < src or template[src:stop] != processed[dst:e.start] or
+                not template.startswith(e.token, stop)):
+            raise SemanticUnsupported("cannot prove wildcard source position after transformation")
+        offsets.update((k, dst + k - src) for k in range(src, stop + 1))
+        src, dst = stop + len(e.token), e.end
+    if dst + len(template) - src != provenance.routed_offset + data["text_length"] or not processed.startswith(template[src:], dst):
+        raise SemanticUnsupported("the template does not reconstruct the verified wildcard output")
+    offsets.update((k, dst + k - src) for k in range(src, len(template) + 1))
+    return offsets
+
+
+def _authored_spans(user, group, case_sensitive, whole_word, wildcards, mapping):
+    spans = []
+    for phrase, mode, span in group.selectors:
+        if span is None:
+            spans.extend(_phrase_spans(user, TargetGroup(group.name, (phrase,)), case_sensitive=case_sensitive,
+                                       whole_word=whole_word, occurrences=mode, wildcards=wildcards, mapping=mapping))
+            continue
+        a, b = map(mapping, span)
+        if a is None or b is None or not user[a:b].strip():
+            raise SemanticUnsupported(f"{group.name}: selection inside syntax or empty after processing")
+        key = wildcard_key(phrase)
+        if key is not None:
+            if wildcards is None:
+                raise SemanticUnsupported("connect wildcard_provenance for wildcard targets")
+            matches = [s for s in _expansion_spans(user, wildcards, mapping, group.name, phrase, key, "all")
+                       if s[3].parent is None and (s[3].start, s[3].end) == span]
+            if len(matches) != 1:
+                raise SemanticUnsupported("no unique expansion at selected reference")
+            spans.extend(matches)
+        else:
+            spans.append((phrase, a, b, None))
+    return spans
+
+
 def _phrase_spans(user: str, group, *, case_sensitive: bool, whole_word: bool, occurrences: str,
                   wildcards=None, mapping=None) -> list:
     """(label, start, end, expansion or None) of every selected occurrence of an explicit target group.
@@ -954,6 +1047,8 @@ def _phrase_spans(user: str, group, *, case_sensitive: bool, whole_word: bool, o
     A phrase that is one wildcard reference selects that wildcard's recorded expansions (``wildcards``,
     ``mapping``: the verified record and its position map); other phrases are matched as text.
     """
+    if group.selectors:
+        return _authored_spans(user, group, case_sensitive, whole_word, wildcards, mapping)
     flags = 0 if case_sensitive else re.IGNORECASE
     spans = []
     for phrase in group.phrases:
