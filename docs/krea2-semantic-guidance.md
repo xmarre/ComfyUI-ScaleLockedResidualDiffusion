@@ -821,3 +821,25 @@ LoRA or DoRA. Tests cover:
   until the protocol above has been run.
 - Whether the attention mass of the target tokens is the dominant carrier of a LoRA's
   identity. The localization probe and arm E test this.
+
+## Structured State Text Box inputs
+
+[Control Center workflow](../workflows/semantic-center.json) · [API graph](../workflows/semantic-center.api.json)
+
+The optional SEMANTIC_SELECTION_V1 and SEMANTIC_POLICY_V1 sockets accept direct links from the corresponding outputs of a compatible DoRA State Manager Text Box. Manual workflows keep their existing widgets. Connect both links after importing an existing configuration in the Text Box. Keep the encoder's text input, provenance link and CLIP unchanged. Use the same positive conditioning for guidance and sampling. The examples use the advanced workflow's model and companion node requirements. Select the locally installed model filenames.
+
+For a wildcard prompt, route the text output through ImpactWildcardProcessor and connect both outputs to the semantic encoder. An exact selection requires verified provenance including source_sha256, a verified producer, ordered top-level expansions, and an exact reconstruction of the output from those substitutions and unchanged gaps. Nested expansions stay part of their parent's span. Unsupported transformations, untraceable substitutions and ambiguous boundaries raise errors. Use a dynamic first or all selector when that is the intended semantics. Dynamic selectors do not require reconstructing the processed text, but if the provenance supplies a source_sha256, it must match the authored template. Legacy records without a source digest remain usable for dynamic matching. Never substitute a literal occurrence for a missing reference.
+
+### API
+
+The queue bridge projects linked inputs to canonical JSON before execution. A standalone SLRD caller can supply the projected JSON strings directly without installing DoRA.
+
+- Selection has version 1, kind selection, template, options and groups. Each group has a unique name and targets. Each target has mode selected, first or all and half-open Unicode code point offsets start and end in template. First and all also accept a phrase instead of offsets. Encoder options use the node input names for matching, counterfactual editing and inline weights.
+- Policy has version 1, kind policy, the matching selection, options, optional include_inline and groups. Each group has name, enabled and overrides. Overrides use the supported group_overrides keys. Omit a key to inherit. The effective parameter is gain, strength or coefficient according to the operator. Global options use Token Guidance widget names. The selection fingerprint must match the conditioning. An empty active set passes ASAG through.
+- Changing policy alone leaves encoder inputs unchanged. ComfyUI can evict results independently. The resolved report includes the normalized aligned_prompt for occurrence offsets. The settings report gives stage eligibility before sigma and block restrictions. Shared rows can multiply selective odds when simultaneously active. Signed residual coefficients use their own composition rule.
+
+### Matched-seed validation
+
+Load krea2-advanced.json and semantic-center.json separately. Keep the model files, LoRAs, seed, latent dimensions, sampler, steps, stage schedule, ASAG controls and backend identical. Inspect the same six groups, selected rows, token IDs, fingerprints and effective group schedules. Compare the sampler's stage receipts and realized Spark route, then compare lossless outputs. For the wildcard case add the same processor, seed and template to both graphs and verify the actual expanded prompt and expansion IDs first. Use a distinct output prefix for each run. A different expansion or backend invalidates a matched comparison.
+
+The CPU queue harness tests/integration_semantic_center.py takes --comfy-root, --impact-root and --dora-root. It uses ComfyUI's tokenizer and executor with a deterministic test encoder. tests/smoke_krea2_semantic.py exercises the tiny model and matched conditioning, counterfactual and sampling paths. Neither establishes production GPU or image equivalence.

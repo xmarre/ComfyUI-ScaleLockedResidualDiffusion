@@ -1028,3 +1028,7 @@ What is not implemented yet:
 - `js/krea2_semantic_widgets.js` - frontend helper that greys out inapplicable Token Guidance controls
 - `krea2_response_probe.py` - LoRA response and contextual localization probes
 - `slrd_core.py` - algorithm core, nested noise, latent resizing, residual locking, trajectory helpers
+
+### State Text Box integration
+
+[Structured semantic selection and guidance](docs/krea2-semantic-guidance.md#structured-state-text-box-inputs) includes example UI and API workflows, occurrence alignment, cache boundaries and matched-seed validation.
