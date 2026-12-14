@@ -506,3 +506,28 @@ def test_impact_multiselect_expansion_cannot_inject_inline_weight(impact):
     assert json.loads(rec)["untraceable"][0]["token"] == "__descriptions__"
     with pytest.raises(sem.SemanticUnsupported, match="unknown output boundaries"):
         encode(text, "", rec, inline=True)
+
+
+@pytest.mark.parametrize("mode", ["first", "all"])
+def test_authored_dynamic_selector_rejects_foreign_source(mode):
+    template = "red, __wave__"
+    text = "red, waving"
+    rec = record(text, [("__wave__", *span(text, "waving"), None)], source=template)
+    provenance = sem.parse_wildcard_provenance(rec, text)
+    selection = dict(template=template, groups=[
+        dict(name="pose", targets=[dict(mode=mode, phrase="__wave__")])])
+    groups, bounds = sem.authored_groups(selection, text, provenance, rec)
+    assert groups[0].selectors == (("__wave__", mode, None),)
+    assert not bounds
+
+    # The processor's text and provenance agree with each other, and the target
+    # name exists in both templates. A foreign document must still be rejected.
+    foreign = dict(selection, template="blue, __wave__")
+    with pytest.raises(sem.SemanticUnsupported, match="another source template"):
+        sem.authored_groups(foreign, text, provenance, rec)
+
+    # Legacy provenance without a source digest still supports dynamic targets.
+    legacy = json.loads(rec)
+    del legacy["source_sha256"]
+    legacy = json.dumps(legacy)
+    assert sem.authored_groups(selection, text, sem.parse_wildcard_provenance(legacy, text), legacy)[0] == groups

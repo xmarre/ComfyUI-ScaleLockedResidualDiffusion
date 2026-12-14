@@ -23,6 +23,24 @@ function setActive(node, name, active) {
 }
 
 function refresh(node) {
+    const encoder = node.comfyClass === "Krea2SemanticTextEncode";
+    const port = encoder ? "semantic_selection" : "semantic_policy";
+    const linked = node.inputs?.some(input => input.name === port && input.link != null);
+    for (const w of node.widgets || []) {
+        if (encoder && w.name === "text") continue;
+        if (linked && !w.__semanticBackup) {
+            w.__semanticBackup = {label: w.label, disabled: w.disabled};
+            w.label = (w.label || w.name) + " (Text Box)";
+            w.disabled = true;
+        } else if (!linked && w.__semanticBackup) {
+            Object.assign(w, w.__semanticBackup);
+            delete w.__semanticBackup;
+        }
+    }
+    if (linked || encoder) {
+        node.setDirtyCanvas?.(true, true);
+        return;
+    }
     const mode = widget(node, "mode")?.value;
     const residual = mode === "independent_residual";
     for (const name of RESIDUAL_ONLY) setActive(node, name, residual);
@@ -44,7 +62,13 @@ function refresh(node) {
 app.registerExtension({
     name: "ScaleLocked.Krea2SemanticWidgets",
     nodeCreated(node) {
-        if (node.comfyClass !== "Krea2TokenGuidance") return;
+        if (!["Krea2TokenGuidance", "Krea2SemanticTextEncode"].includes(node.comfyClass)) return;
+        const connections = node.onConnectionsChange;
+        node.onConnectionsChange = function (...args) {
+            const result = connections?.apply(this, args);
+            queueMicrotask(() => refresh(node));
+            return result;
+        };
         for (const name of ["mode", "budget", "projection", "residual_parameterization"]) {
             const w = widget(node, name);
             if (!w) continue;

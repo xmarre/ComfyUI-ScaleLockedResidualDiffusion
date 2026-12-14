@@ -168,6 +168,10 @@
       [
         "wildcard_provenance",
         "WILDCARD_PROVENANCE"
+      ],
+      [
+        "semantic_selection",
+        "SEMANTIC_SELECTION_V1"
       ]
     ],
     "widgets": [
@@ -205,6 +209,10 @@
       [
         "asag",
         "KREA2_ASAG"
+      ],
+      [
+        "semantic_policy",
+        "SEMANTIC_POLICY_V1"
       ]
     ],
     "widgets": [
