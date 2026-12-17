@@ -1401,7 +1401,7 @@ _VALID_FIRST_STAGE = dict(source="completed_planner_independent_noise", blend=1.
     ({"upscale": "bicubic"}, "first_stage_upscale"),
     ({"start_sigma": 1.0}, "first_stage_start_sigma"),
     ({"start_sigma": -0.1}, "first_stage_start_sigma"),
-    ({"euler": False}, "Euler"),
+    ({"euler": False, "blend": 0.5}, "Euler"),
     ({"band_locks": True}, "coarse_lock_strength"),
     ({"compare_first_handoff": True}, "compare_first_handoff"),
     ({"source": "trajectory"}, "completed-planner"),

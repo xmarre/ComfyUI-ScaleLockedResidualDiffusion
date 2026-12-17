@@ -474,8 +474,8 @@ class Krea2TurboFlowAlignedRegenerate:
                                               "highres_min_step_fraction controls their minimum relative step budget. "
                                               "Other modes may distribute or reuse parts of the schedule."}),
                 "composition_lock_sigma": ("FLOAT", {"default": 0.65, "min": 0.0, "max": 1.0, "step": 0.01,
-                    "tooltip": "Target steps starting above this noise level reuse the complete planner prediction, "
-                               "so the high-resolution pass cannot form a second, displaced composition. "
+                    "tooltip": "Trajectory steps above this level use planner predictions. Completed sources "
+                               "start at the first knot at or below it unless an explicit start is set. "
                                "Lower values keep more planner structure; 1.0 disables the full lock. "
                                "The 0.65 default was used with 12-step 3.5 MP -> 16.78 MP trajectory tests; "
                                "smaller outputs or other samplers may need a different release point."}),
@@ -729,34 +729,20 @@ class Krea2TurboFlowAlignedRegenerate:
                                "nag_* widgets for this run; nag_enabled must be off. Requires cfg 1.0."}),
                 "first_stage_source": (["trajectory", "completed_planner_coupled_noise",
                                         "completed_planner_independent_noise"], {"default": "trajectory",
-                    "tooltip": "Experimental. Clean source of the first trajectory stage at the composition-lock "
-                               "release. trajectory (default): the clean state of the composition-locked planner "
-                               "prefix; planner evaluations after the release do not reach the refinement. "
-                               "completed_planner_*: the completed planner latent (blended by first_stage_blend), "
-                               "with the same first-stage release sigma, schedule and evaluation count (first_stage_steps and "
-                               "first_stage_start_sigma change those explicitly). Later "
-                               "stages restart from the changed stage output; under trajectory_auto their restart "
-                               "sigmas and step counts can change too (regeneration_mode trajectory keeps them "
-                               "fixed). coupled_noise keeps the trajectory's planner-lifted noise (isolates the "
-                               "source; the noise is correlated with the noise that produced the completed planner); "
-                               "independent_noise draws fresh forward noise (an ordinary restart), which coupled "
-                               "restart_noise carries into later stages. Needs a trajectory "
-                               "mode with an intermediate stage, the Euler first-stage sampler and zero coarse/mid "
-                               "lock strengths."}),
+                    "tooltip": "trajectory keeps the composition-locked prefix. A completed planner starts the "
+                               "selected solver with fresh history at release or first_stage_start_sigma. "
+                               "coupled_noise shares planner noise and increment streams. independent_noise "
+                               "uses separate streams. Both need an intermediate trajectory stage and zero "
+                               "coarse/mid locks. Later adaptive stages can change with the first output."}),
                 "first_stage_blend": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05,
-                    "tooltip": "completed_planner_* only: C_release + blend * (C_completed - C_release) in the clean "
-                               "latent space; 1 is the completed planner, 0 the trajectory source."}),
+                    "tooltip": "completed_planner_* only. 1 uses the enlarged completed planner with any listed "
+                               "solver. Lower values require Euler to blend with the trajectory clean state at "
+                               "release. 0 uses only that state."}),
                 "first_stage_steps": ("INT", {"default": 0, "min": 0, "max": 64,
-                    "tooltip": "Experimental. 0 (default): the first trajectory stage integrates the planner "
-                               "schedule's suffix after the composition-lock release, exactly as before. N > 0: it "
-                               "takes N intervals from the same start sigma to 0, uniform in flow time (the simple "
-                               "scheduler's spacing), without raising the start noise. The planner, the clean source, "
-                               "the noise and the start sigma are unchanged; the first stage makes N model "
-                               "evaluations. Later stages restart from the changed output; under trajectory_auto "
-                               "their restart sigmas and step counts can change, still bounded by the planner "
-                               "release sigma. Needs a trajectory mode with an intermediate stage, the Euler "
-                               "first-stage sampler and zero coarse/mid lock strengths; an infeasible grid is "
-                               "rejected before sampling."}),
+                    "tooltip": "0 keeps the planner knots. N > 0 builds N intervals uniform in flow time from "
+                               "the first-stage start sigma to zero. PECE may make extra evaluations. Requires "
+                               "an intermediate trajectory stage, zero coarse/mid locks and either Euler or "
+                               "a completed planner with first_stage_blend 1."}),
                 "first_stage_upscale": (["interpolate", "configured"], {"default": "interpolate",
                     "tooltip": "Experimental; completed_planner_* only. Enlargement of the completed planner to the "
                                "first stage's grid. interpolate (default): bilinear interpolation, exactly as "
