@@ -192,8 +192,12 @@ def main():
         nodes_module._report_krea2_nag = lambda request, context=None: (requests.append(request), original_report(request, context))[1]
         try:
             run(asag=ramped, first_stage_steps=4)
+            run(asag=ramped, first_stage_steps=4, highres_sampler_name="er_sde",
+                first_stage_source="completed_planner_independent_noise")
         finally:
             nodes_module._report_krea2_nag = original_report
+        assert len(requests) >= 2
+        assert len(next(o for o in requests[-2].owners if o.stage_role == "intermediate").stats.evaluations) == 4
         intermediate = next(o for o in requests[-1].owners if o.stage_role == "intermediate")
         entries = intermediate.stats.evaluations
         assert len(entries) == 4, entries
