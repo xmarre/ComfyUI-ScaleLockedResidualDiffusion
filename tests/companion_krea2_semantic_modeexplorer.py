@@ -313,3 +313,28 @@ def test_real_selector_stage_crossover(spark_model, scale_locked, monkeypatch):
         assert eligible(threshold, window) == eligible(73926, window) == sparse
         assert eligible(23940, window) == (sparse if threshold == 16384 else [])
         assert eligible(73926, patch.sigma_start + 1.) == []
+
+
+@pytest.mark.parametrize("solver", ["er_sde", "sa_solver_pece"])
+def test_first_only_planner_with_completed_restart(caplog, model, scale_locked, solver):
+    mappings, _, _, cond, settings = scale_locked
+    guided, = ModeExplorer().apply(model, mode="Early Structural (B0)", diagnostics=True)
+    caplog.set_level(logging.INFO)
+    with torch.inference_mode():
+        output, _, _ = mappings["Krea2TurboFlowAlignedRegenerate"]().sample(
+            spectrum(guided), cond, [[torch.zeros_like(cond[0][0][:, :3]), {}]],
+            {"samples": torch.zeros(1, 16, 1, 24, 28)}, 902, .01, 0., 0.,
+            steps=12, sampler_name="er_sde", highres_sampler_name=solver,
+            stage_megapixels="0.02", composition_lock_sigma=.6, asag=settings,
+            first_stage_source="completed_planner_independent_noise", first_stage_steps=5)
+    assert torch.isfinite(output["samples"]).all()
+    active = [r for r in traces(caplog) if r.get("feature_attempts")]
+    assert len(active) == 1 and active[0]["stage"] == "planner", active
+    reports = logs(caplog, "Spectrum Krea 2 summary: ")
+    assert [r["stage"] for r in reports] == ["planner", "highres", "highres"]
+    # ModeExplorer counts every eligible proposal, including unapplied proposals.
+    assert [(r["stage"], d["step"]) for r in reports for d in r["denoiser_decisions"]
+            if d.get("feature_edit_attempted")] == [("planner", 0)]
+    assert all(r["fallback"] is None and r["denoiser_decisions"][0]["route"] == "actual" for r in reports)
+    assert reports[1]["denoiser_calls"] == (9 if solver == "sa_solver_pece" else 5)
+    assert CURRENT.get() is None
