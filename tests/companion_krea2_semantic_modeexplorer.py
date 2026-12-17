@@ -320,13 +320,22 @@ def test_first_only_planner_with_completed_restart(caplog, model, scale_locked, 
     mappings, _, _, cond, settings = scale_locked
     guided, = ModeExplorer().apply(model, mode="Early Structural (B0)", diagnostics=True)
     caplog.set_level(logging.INFO)
-    with torch.inference_mode():
-        output, _, _ = mappings["Krea2TurboFlowAlignedRegenerate"]().sample(
-            spectrum(guided), cond, [[torch.zeros_like(cond[0][0][:, :3]), {}]],
-            {"samples": torch.zeros(1, 16, 1, 24, 28)}, 902, .01, 0., 0.,
-            steps=12, sampler_name="er_sde", highres_sampler_name=solver,
-            stage_megapixels="0.02", composition_lock_sigma=.6, asag=settings,
-            first_stage_source="completed_planner_independent_noise", first_stage_steps=5)
+    outputs = []
+    with torch.inference_mode(), torch.random.fork_rng(devices=[]):
+        for ambient in (23, 971):
+            caplog.clear()
+            torch.random.default_generator.manual_seed(ambient)
+            before = torch.get_rng_state()
+            output, _, _ = mappings["Krea2TurboFlowAlignedRegenerate"]().sample(
+                spectrum(guided), cond, [[torch.zeros_like(cond[0][0][:, :3]), {}]],
+                {"samples": torch.zeros(1, 16, 1, 24, 28)}, 902, .01, 0., 0.,
+                steps=12, sampler_name="er_sde", highres_sampler_name=solver,
+                stage_megapixels="0.02", composition_lock_sigma=.6, asag=settings,
+                first_stage_source="completed_planner_independent_noise", first_stage_steps=5)
+            assert torch.equal(before, torch.get_rng_state())
+            assert CURRENT.get() is None
+            outputs.append(output["samples"].clone())
+    assert torch.equal(*outputs)
     assert torch.isfinite(output["samples"]).all()
     active = [r for r in traces(caplog) if r.get("feature_attempts")]
     assert len(active) == 1 and active[0]["stage"] == "planner", active

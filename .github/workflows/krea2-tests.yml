@@ -17,6 +17,11 @@ on:
       - "nodes.py"
       - "diagnostic_load.py"
       - "tests/test_diagnostic_load.py"
+      - "workflows/first-stage/**"
+      - "workflows/krea2-basic.api.json"
+      - "workflows/krea2-advanced.api.json"
+      - "tools/first_stage_matrix.py"
+      - "tests/smoke_first_stage_matrix.py"
       - "workflows/krea2-handoff-diagnostics.json"
       - "workflows/krea2-nag.api.json"
       - "resolution.py"
@@ -90,6 +95,11 @@ on:
       - "nodes.py"
       - "diagnostic_load.py"
       - "tests/test_diagnostic_load.py"
+      - "workflows/first-stage/**"
+      - "workflows/krea2-basic.api.json"
+      - "workflows/krea2-advanced.api.json"
+      - "tools/first_stage_matrix.py"
+      - "tests/smoke_first_stage_matrix.py"
       - "workflows/krea2-handoff-diagnostics.json"
       - "workflows/krea2-nag.api.json"
       - "resolution.py"
@@ -249,6 +259,13 @@ jobs:
         run: python tests/smoke_krea2_asag_resolution.py --comfy-root _comfy
       - name: Exercise per-role ASAG policies, operator ramps and the first-stage handoff
         run: python tests/smoke_krea2_asag_stage_policy.py --comfy-root _comfy
+      - name: Validate first-stage comparison graphs and latent dimensions
+        run: python tests/smoke_first_stage_matrix.py --comfy-root _comfy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Krea2-first-stage-validation
+          path: workflows/first-stage/
+          if-no-files-found: error
       - name: Compare completed first stages with direct ComfyUI integration
         run: python tests/smoke_krea2_solver_start.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Exercise independent planner and high-resolution sampler selection

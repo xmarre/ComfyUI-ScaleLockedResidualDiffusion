@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 import sys
-import time
+from itertools import product
 from unittest.mock import patch
 
 import smoke_krea2_nag as harness
@@ -70,9 +70,8 @@ def main():
                         if cb:
                             cb(i, denoised, x, total)
                     kw["callback"] = callback
-                start = time.perf_counter()
                 out = sample(noise, latent_image, sampler, sigmas, **kw)
-                passes.append((noise, latent_image, sigmas, kw["seed"], out, inc, time.perf_counter() - start))
+                passes.append((noise, latent_image, sigmas, kw["seed"], out, inc))
                 return out
             guider.sample = capture
             return guider
@@ -86,10 +85,10 @@ def main():
                         sa_sde_end_percent=.95, er_sde_s_noise=amplitude, first_stage_source=source,
                         first_stage_steps=steps, restart_noise="independent", **extra)
         planner, stage, final = passes
-        noise, clean, grid, detail_seed, result, inc, elapsed = stage
+        noise, clean, grid, detail_seed, result, inc = stage
         release = rt.full_lock_prefix_length(planner[2].tolist(), .60)
         if not steps:
-            assert torch.equal(grid, planner[2][release:])
+            assert torch.equal(grid, planner[2][release:]) and len(grid) == 5
         else:
             assert len(grid) == steps + 1 and grid[0] == extra.get("first_stage_start_sigma", planner[2][release])
         n = len(grid) - 1
@@ -141,13 +140,28 @@ def main():
             for x, y in zip(actual, expected):
                 torch.testing.assert_close(x, y, rtol=0, atol=0)
         torch.testing.assert_close(result, out, rtol=0, atol=0)
-        print(solver, order, source, n, len(trace), len(draws), round(elapsed*1000, 2), "ms")
-        return result, noise
+        return result, noise, planner[4], final[4]
 
+    # Both grids must exercise history, including stochastic coupled restarts.
+    cases = 0
+    for solver, source, steps, batch in product(rt.KREA2_SAMPLERS, (fresh, coupled), (0, 5), (1, 2)):
+        check(solver, source=source, steps=steps, batch=batch)
+        cases += 1
+    print(f"{cases} solver/source/grid/batch cases matched native ComfyUI")
     for solver in rt.KREA2_SAMPLERS:
-        check(solver)
         check(solver, source=coupled, steps=1)
-    first, z = check("er_sde", 1, steps=0, batch=2)
+    # Exercise complete runs under unrelated ambient streams. Compare the
+    # planner, first solve, forward field and downstream output, bit for bit.
+    for solver in ("er_sde", "sa_solver_pece", "euler"):
+        runs = []
+        with torch.random.fork_rng(devices=[]):
+            for ambient in (23, 971):
+                torch.random.default_generator.manual_seed(ambient)
+                before = torch.get_rng_state()
+                runs.append(check(solver, 1, steps=0))
+                assert torch.equal(before, torch.get_rng_state()), solver
+        assert all(torch.equal(a, b) for a, b in zip(*runs, strict=True)), solver
+    first, z, *_ = check("er_sde", 1, steps=0, batch=2)
     try:
         check("er_sde", 1, steps=0, batch=2, interrupt=True)
     except InterruptedError:
