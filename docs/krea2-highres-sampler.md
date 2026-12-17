@@ -53,8 +53,8 @@ keeps the planner native with any sampler.
   per pass from the run seed and absolute step index, independently of which
   solver other passes use. The planner result does not depend on the
   high-resolution or final sampler.
-- The composition-lock release and the first stage's handoff (closed-form for
-  Euler, native integration of the locked prefix otherwise) are planned with
+- The composition-lock release and the trajectory handoff (closed form for
+  Euler, native prefix replay for other trajectory solvers) are planned with
   the sampler of the first refinement stage: `highres_sampler_name` with
   intermediate stages, `final_sampler_name` for a single refinement pass.
   SA-Solver and ER-SDE offset only the first flow sigma. Later stages restart
@@ -204,55 +204,110 @@ option, and the production comparison procedure, are in
 
 ## First trajectory stage source (`first_stage_source`, experimental)
 
-The first trajectory stage starts at the composition-lock release sigma
-`s_r` from `x = s_r * noise + (1 - s_r) * C`, where the default
-(`trajectory`) clean component `C_r` is the clean state of the
-composition-locked planner prefix: the planner predictions before the
-release, resized to the stage grid, combined by the flow Euler recurrence.
-Planner evaluations after the release change the completed planner but never
-this state; with zero coarse and mid lock strengths they reach no later stage
-either. (Band locks, when enabled, read planner predictions after the
-release.)
+The release is the first evaluated knot at or below the composition lock.
+The ladder needs at least one locked interval and one released interval.
+Use a trajectory mode with an intermediate stage. A single target pass
+still uses the trajectory path. The default source is unchanged.
 
-`first_stage_source` replaces `C_r` for experiments. The first stage keeps
-its release sigma, schedule and evaluation count unless `first_stage_steps`
-or `first_stage_start_sigma` (below) change them explicitly; the restart
-policy is unchanged. Later stages are not held fixed: each restarts from the completed
-output of the stage below, which the source changes. Under
-`trajectory_auto` the restart sigma and evaluation count of every later stage
-are selected from that completed output, so a different source can also
-select a different later schedule and evaluation count. With
-`regeneration_mode = trajectory` every later stage restarts at the release
-sigma with the configured schedule, so the schedule is the same for every
-source (only the stage inputs differ); use it as the fixed-schedule
-comparator, and read the per-stage `trajectory_auto restart` log lines of
-both arms to see whether an adaptive A/B also changed the later schedule.
+| First-stage source | Euler | Other Krea 2 solvers | Forward noise |
+|---|---|---|---|
+| `trajectory` | closed-form locked clean state, optional new grid | replay locked predictions on the full schedule, preserve local history, original grid only | lifted planner field |
+| `completed_planner_coupled_noise` | blend 0–1 | blend 1 | lifted planner field |
+| `completed_planner_independent_noise` | blend 0–1 | blend 1 | fresh stage-zero root |
 
-| Value | Clean component | Forward noise |
+For either completed source set both band strengths to zero and disable
+`compare_first_handoff`. The stage uses the enlarged completed planner at
+blend 1. Smaller blends need Euler's clean release state C_r to compute
+`C_r + blend * (C_planner - C_r)` in internal latent space. The native
+trajectory of another solver has no such Euler decomposition. Changing the
+source can change subsequent adaptive restart decisions and ASAG pass ramps.
+
+At blend 1 the resized output-space latent is passed directly to ComfyUI.
+This preserves the native exact-zero empty-latent guard and avoids a
+redundant affine transform round trip. Partial blends still use internal
+latent space. For a nonzero clean output, ComfyUI converts the clean output
+to model space and applies Krea 2 CONST scaling once,
+`(1-s) * clean + s * noise_scale * noise`. The native call starts at local
+index zero on the release suffix or explicit grid. It
+receives no earlier predictions or corrected states. Each later resolution
+also starts a separate solve. The independent stream uses `img2img_root[0]`
+with the existing patch innovation and `img2img_sde[0]` for stochastic
+increments. The coupled stream reuses the planner root and run increment
+domain. Both index increments by release index plus local interval, even
+on a new grid. Matching indices couple Gaussian fields across scales.
+They do not define a Brownian path. Later stages obey `restart_noise`:
+coupled lifts the previous field and uses the run increment domain,
+independent selects separate indexed roots and increments. Forward draws
+use local CPU generators with ComfyUI's batch-index ordering. The shared
+SLRD noise helper leaves the global PyTorch stream untouched. External nodes
+that draw from a global stream must manage their own seed for repeatability.
+They can observe different draws if they relied on SLRD reseeding that stream.
+Hold the model, software, device, shapes, seed and conditioning fixed for
+repeat comparisons. Different kernels and precision can change results.
+
+| Native solver | Startup on the supplied grid | Requests for N intervals |
 |---|---|---|
-| `trajectory` (default) | `C_r` | planner-coupled (lifted from the planner noise) |
-| `completed_planner_coupled_noise` | `C_r + b (C_p - C_r)` | planner-coupled, as `trajectory` |
-| `completed_planner_independent_noise` | `C_r + b (C_p - C_r)` | fresh deterministic noise |
+| Euler | single-step flow update | N |
+| DPM++ 2M, RES multistep, gradient estimation | first update without previous prediction or derivative | N |
+| iPNDM, iPNDM-V, DEIS | build derivative history locally, DEIS recomputes grid coefficients | N |
+| ER-SDE | order min(max_stage, local index + 1), terminal prediction at zero | N |
+| SA-Solver, SA-Solver PECE | empty predictor buffer, no first correction, native SDE window and end-order reduction | N, or 2N−1 for PECE with correction enabled |
 
-`C_p` is the completed planner latent enlarged to the stage grid (bilinear
-interpolation, as for the planner predictions, unless `first_stage_upscale`
-selects otherwise), and `b` is `first_stage_blend` (default 1: the completed
-planner; 0: `C_r`). Both are clean components on the same grid; the blend is
-taken in the internal latent space and noise is added once, by the sampler.
-The coupled variant changes only the clean source, so a comparison with
-`trajectory` isolates it; its noise is correlated with the noise that
-produced the completed planner, so it is not an ordinary forward corruption.
-The independent variant is that ordinary corruption (the stochastic process
-of a completed-latent restart) and changes both the source and the noise. Its
-noise replaces the first stage's planner-coupled noise; with
-`restart_noise = coupled` every later stage lifts the previous stage's noise,
-so the later stages' noise changes too. With `restart_noise = independent`
-each later stage draws its own root, which does not depend on the
-first-stage source.
-Requires a trajectory mode with an intermediate stage, the Euler first-stage
-sampler and zero coarse and mid lock strengths; `compare_first_handoff` is
-rejected with it. The log reports the source, blend, release sigma, the RMS
-of `C_p - C_r` and the noise provenance.
+These are solver requests. Spectrum can forecast eligible requests and
+guidance can add work. Replay already substitutes locked predictions without
+high-resolution network calls. Removing prefix integration does not generally
+reduce network calls. Planner anchor recording remains enabled.
+
+For [ER-SDE](https://arxiv.org/abs/2309.06169), ComfyUI uses
+`lambda = sigma / alpha`, with `alpha = 1 - sigma` for Krea 2.
+For a nonterminal step from s to t and ratio `r = phi(lambda_t)/phi(lambda_s)`,
+the first-order state is `alpha_t * (r*x_s/alpha_s + (1-r)*denoised_s)`
+plus a Gaussian increment scaled by
+`alpha_t * s_noise * noise_scale * sqrt(lambda_t² - r²*lambda_s²)`.
+Native higher orders add divided-difference corrections before the draw.
+The ER and reverse-time scalers use `lambda*(exp(lambda^0.3)+10)^eta`
+and `lambda^(1+eta)` respectively. ODE or eta zero selects the identity
+scaler and disables draws. Setting only s_noise to zero keeps the drift.
+One interval has no draw. Order three needs at least four intervals to
+affect the output. The SNR offset applies to the initial singular flow
+endpoint, never to an interior release.
+
+The node exposes only its qualified sampler list. Heun's extra evaluations,
+ancestral transitions, Brownian DPM++ SDE variants, UniPC and custom
+samplers have no qualified Krea 2 ladder contract here. In particular,
+a Brownian solver needs its own interval process on the new domain.
+
+### Matched validation graphs
+
+The [ready-to-run API graphs](../workflows/first-stage/README.md) include
+Basic and guided profiles at 512 → 720 → 1024 and 1152 → 2144 → 3968.
+The repository copy is canonical. The native CPU CI job also packages the
+graphs as the `Krea2-first-stage-validation` artifact, which expires.
+Every arm except `fresh_learned` enlarges the completed planner by
+interpolation, as the trajectory source does.
+
+- Compare `replay` with `fresh` at order 1 and `replay3` with `order3` at
+  order 3. These pairs hold the planner and the first-stage enlargement
+  fixed within each order. The adaptive final grid may respond to a changed
+  intermediate result.
+- Compare `isolated1` with `isolated3` to isolate intermediate ER order.
+  Both use Euler for the planner and final solver, an explicit intermediate
+  size and fixed trajectory restart grids. Only the intermediate sampler
+  reads the ER order. Directly comparing `fresh` with `order3` would change
+  all three ER passes. The ER controls are shared by every ER pass, so no
+  graph isolates intermediate order under an ER-SDE planner.
+- Guided profiles only: compare `fresh` with `fresh_learned` to isolate the
+  configured first-stage enlargement (`first_stage_upscale=configured`).
+- Compare `euler`, `fresh` and `pece` for intermediate solver choice with an
+  order-one ER planner and final solver. PECE may request extra evaluations.
+
+Run `python tools/first_stage_matrix.py --bundle --out cases` to regenerate
+the 34 graphs in a new directory. For eight cases (nine with a learned
+`latent_upscale_method`) from a custom API export
+use `python tools/first_stage_matrix.py --api my.api.json --production --out full`.
+Omit `--production` for small cases. Supply a literal sampler seed, a directly
+connected empty latent and SaveImage. The generator sets the comparison seed
+with `--seed` (default 421844967928815). Hold upstream randomness fixed.
 
 ### First-stage integration budget (`first_stage_steps`, experimental)
 
@@ -266,11 +321,11 @@ intervals from the same start sigma to 0, uniform in flow time, built like
 
 - **Unchanged:** the planner (bitwise), the clean source (`C_r` or the
   completed-planner source), the forward noise, the initial state and the
-  start sigma (the first knot is the release sigma exactly). No noise is
-  added beyond the single forward corruption at the start sigma.
-- **Changed:** the first stage makes N model evaluations on the new knots.
+  start sigma when only the interval count changes. Stochastic solvers
+  still draw increments on their new intervals.
+- **Changed:** the first stage takes N solver intervals on the new knots.
   The knots are off the planner grid, so no planner prediction is looked up
-  for them; this is valid because with the Euler first-stage sampler and
+  for them; this is valid because with
   zero coarse and mid lock strengths the planner-anchor wrapper is the
   identity below the release. ASAG/NAG sigma windows and per-pass operator
   ramps apply to the knots actually evaluated.
@@ -280,7 +335,7 @@ intervals from the same start sigma to 0, uniform in flow time, built like
   bounded by the release sigma. Compare runs end to end and read each
   stage's `trajectory_auto restart` lines.
 - Works with every `first_stage_source`. Requires a trajectory mode with an
-  intermediate stage, the Euler first-stage sampler and zero coarse and mid
+  intermediate stage, Euler or a full completed transfer, and zero coarse and mid
   lock strengths; `compare_first_handoff` is rejected with it. An infeasible
   grid is rejected before any model evaluation: every evaluated knot,
   including the start of a one-interval grid and knots the stage dtype
@@ -312,7 +367,9 @@ and, when the trajectory clean state is computed, the RMS of the source
 change. At blend 1 with diagnostics off the trajectory clean state
 contributes nothing and is not reconstructed (no locked-prefix
 reconstruction, no comparison transfer); the log says the RMS was not
-computed. A blend or any diagnostics mode computes it.
+computed. A completed-planner blend or an Euler diagnostics comparison
+computes it. A non-Euler completed transfer does not reconstruct the
+trajectory state and records that the RMS was not computed.
 
 ### First-stage start sigma (`first_stage_start_sigma`, experimental)
 
@@ -486,7 +543,7 @@ decision (selected sigma, retimed grid, spectral crossings) is logged as
 | `stage0_stepNNN_state.latent` | first-stage noisy state at the lock release (NNN is the first released step); decodes as a noisy image |
 | `stageN_completed.latent` | completed native sampler result of stage N |
 | `stageN_source_resized.latent` | enlarged source of stage N before re-noising. Stage 0: with a completed-planner `first_stage_source`, the clean source the first stage consumes (enlarged and blended); with the `trajectory` source, the bilinearly resized completed planner as a comparison reference (the trajectory first stage does not consume it) |
-| `stage0_clean_start.latent` | Euler first stage: the clean latent the first stage actually noises at its start sigma (`C_r` for the `trajectory` source, the enlarged and blended completed planner otherwise) |
+| `stage0_clean_start.latent` | Euler or completed first stage: the clean latent the first stage actually noises at its start sigma (`C_r` for the `trajectory` source, the enlarged and blended completed planner otherwise) |
 | `final_output.latent` | completed native sampler result of the last stage (the same tensor as its `stageN_completed`) |
 | `stageN_stepNNN_x0.latent` | the prediction returned for the solver’s predictor request at step NNN |
 | `stageN_evalKK_[locked_]{predictor,correction}_sigmaS_{input,prediction}.latent` | trajectory stages: the state entering prediction request KK and its prediction, including SA-Solver PECE corrected-state re-evaluations (first stage: the last locked step and every released request; restart stages: every request) |
@@ -497,14 +554,14 @@ decision (selected sigma, retimed grid, spectral crossings) is logged as
 The `Krea 2 first stage` log line separates the solver's intervals
 (`solver_intervals`), those answered by planner predictions without a model
 evaluation (`planner_substituted_intervals`: the locked prefix that native
-non-Euler solvers replay on the full schedule; 0 on the Euler path, which
-reaches the release in closed form) and the released ones
+non-Euler trajectory solvers replay on the full schedule; zero for Euler
+and completed sources) and the released ones
 (`native_intervals`). On the Euler path each native interval is one model
 evaluation; for other solvers the evaluation count depends on the solver
 (for example PECE corrector evaluations) and is reported by the pass's
 `native_forwards`.
 
-With any diagnostics mode, an Euler first stage logs one `Krea 2 first-stage
+With any diagnostics mode, an Euler or completed first stage logs one `Krea 2 first-stage
 diagnostics` record: source, blend, enlargement method and host-side time,
 release sigma, start sigma and its origin, the executed grid, the requested
 count and the solver, substituted and native interval counts, the planner

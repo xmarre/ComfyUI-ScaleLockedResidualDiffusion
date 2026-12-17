@@ -1,0 +1,147 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "krea2_turbo_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_4b_bf16.safetensors",
+      "type": "krea2",
+      "device": "default"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen_image_vae.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "text": "A photograph of a brass microscope on a wooden desk beside a window, soft afternoon light, a blue ceramic cup, engraved metal, fine wood grain, natural color reproduction."
+    }
+  },
+  "5": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": {
+      "conditioning": [
+        "4",
+        0
+      ]
+    }
+  },
+  "6": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": {
+      "width": 3968,
+      "height": 3968,
+      "batch_size": 1
+    }
+  },
+  "7": {
+    "class_type": "Krea2TurboFlowAlignedRegenerate",
+    "inputs": {
+      "seed": 421844967928815,
+      "planner_megapixels": 1.33,
+      "coarse_lock_strength": 0.0,
+      "mid_lock_strength": 0.0,
+      "steps": 14,
+      "composition_lock_sigma": 0.6,
+      "max_stage_upscale": 4.0,
+      "stage_megapixels": "",
+      "cfg": 1,
+      "sampler_name": "er_sde",
+      "scheduler": "simple",
+      "er_sde_solver_type": "ER-SDE",
+      "er_sde_max_stage": 3,
+      "er_sde_eta": 1.0,
+      "er_sde_s_noise": 1.0,
+      "sa_eta": 1,
+      "sa_sde_start_percent": 0.2,
+      "sa_sde_end_percent": 0.35,
+      "sa_s_noise": 1,
+      "sa_predictor_order": 3,
+      "sa_corrector_order": 4,
+      "sa_simple_order_2": false,
+      "sa_spectrum_forecasts": true,
+      "sa_planner_spectrum_forecasts": false,
+      "regeneration_mode": "trajectory_auto_native",
+      "img2img_start_sigma": 0.65,
+      "handoff_diagnostics": "log",
+      "planner_fidelity_strength": 0,
+      "planner_detail_strength": 0.2,
+      "latent_upscale_method": "interpolate",
+      "progressive_transition_sigmas": "",
+      "spectral_tolerance": 0.01,
+      "stage_planning": "auto_two_passes",
+      "highres_min_step_fraction": 0.25,
+      "patch_lattice_correction": "off",
+      "nag_enabled": false,
+      "nag_scale": 3,
+      "nag_tau": 2.5,
+      "nag_alpha": 0.25,
+      "nag_stage_scope": "all",
+      "nag_sigma_start": 1,
+      "nag_sigma_end": 0,
+      "highres_sampler_name": "er_sde",
+      "final_sampler_name": "er_sde",
+      "restart_stage_steps": 0,
+      "stage_profiling": true,
+      "restart_noise": "independent",
+      "img2img_step_increment": 0,
+      "first_stage_source": "trajectory",
+      "first_stage_blend": 1.0,
+      "first_stage_steps": 0,
+      "first_stage_upscale": "interpolate",
+      "first_stage_start_sigma": 0.0,
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "6",
+        0
+      ]
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "7",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "8",
+        0
+      ],
+      "filename_prefix": "first_stage/basic-3968/3968_421844967928815_replay3_0"
+    }
+  }
+}

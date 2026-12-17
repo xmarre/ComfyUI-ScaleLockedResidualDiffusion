@@ -92,7 +92,7 @@ def checks(torch, model, package, package_name):
         assert torch.equal(independent[0]["samples"], repeat[0]["samples"]), "independent noise is deterministic"
         assert not torch.equal(independent[0]["samples"], cb[0]["samples"])
         for bad, match in ((dict(regeneration_mode="planner_final_img2img"), "trajectory regeneration mode"),
-                           (dict(sampler_name="dpmpp_2m"), "Euler"),
+                           (dict(sampler_name="dpmpp_2m", first_stage_blend=0.5), "Euler"),
                            (dict(handoff_diagnostics="compare_first_handoff"), "compare_first_handoff")):
             try:
                 sample(model, asag=late, first_stage_source="completed_planner_coupled_noise", **bad)

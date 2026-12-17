@@ -1401,7 +1401,7 @@ _VALID_FIRST_STAGE = dict(source="completed_planner_independent_noise", blend=1.
     ({"upscale": "bicubic"}, "first_stage_upscale"),
     ({"start_sigma": 1.0}, "first_stage_start_sigma"),
     ({"start_sigma": -0.1}, "first_stage_start_sigma"),
-    ({"euler": False}, "Euler"),
+    ({"euler": False, "blend": 0.5}, "Euler"),
     ({"band_locks": True}, "coarse_lock_strength"),
     ({"compare_first_handoff": True}, "compare_first_handoff"),
     ({"source": "trajectory"}, "completed-planner"),
@@ -1483,9 +1483,49 @@ def test_completed_planner_interpolate_source_is_the_bilinear_blend():
     model = _AffineLatent()
     for blend in (0.0, 0.3, 1.0):
         out = _completed_source(env, "interpolate", blend, planner, trajectory_out, (12, 14))
-        clean = torch.lerp(model.process_latent_in(trajectory_out.float()),
-                           model.process_latent_in(resize(planner.float(), (12, 14))), blend)
-        assert torch.equal(out, model.process_latent_out(clean).half())
+        if blend == 1.0:
+            # The full transfer is already output-space; the native guider
+            # applies its input transform after the empty-latent guard.
+            expected = resize(planner.float(), (12, 14)).half()
+        else:
+            clean = torch.lerp(model.process_latent_in(trajectory_out.float()),
+                               model.process_latent_in(resize(planner.float(), (12, 14))), blend)
+            expected = model.process_latent_out(clean).half()
+        assert torch.equal(out, expected)
+
+
+class _NativeGuardAffineLatent:
+    """Affine transform with a nonzero round-trip residual at exact zero."""
+    def process_latent_in(self, x):
+        return (x - 0.1) / 3.0
+
+    def process_latent_out(self, x):
+        return x * 3.0 + 0.1
+
+
+def test_completed_planner_full_transfer_preserves_native_empty_latent_guard():
+    def resize(x, hw):
+        return torch.nn.functional.interpolate(x, size=hw, mode="bilinear", align_corners=False)
+
+    env = _first_stage_helpers(_enlarge_stage_source=None, resize_4d_tensor=resize)
+    helper = env["_completed_planner_first_source"]
+    model = SimpleNamespace(model=_NativeGuardAffineLatent())
+    hw = (4, 6)
+    stage_samples = torch.zeros(1, 4, *hw)
+
+    def native_input(source):
+        # CFGGuider.inner_sample skips process_latent_in for an exact zero.
+        source = source.float()
+        return (model.model.process_latent_in(source)
+                if torch.count_nonzero(source) > 0 else source)
+
+    for planner in (torch.zeros(1, 4, 2, 3), torch.randn(1, 4, 2, 3, generator=torch.Generator().manual_seed(19))):
+        out = helper(None, None, planner, hw, 1.0, model, torch.float32, 0.26,
+                     "completed_planner_independent_noise", method="interpolate",
+                     stage_samples=stage_samples)
+        expected = resize(planner.float(), hw)
+        assert torch.equal(out, expected)
+        assert torch.equal(native_input(out), native_input(expected))
 
 
 class _FlowSampling:
@@ -1571,8 +1611,8 @@ def test_full_transfer_without_comparison_matches_and_skips_trajectory_work(meth
     skipped = helper(None, None, planner, (12, 14), 1.0, skipped_model, torch.float16, 0.26,
                      "completed_planner_independent_noise", method=method, stage_samples=stage_samples)
     assert torch.equal(compared, skipped)
-    # Learned: the enlargement is returned without a latent-transform pass; interpolate: one pass, as before.
-    assert skipped_model.model.calls == (0 if method != "interpolate" else 1)
+    # Both methods return the enlarged output-space source without a transform pass.
+    assert skipped_model.model.calls == 0
     with pytest.raises(ValueError, match="partial first-stage blend"):
         helper(None, None, planner, (12, 14), 0.5, skipped_model, torch.float16, 0.26,
                "completed_planner_independent_noise", method=method, stage_samples=stage_samples)
