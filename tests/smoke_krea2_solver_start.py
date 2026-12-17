@@ -83,7 +83,7 @@ def main():
                         run_seed, .01, 0., 0., steps=14, composition_lock_sigma=.60,
                         stage_megapixels="0.02", sampler_name="er_sde", highres_sampler_name=solver,
                         er_sde_max_stage=order, er_sde_solver_type=kind, er_sde_eta=eta,
-                        er_sde_s_noise=amplitude, first_stage_source=source,
+                        sa_sde_end_percent=.95, er_sde_s_noise=amplitude, first_stage_source=source,
                         first_stage_steps=steps, restart_noise="independent", **extra)
         planner, stage, final = passes
         noise, clean, grid, detail_seed, result, inc, elapsed = stage
@@ -117,7 +117,9 @@ def main():
                                   + amplitude*(v**2-u**2*ratio**2).sqrt()*draws[0][2])
                 torch.testing.assert_close(trace[1][0], expected, atol=3e-6, rtol=3e-6)
         elif solver in rt.SA_SOLVER_NAMES:
-            options = rt.krea2_sa_solver_options(model, sde_end_percent=.35)
+            options = rt.krea2_sa_solver_options(model, sde_end_percent=.95)
+            if steps == 5:
+                assert len(draws) == 4
         stream = iter(draws)
 
         def replay(s, t):
@@ -159,6 +161,8 @@ def main():
     check("er_sde", source=coupled, steps=0, kind="Reverse-time SDE", amplitude=.7)
     assert torch.equal(check("er_sde", eta=0.)[0], check("er_sde", kind="ODE")[0])
     check("er_sde", amplitude=0.)
+    check("er_sde", handoff_diagnostics="log")
+    check("sa_solver_pece", handoff_diagnostics="log")
     print("Native first-stage equivalence passed")
 
 

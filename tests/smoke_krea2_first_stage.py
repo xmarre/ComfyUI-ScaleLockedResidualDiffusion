@@ -300,6 +300,17 @@ def main():
         auto = dict(stage_megapixels="", stage_planning="auto_two_passes", restart_stage_steps=2,
                     latent_upscale_method="sesqui_wan21",
                     first_stage_source="completed_planner_independent_noise")
+        native = dict(auto, sampler_name="er_sde", er_sde_max_stage=1, composition_lock_sigma=.60,
+                      steps=14, regeneration_mode="trajectory_auto_native")
+        _, fresh = run(**native)
+        _, replay = run(**dict(native, first_stage_source="trajectory"))
+        assert fresh["reconstructions"] == replay["reconstructions"] == 0
+        assert torch.equal(fresh["samples"][0]["out"], replay["samples"][0]["out"])
+        assert len(fresh["samples"][1]["sigmas"]) < len(replay["samples"][1]["sigmas"])
+        assert fresh["samples"][1]["forwards"] == replay["samples"][1]["forwards"]
+        rejected("first_stage_blend=1", **native, first_stage_blend=.5)
+        rejected("after the composition lock", **dict(native, composition_lock_sigma=0.))
+        rejected("below the first schedule sigma", **dict(native, composition_lock_sigma=1.))
         arms = {}
         for name, extra in (("A0", {}), ("A1", dict(first_stage_steps=4)),
                             ("A2", dict(first_stage_upscale="configured")),

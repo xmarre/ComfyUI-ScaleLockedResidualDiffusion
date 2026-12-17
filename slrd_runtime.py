@@ -1624,7 +1624,7 @@ def _completed_planner_first_source(trajectory_out, trajectory_clean, planner_ou
                      "stage grid)" % (rms_delta, rms_delta / rms_traj if rms_traj > 0 else float("nan"))
     else:
         comparison = ("completed_planner_minus_trajectory_rms not computed (blend 1 uses no trajectory state; "
-                      "enable handoff_diagnostics to measure it)")
+                      "trajectory comparison is available with Euler diagnostics)")
     _LOGGER.info(
         "Krea 2 first-stage source: %s blend=%g enlargement=%s planner_hw=%s stage_hw=%s "
         "(output-space completed planner, enlargement host seconds %.3f, not synchronized) release_sigma=%.6f %s",
@@ -1716,9 +1716,8 @@ def _run_resolution_ladder(
     restart sigmas and evaluation counts are selected from that output and
     can change too (without it, every later stage restarts at the release
     sigma and the schedule is fixed). The coupled variant keeps the
-    trajectory's planner-lifted noise (a single-variable comparison of the
-    clean source, whose noise is correlated with the noise that generated the
-    completed planner); the independent variant draws fresh deterministic
+    trajectory's planner-lifted noise, correlated with the noise that generated the
+    completed planner; the independent variant draws fresh deterministic
     forward noise, the stochastic process of an ordinary completed-latent
     restart. That noise replaces the first stage's noise, so with
     ``restart_noise = coupled`` every later stage, which lifts the previous
@@ -1839,12 +1838,13 @@ def _run_resolution_ladder(
         # solver draws increments, also with add_noise disabled).
         independent_increments = (first_stage_source == "completed_planner_independent_noise"
                                   if finished is None else restart_noise == "independent")
-        independent_restart = finished is not None and independent_increments and torch.count_nonzero(lowres_noise).item() > 0
+        independent_restart = (finished is not None and independent_increments
+                               and torch.count_nonzero(lowres_noise).item() > 0)
         # completed_planner_independent_noise: the first stage's forward noise is drawn like an
         # independent restart root (img2img root seed domain, stage 0; later restart stages use
         # indices >= 1). The root is selected before the stage noise is built. Stochastic
         # increments use the distinct stage-zero SDE domain.
-        independent_first = (finished is None and first_stage_source == "completed_planner_independent_noise"
+        independent_first = (finished is None and independent_increments
                              and torch.count_nonzero(lowres_noise).item() > 0)
         if independent_restart or independent_first:
             # A completed-latent restart is a new forward corruption
@@ -3612,6 +3612,8 @@ def _run_scale_locked_ksampler(
                      latent_upscale_method)
         first_stage_upscale = "interpolate"
     if first_stage_steps or first_stage_source != "trajectory" or first_stage_start_sigma:
+        if config.full_lock_sigma is None:
+            raise ValueError("first-stage controls require a composition lock")
         if highres_sampler_name not in krea2_sampler_names():
             raise ValueError("first-stage source and grid controls require a supported Krea 2 sampler")
         if highres_sampler_name in SNR_SOLVER_NAMES and highres_sampler_options is None:
