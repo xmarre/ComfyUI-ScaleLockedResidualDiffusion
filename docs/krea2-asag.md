@@ -658,8 +658,8 @@ A ramp multiplies one operator by `m(u) = end + (start - end) u`, `u` in
   evaluated knot). The first evaluation of a pass gets `start`, its last
   evaluation `end`; a one-evaluation pass gets `start`. Solver sub-steps
   between knots get intermediate values; values outside the knots are clamped.
-  For a first trajectory stage with a non-Euler solver, the pass's sigmas
-  include the composition-locked knots (answered by planner predictions).
+  With `first_stage_source=trajectory`, non-Euler replay includes locked
+  knots. A completed source starts the pass ramp at its actual start sigma.
 - `window`: `u` is the position in the role's guided sigma window, the domain
   of `sigma_schedule`.
 

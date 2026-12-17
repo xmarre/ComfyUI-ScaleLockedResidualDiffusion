@@ -519,7 +519,13 @@ def calculate_sigmas(model, scheduler: str, steps: int, denoise: float) -> torch
 def prepare_noise(latent_samples: torch.Tensor, seed: int, batch_inds=None, disable_noise: bool = False) -> torch.Tensor:
     if disable_noise:
         return torch.zeros(latent_samples.size(), dtype=latent_samples.dtype, layout=latent_samples.layout, device="cpu")
-    return comfy.sample.prepare_noise(latent_samples, seed, batch_inds)
+    # Use the same draws as prepare_noise without reseeding every device.
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    if latent_samples.is_nested:
+        return comfy.nested_tensor.NestedTensor([
+            comfy.sample.prepare_noise_inner(t, generator, batch_inds) for t in latent_samples.unbind()
+        ])
+    return comfy.sample.prepare_noise_inner(latent_samples, generator, batch_inds)
 
 
 def _resolve_sampler_device(model_or_wrap, fallback: torch.device) -> torch.device:
@@ -1472,6 +1478,8 @@ def restart_stage_sigmas(model, start_sigma: float, steps: int, *, dtype: torch.
     values = [start_sigma] + [sigma_at(start_time * (1.0 - k / steps)) for k in range(1, steps)] + [0.0]
     sigmas = torch.tensor(values, dtype=dtype)
     positive = sigmas[:-1]
+    if not float(positive[0]) < 1.0:
+        raise ValueError(f"restart stage sigma must remain below 1 in {dtype}")
     if bool((positive[1:] >= positive[:-1]).any()):
         raise ValueError(f"restart_stage_steps={steps} is too many for restart sigma {start_sigma:.9g} "
                          "(knots collapse)")
@@ -1534,9 +1542,10 @@ def validate_first_stage_controls(*, source: str, blend, steps, upscale: str, st
         raise ValueError("first_stage_start_sigma must be 0 (inherit the release sigma) or lie in (0, 1)")
     if source != "trajectory" or steps:
         what = (f"first_stage_source={source}" if source != "trajectory" else f"first_stage_steps={steps}")
-        if not euler:
-            raise ValueError(f"{what} needs the Euler first-stage sampler (other solvers replay the locked prefix "
-                             "with their multistep history)")
+        if not euler and (source == "trajectory" or blend != 1.0):
+            raise ValueError(f"{what} needs the Euler first-stage sampler to reconstruct the trajectory clean "
+                             "component. For other samplers use a completed planner with first_stage_blend=1 "
+                             "or trajectory with first_stage_steps=0.")
         if band_locks:
             raise ValueError(f"{what} requires coarse_lock_strength and mid_lock_strength of 0 (band locks pull "
                              "toward the planner trajectory at planner sigmas)")
@@ -1615,7 +1624,7 @@ def _completed_planner_first_source(trajectory_out, trajectory_clean, planner_ou
                      "stage grid)" % (rms_delta, rms_delta / rms_traj if rms_traj > 0 else float("nan"))
     else:
         comparison = ("completed_planner_minus_trajectory_rms not computed (blend 1 uses no trajectory state; "
-                      "enable handoff_diagnostics to measure it)")
+                      "trajectory comparison is available with Euler diagnostics)")
     _LOGGER.info(
         "Krea 2 first-stage source: %s blend=%g enlargement=%s planner_hw=%s stage_hw=%s "
         "(output-space completed planner, enlargement host seconds %.3f, not synchronized) release_sigma=%.6f %s",
@@ -1694,22 +1703,21 @@ def _run_resolution_ladder(
       planner schedule from the release knot, as before.
 
     ``first_stage_source`` selects the clean component of the first stage's
-    start state at the composition-lock release sigma (Euler only).
+    start state at the composition-lock release sigma. Only Euler reconstructs a partial blend.
     ``trajectory`` (default) is the clean state of the composition-locked
     planner prefix: planner predictions after the release never reach it.
     ``completed_planner_coupled_noise`` and
     ``completed_planner_independent_noise`` replace it by
     ``C_r + first_stage_blend * (C_planner - C_r)``, ``C_planner`` the
     completed planner latent resized like the planner predictions, with the
-    same release sigma, first-stage schedule and first-stage evaluation
-    count. Later stages restart from the completed output of the stage below,
+    same release sigma by default. A completed source starts a new solver
+    invocation on the suffix or an explicit grid. Later stages restart from the completed output of the stage below,
     so their input changes with the source; with ``auto_refinement`` their
     restart sigmas and evaluation counts are selected from that output and
     can change too (without it, every later stage restarts at the release
     sigma and the schedule is fixed). The coupled variant keeps the
-    trajectory's planner-lifted noise (a single-variable comparison of the
-    clean source, whose noise is correlated with the noise that generated the
-    completed planner); the independent variant draws fresh deterministic
+    trajectory's planner-lifted noise, correlated with the noise that generated the
+    completed planner; the independent variant draws fresh deterministic
     forward noise, the stochastic process of an ordinary completed-latent
     restart. That noise replaces the first stage's noise, so with
     ``restart_noise = coupled`` every later stage, which lifts the previous
@@ -1741,7 +1749,7 @@ def _run_resolution_ladder(
     at or after the release; since the release is at least one step, the SNR
     first-sigma offset never affects a restart sigma.
 
-    The first stage reaches the composition-lock release exactly like the
+    The trajectory source reaches the composition-lock release exactly like the
     single-stage path: in closed form for Euler, and for other solvers by
     integrating the locked prefix natively with the planner predictions in
     place of target model calls, which preserves their multistep history.
@@ -1770,6 +1778,8 @@ def _run_resolution_ladder(
         start_sigma=first_stage_start_sigma, euler=euler,
         band_locks=config.lock_strength != 0.0 or config.mid_strength != 0.0,
         compare_first_handoff=diagnostics is not None and diagnostics.compare_first_handoff)
+    completed = first_stage_source != "trajectory"
+    replay_prefix = not completed and not euler
     first_stage_method = (latent_upscale_method if first_stage_upscale == "configured" and
                           first_stage_source != "trajectory" else "interpolate")
     if (
@@ -1826,13 +1836,15 @@ def _run_resolution_ladder(
         # stage: fresh forward noise (only when the run adds noise at all)
         # and a stage-local stochastic increment stream (whenever the stage's
         # solver draws increments, also with add_noise disabled).
-        independent_increments = finished is not None and restart_noise == "independent"
-        independent_restart = independent_increments and torch.count_nonzero(lowres_noise).item() > 0
+        independent_increments = (first_stage_source == "completed_planner_independent_noise"
+                                  if finished is None else restart_noise == "independent")
+        independent_restart = (finished is not None and independent_increments
+                               and torch.count_nonzero(lowres_noise).item() > 0)
         # completed_planner_independent_noise: the first stage's forward noise is drawn like an
         # independent restart root (img2img root seed domain, stage 0; later restart stages use
-        # indices >= 1). The root is selected before the stage noise is built. Euler (required)
-        # draws no stochastic increments.
-        independent_first = (finished is None and first_stage_source == "completed_planner_independent_noise"
+        # indices >= 1). The root is selected before the stage noise is built. Stochastic
+        # increments use the distinct stage-zero SDE domain.
+        independent_first = (finished is None and independent_increments
                              and torch.count_nonzero(lowres_noise).item() > 0)
         if independent_restart or independent_first:
             # A completed-latent restart is a new forward corruption
@@ -1882,7 +1894,7 @@ def _run_resolution_ladder(
                 "planner-coupled (lifted from the planner noise, as the trajectory source; correlated with the noise "
                 "that generated the completed planner: an isolation arm, not an ordinary forward corruption)"
                 if first_stage_source == "completed_planner_coupled_noise" else
-                "independent forward noise (root seed domain img2img_root[0]); Euler draws no increments; "
+                "independent forward noise (root seed domain img2img_root[0]); independent increment domain img2img_sde[0]; "
                 "restart_noise=coupled restarts lift this noise, restart_noise=independent restarts draw their own")
 
         stage_start = release
@@ -1890,14 +1902,14 @@ def _run_resolution_ladder(
         retimed = None
         if finished is None:
             start_latent = stage_samples
-            if not euler:
+            if replay_prefix:
                 # Native solver over the full schedule; locked steps take the
                 # planner prediction and cost no model evaluation.
                 stage_sigmas = sigmas
             elif release > 0:
                 # A full completed-planner transfer (blend 1) uses no trajectory
                 # state; reconstruct it only for a blend or a diagnostics comparison.
-                if first_stage_source == "trajectory" or first_stage_blend != 1.0 or diagnostics is not None:
+                if euler and (not completed or first_stage_blend != 1.0 or diagnostics is not None):
                     initial = stage_samples
                     if torch.count_nonzero(initial) > 0:
                         initial = model.model.process_latent_in(initial)
@@ -1925,23 +1937,22 @@ def _run_resolution_ladder(
                 stage_sigmas = sigmas.new_tensor(grid.tolist())
                 retimed = stage_sigmas.tolist()  # off the planner grid: no planner-anchor wrapper
             planned = len(sigma_values) - 1 - release
-            # Solver intervals: the grid the native sampler runs. The native
-            # solvers run the full schedule and the first ``release`` intervals
-            # are answered by planner predictions (no model evaluation); the
-            # Euler path starts at the release in closed form.
+            # Only trajectory replay integrates the substituted prefix.
             solver_intervals = len(stage_sigmas) - 1
-            substituted = release if not euler else 0
+            substituted = release if replay_prefix else 0
             native_intervals = solver_intervals - substituted
             if euler:
                 evaluations = f"model_evaluations={native_intervals}"
-                start_text = "start_sigma=%.6f (%s)" % (
-                    float(stage_sigmas[0]),
-                    "explicit first_stage_start_sigma" if first_stage_start_sigma else "release knot")
             else:
                 evaluations = ("model_evaluations=solver-dependent (one or more per native interval; see the "
                                "pass's native_forwards)")
+            if replay_prefix:
                 start_text = "solver_start_sigma=%.6f (full schedule; native from the release knot)" % (
                     float(stage_sigmas[0]))
+            else:
+                start_text = "start_sigma=%.6f (%s)" % (
+                    float(stage_sigmas[0]),
+                    "explicit first_stage_start_sigma" if first_stage_start_sigma else "release knot")
             _LOGGER.info(
                 "Krea 2 first stage: source=%s blend=%g enlargement=%s sampler=%s release_sigma=%.6f %s grid=%s "
                 "solver_intervals=%d planner_substituted_intervals=%d native_intervals=%d %s "
@@ -1957,7 +1968,7 @@ def _run_resolution_ladder(
                 diagnostics.note_first_stage(
                     source=first_stage_source, blend=float(first_stage_blend), sampler=stage_sampler_name,
                     release_sigma=sigma_values[release],
-                    start_sigma=float(stage_sigmas[0]) if euler else sigma_values[release],
+                    start_sigma=sigma_values[release] if replay_prefix else float(stage_sigmas[0]),
                     solver_start_sigma=float(stage_sigmas[0]),
                     start_sigma_origin=("first_stage_start_sigma" if first_stage_start_sigma else "release_knot"),
                     grid=[float(v) for v in stage_sigmas.tolist()], requested_steps=int(first_stage_steps),
@@ -2057,7 +2068,7 @@ def _run_resolution_ladder(
                 # Independent restarts draw stage-local increments; they must
                 # not regenerate increments consumed at the same absolute steps.
                 seed=_img2img_sde_seed(stochastic_seed, index) if independent_increments else stochastic_seed,
-                start_step=0 if finished is None else stage_start,
+                start_step=0 if finished is None and replay_prefix else stage_start,
                 sigmas=stage_sigmas, noise_like=stage_noise,
             )
         else:
@@ -2066,7 +2077,7 @@ def _run_resolution_ladder(
                 sampler = native_samplers[stage_sampler_name] = comfy.samplers.sampler_object(stage_sampler_name)
 
         stage_steps = len(stage_sigmas) - 1
-        locked = release if finished is None and not euler else 0
+        locked = release if finished is None and replay_prefix else 0
         _LOGGER.info(
             "Krea 2 high-resolution stage %d/%d %sx%s (%s): sampler=%s steps=%d%s sigma %.6f -> %.6f",
             index + 1, len(sizes), hw[1] * 8, hw[0] * 8, "final" if final else "intermediate",
@@ -2088,7 +2099,7 @@ def _run_resolution_ladder(
         )
         guider = create_cfg_guider(model, positive, negative, cfg, spectrum_stage="highres",
                                    nag_stage="final" if final else "intermediate")
-        if retimed is None:
+        if retimed is None and not (finished is None and completed):
             apply_scale_lock_to_guider(guider, stage_runtime, config, skip_locked_model_calls=True)
         stage_x0: dict = {}
         callback = make_preview_callback(model, len(stage_sigmas) - 1, stage_x0)
@@ -2097,13 +2108,13 @@ def _run_resolution_ladder(
             # First stage with a completed-planner source: its actual clean source (enlarged, blended) is
             # the stage source. An independent first-stage grid is never planner-locked.
             first_completed = finished is None and first_stage_source != "trajectory"
-            if finished is None and euler:
+            if finished is None and not replay_prefix:
                 diagnostics.save_first_stage_start(start_latent, hw)
             observer = diagnostics.capture_evaluations(
                 guider, sampler=sampler, stage=index, stage_hw=hw, sigmas=stage_sigmas,
                 noise=stage_noise, seed=seed, source=lowres_out["samples"] if finished is None else finished,
-                lock_sigma=config.full_lock_sigma if finished is None and retimed is None else None,
-                last_locked_step=release - 1 if finished is None and not euler else None,
+                lock_sigma=config.full_lock_sigma if finished is None and not completed and retimed is None else None,
+                last_locked_step=release - 1 if finished is None and replay_prefix else None,
                 enlarged_source=start_latent if finished is not None or first_completed else None,
                 completed_source=finished,
                 release_step=(0 if euler else release) if diagnostics.compare_first_handoff and index == 0 else None,
@@ -3601,6 +3612,17 @@ def _run_scale_locked_ksampler(
                      latent_upscale_method)
         first_stage_upscale = "interpolate"
     if first_stage_steps or first_stage_source != "trajectory" or first_stage_start_sigma:
+        if config.full_lock_sigma is None:
+            raise ValueError("first-stage controls require a composition lock")
+        if highres_sampler_name not in krea2_sampler_names():
+            raise ValueError("first-stage source and grid controls require a supported Krea 2 sampler")
+        if highres_sampler_name in SNR_SOLVER_NAMES and highres_sampler_options is None:
+            raise ValueError("completed-planner SNR sampling requires native Krea 2 sampler options")
+        if not isinstance(_model_sampling_obj(model), comfy.model_sampling.CONST):
+            raise ValueError("first-stage controls require flow model sampling")
+        if (isinstance(latent_image.get("noise_mask"), torch.Tensor)
+                or config.spatial_mask is not None or config.manifold_enabled):
+            raise ValueError("resolution stages do not support latent noise masks, spatial lock masks or manifold correction")
         validate_first_stage_controls(
             source=first_stage_source, blend=first_stage_blend, steps=first_stage_steps,
             upscale=first_stage_upscale, start_sigma=first_stage_start_sigma,
@@ -3698,8 +3720,12 @@ def _run_scale_locked_ksampler(
         # The first stage's clean source exists only after at least one locked
         # planner interval; validate the independent first-stage grid before
         # any model evaluation.
-        values = [float(v) for v in sigmas.detach().cpu().tolist()]
+        effective = (effective_er_sde_sigmas(sigmas, model) if highres_sampler_name in SNR_SOLVER_NAMES
+                     else sigmas)
+        values = effective.detach().cpu().tolist()
         release = full_lock_prefix_length(values, config.full_lock_sigma)
+        if release >= len(values) - 1:
+            raise ValueError("resolution stages need at least one step after the composition lock")
         if release == 0:
             raise ValueError("first_stage_source and first_stage_steps need a composition lock that covers at "
                              "least one planner interval (the first stage has no clean source at release index 0)")
