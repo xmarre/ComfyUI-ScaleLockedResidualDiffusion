@@ -278,13 +278,13 @@ class Queue:
         CAPTURED.clear()
         self.server.messages = []
         extra = dict(json_data["extra_data"], client_id="test")
-        self.executor.execute(prompt, prompt_id, extra, valid[2])
+        run = self.executor.execute(prompt, prompt_id, extra, valid[2])
         messages = self.server.messages
         errors = [d for e, d in messages if e == "execution_error"]
         cached = next((d["nodes"] for e, d in messages if e == "execution_cached"), [])
         return types.SimpleNamespace(prompt=prompt, saved=json_data["extra_data"]["extra_pnginfo"]["workflow"],
                                      feedback=feedback, captured=list(CAPTURED), errors=errors,
-                                     cached=set(cached), success=self.executor.success)
+                                     cached=set(cached), success=(run if run is not None else self.executor).success)
 
 
 # ---------------------------------------------------------------------------------------- helpers

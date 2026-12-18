@@ -29,15 +29,10 @@ def _byte_alphabet():
 _ALPHABET = _byte_alphabet()
 
 
-class _Content:
-    def __init__(self, content):
-        self.content = content
-
-
 class FakeHF:
     def __init__(self):
-        self.added_tokens_decoder = {v: _Content(k) for k, v in SPECIAL.items()}
-        self.vocab, self.pieces = {}, {}
+        self.added_tokens_decoder = {v: k for k, v in SPECIAL.items()}
+        self.vocab, self.pieces = {}, self.added_tokens_decoder.copy()
         for text, token_id in _FIXED.items():
             self._add(text, token_id)
 
@@ -48,9 +43,6 @@ class FakeHF:
             self.vocab[piece] = token_id
             self.pieces[token_id] = piece
         return self.vocab[piece]
-
-    def convert_ids_to_tokens(self, ids):
-        return [self.pieces.get(i) for i in ids]
 
     def encode(self, text):
         return [self._add(p) for p in _PIECE.findall(text)]
@@ -63,9 +55,13 @@ class _Inner:
 
 class FakeKrea2Tokenizer:
     llama_template = TEMPLATE
+    clip = "qwen3vl_4b"
 
     def __init__(self):
         self.qwen3vl_4b = _Inner()
+
+    def untokenize(self, pairs):
+        return [(pair, self.qwen3vl_4b.tokenizer.pieces[pair[0]]) for pair in pairs]
 
     def tokenize_with_weights(self, text):
         text = text.replace("\\)", "\0\1").replace("\\(", "\0\2").replace("\0\1", ")").replace("\0\2", "(")
