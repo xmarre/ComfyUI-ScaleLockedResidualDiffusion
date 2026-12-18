@@ -36,6 +36,31 @@ else:
 TOK = FakeKrea2Tokenizer()
 
 
+@pytest.mark.parametrize("fault", ["wrong_route", "missing", "unknown", "short", "reordered", "stale"])
+def test_invalid_qwen_lookup_fails_closed(fault):
+    tok = FakeKrea2Tokenizer()
+    text = "red hair"
+    tokens = tok.tokenize_with_weights(text)
+    lookup = tok.untokenize
+    if fault == "wrong_route":
+        tok.clip = "qwen3vl_8b"
+    elif fault == "missing":
+        tok.untokenize = None
+    elif fault == "unknown":
+        del tok.qwen3vl_4b.tokenizer.pieces[872]
+    elif fault == "short":
+        tok.untokenize = lambda pairs: lookup(pairs)[:-1]
+    elif fault == "reordered":
+        tok.untokenize = lambda pairs: lookup(pairs)[::-1]
+    else:
+        tok.qwen3vl_4b.tokenizer.pieces[872] = "other"
+    with pytest.raises(sem.SemanticUnsupported):
+        sem.resolve(tok, tokens, text, sem.parse_targets("hair: red hair"))
+    if fault in ("wrong_route", "missing"):
+        with pytest.raises(sem.SemanticUnsupported):
+            sem.empty_metadata(tok, tokens, text)
+
+
 def record(text, expansions, untraceable=(), source="template", seed=7):
     """A v1 expansion record of ``text``: expansions = [(token, start, end, parent id or None), ...]."""
     return json.dumps({

@@ -282,3 +282,13 @@ jobs:
           cd _modeexplorer
           PYTHONPATH="${{ github.workspace }}/_comfy_spark:${{ github.workspace }}/_spectrum_nag:${{ github.workspace }}/_modeexplorer" \
             python -m pytest -q -p no:cacheprovider tests/companion_krea2_semantic_modeexplorer.py -k native_core_spark
+      - name: Check out ComfyUI with the native Qwen tokenizer
+        uses: actions/checkout@v4
+        with:
+          repository: Comfy-Org/ComfyUI
+          ref: c6350a836ef6d76b9456adc068da868fcbb69a97
+          path: _comfy_native_qwen
+      - name: Verify native Qwen token alignment and Krea 2 conditioning
+        run: |
+          python -m pip install comfy-kitchen==0.2.44 comfy-aimdo==0.6.2
+          python tests/smoke_krea2_semantic.py --comfy-root _comfy_native_qwen
