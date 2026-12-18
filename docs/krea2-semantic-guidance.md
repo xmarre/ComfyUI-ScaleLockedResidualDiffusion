@@ -40,6 +40,15 @@ from the encoded text, and turns each annotation into an attention-odds gain app
 Prompt Weighting or Token Guidance; see
 [Krea 2 prompt weighting](krea2-prompt-weighting.md#inline-syntax).
 
+## Tokenizer compatibility
+
+Both the Transformers and native ComfyUI Qwen backends expose raw vocabulary pieces
+through ComfyUI’s `untokenize` on the active Krea 2 tokenizer. Semantic alignment uses
+the original token pairs in order. It reads added tokens literally and joins the bytes
+of ordinary pieces before comparing them with the complete templated prompt. Decoding
+individual tokens as Unicode can lose characters that span several tokens. A missing
+vocabulary entry, a reordered result or a byte mismatch stops alignment.
+
 ## Target resolution
 
 `targets` takes one group per line:
@@ -769,8 +778,10 @@ because of a changed execution.
 ## What is and is not verified
 
 **Verified by tests (CPU, FP64 references and the real ComfyUI Krea 2 transformer at tiny
-size).** The integration tests use the real Krea 2 Qwen tokenizer, but a deterministic
-stand-in for the text encoder: per-token synthetic features, not Qwen3-VL. The LoRA
+size).** The integration tests use the real Krea 2 Qwen tokenizer. The encoding check
+compares native and semantic conditioning with a reduced-width, randomly initialized
+Qwen3-VL encoder, including CLIP cloning, attention masks and a rank-two LoRA.
+Guidance tests use deterministic per-token features. The LoRA
 response test patches one attention weight with random values; it does not use a trained
 LoRA or DoRA. Tests cover:
 
