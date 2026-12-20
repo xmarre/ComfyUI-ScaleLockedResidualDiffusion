@@ -222,9 +222,13 @@ blend 1. Smaller blends need Euler's clean release state C_r to compute
 trajectory of another solver has no such Euler decomposition. Changing the
 source can change subsequent adaptive restart decisions and ASAG pass ramps.
 
-ComfyUI converts the clean output to model space and applies Krea 2 CONST
-scaling once, `(1-s) * clean + s * noise_scale * noise`. The native call
-starts at local index zero on the release suffix or explicit grid. It
+At blend 1 the resized output-space latent is passed directly to ComfyUI.
+This preserves the native exact-zero empty-latent guard and avoids a
+redundant affine transform round trip. Partial blends still use internal
+latent space. For a nonzero clean output, ComfyUI converts the clean output
+to model space and applies Krea 2 CONST scaling once,
+`(1-s) * clean + s * noise_scale * noise`. The native call starts at local
+index zero on the release suffix or explicit grid. It
 receives no earlier predictions or corrected states. Each later resolution
 also starts a separate solve. The independent stream uses `img2img_root[0]`
 with the existing patch innovation and `img2img_sde[0]` for stochastic
@@ -363,7 +367,9 @@ and, when the trajectory clean state is computed, the RMS of the source
 change. At blend 1 with diagnostics off the trajectory clean state
 contributes nothing and is not reconstructed (no locked-prefix
 reconstruction, no comparison transfer); the log says the RMS was not
-computed. A blend or any diagnostics mode computes it.
+computed. A completed-planner blend or an Euler diagnostics comparison
+computes it. A non-Euler completed transfer does not reconstruct the
+trajectory state and records that the RMS was not computed.
 
 ### First-stage start sigma (`first_stage_start_sigma`, experimental)
 

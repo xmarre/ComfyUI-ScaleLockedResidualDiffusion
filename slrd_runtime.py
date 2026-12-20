@@ -1585,6 +1585,10 @@ def _completed_planner_first_source(trajectory_out, trajectory_clean, planner_ou
     without enlarging, and between them the blend is taken in the internal
     space as above (experimental: the two sources can differ in geometry
     and high-frequency content).
+
+    At blend 1 the resized output-space tensor is returned directly. The
+    native guider applies its empty-latent guard and one input transform;
+    this avoids a redundant affine round trip and its zero residual.
     """
     learned = method != "interpolate"
     # ``trajectory_clean`` None (blend 1 with diagnostics off): the trajectory
@@ -1605,9 +1609,10 @@ def _completed_planner_first_source(trajectory_out, trajectory_clean, planner_ou
         # At blend 1 without comparison the sampler receives ``enlarged`` itself.
         planner = model.model.process_latent_in(enlarged.to(device=device)) if compare else None
     else:
-        enlarged = None
-        planner = model.model.process_latent_in(
-            resize_4d_tensor(planner_out.to(device=device, dtype=torch.float32, non_blocking=True), hw))
+        enlarged = resize_4d_tensor(
+            planner_out.to(device=device, dtype=torch.float32, non_blocking=True), hw)
+        planner = (model.model.process_latent_in(enlarged) if compare or blend != 1.0
+                   else None)
     seconds = time.perf_counter() - started
     if blend == 1.0:
         clean = planner
@@ -1633,8 +1638,9 @@ def _completed_planner_first_source(trajectory_out, trajectory_clean, planner_ou
     if diagnostics is not None:
         diagnostics.note_first_stage(enlargement=method, enlargement_host_seconds=seconds,
                                      completed_planner_minus_trajectory_rms=rms_delta)
-    if learned and blend == 1.0:
-        # The learned enlargement is the clean source itself.
+    if blend == 1.0:
+        # Both enlargement methods return output-space clean sources directly.
+        # The native guider applies its empty-latent guard and input transform.
         del planner, clean
         return enlarged.to(dtype=dtype)
     del planner, enlarged
