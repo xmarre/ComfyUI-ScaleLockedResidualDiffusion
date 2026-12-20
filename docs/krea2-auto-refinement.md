@@ -69,7 +69,7 @@ v1.3.0; use 0.00 if exact legacy behavior is required.
 
 ## Why the handoff matters
 
-The first high-resolution pass uses intermediate planner predictions above the composition-lock threshold. Euler integrates this locked prefix in closed form when possible. Other solvers integrate it with the original solver and substitute the planner predictions, including the corresponding PECE corrections. The first unlocked prediction can introduce new detail, including unwanted geometry.
+With the default trajectory source the first high-resolution pass uses intermediate planner predictions above the composition-lock threshold. Euler integrates this locked prefix in closed form when possible. Other solvers integrate it with the original solver and substitute the planner predictions, including the corresponding PECE corrections. A [completed source](krea2-highres-sampler.md#first-trajectory-stage-source-first_stage_source-experimental) starts a fresh solver on the enlarged planner. The first unlocked prediction can introduce new detail, including unwanted geometry.
 
 Later passes enlarge the preceding stage's completed output-space latent. ComfyUI converts that latent to internal model space and starts the native sampler at
 
