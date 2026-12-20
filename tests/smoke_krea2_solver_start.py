@@ -142,6 +142,42 @@ def main():
         torch.testing.assert_close(result, out, rtol=0, atol=0)
         return result, noise, planner[4], final[4]
 
+    @torch.inference_mode()
+    def check_completed_source(planner):
+        # CFGGuider.inner_sample skips process_latent_in for exact zero. Use
+        # the native 5-D Wan21 layout to exercise that guard directly.
+        hw = (8, 8)
+        stage = torch.zeros(1, 16, 1, *hw, dtype=torch.float16)
+        source = rt._completed_planner_first_source(
+            None, None, planner, hw, 1.0, model, torch.float16, 0.5, fresh,
+            method="interpolate", stage_samples=stage)
+        target = rt.resize_4d_tensor(planner.float(), hw).to(dtype=torch.float16)
+        assert torch.equal(source, target)
+        noise = rt.prepare_noise(stage, seed, [0])
+        grid = torch.tensor([0.5, 0.0])
+
+        def native(latent):
+            guider = comfy.samplers.CFGGuider(model)
+            guider.set_conds(positive, negative)
+            guider.set_cfg(1.)
+            trace = []
+            observe(guider, trace)
+            sampler = comfy.samplers.ksampler(
+                "er_sde", rt.krea2_er_sde_options("ODE", 1, 1., 1.))
+            out = guider.sample(noise, latent, sampler, grid, disable_pbar=True, seed=seed)
+            return trace, out
+
+        expected = native(target)
+        actual = native(source)
+        assert len(actual[0]) == len(expected[0]) == 1
+        for actual_step, expected_step in zip(actual[0], expected[0], strict=True):
+            for a, e in zip(actual_step, expected_step, strict=True):
+                torch.testing.assert_close(a, e, rtol=0, atol=0)
+        torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
+
+    check_completed_source(torch.zeros(1, 16, 1, 4, 4))
+    check_completed_source(torch.randn(1, 16, 1, 4, 4, generator=torch.Generator().manual_seed(37)))
+
     # Both grids must exercise history, including stochastic coupled restarts.
     cases = 0
     for solver, source, steps, batch in product(rt.KREA2_SAMPLERS, (fresh, coupled), (0, 5), (1, 2)):
