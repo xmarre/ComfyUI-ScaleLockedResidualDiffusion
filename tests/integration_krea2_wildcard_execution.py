@@ -86,6 +86,7 @@ def load_impact(impact_root: Path, server):
         module = types.ModuleType(f"impact.{sub}")
         setattr(impact, sub, module)
         sys.modules[f"impact.{sub}"] = module
+    impact.config.pack_root = str(impact_root)
     sys.modules["impact"] = impact
     spec = importlib.util.spec_from_file_location("impact_wildcards_exec", modules / "wildcards.py")
     wildcards = importlib.util.module_from_spec(spec)
@@ -95,10 +96,12 @@ def load_impact(impact_root: Path, server):
     wildcards.wildcard_dict.clear()
     wildcards.wildcard_dict.update({k: list(v) for k, v in DICTIONARY.items()})
     wildcards._on_demand_mode = False
-    namespace = {"impact": impact, "logging": logging, "PromptServer": types.SimpleNamespace(instance=server)}
+    from comfy_execution.graph_utils import is_link
+    namespace = {"is_link": is_link, "wildcards": wildcards, "impact": impact, "logging": logging, "PromptServer": types.SimpleNamespace(instance=server)}
     _extract(modules / "impact_pack.py", {PROCESSOR}, namespace)
+    helper = "_constant_text" if hasattr(wildcards, "is_link") else "resolve_wildcard_text_input"
     _extract(modules / "impact_server.py",
-             {"find_input_value", "resolve_wildcard_text_input", "onprompt_populate_wildcards"}, namespace)
+             {"find_input_value", helper, "onprompt_populate_wildcards"}, namespace)
     return wildcards, namespace[PROCESSOR], namespace["onprompt_populate_wildcards"]
 
 
@@ -278,13 +281,13 @@ class Queue:
         CAPTURED.clear()
         self.server.messages = []
         extra = dict(json_data["extra_data"], client_id="test")
-        self.executor.execute(prompt, prompt_id, extra, valid[2])
+        run = self.executor.execute(prompt, prompt_id, extra, valid[2])
         messages = self.server.messages
         errors = [d for e, d in messages if e == "execution_error"]
         cached = next((d["nodes"] for e, d in messages if e == "execution_cached"), [])
         return types.SimpleNamespace(prompt=prompt, saved=json_data["extra_data"]["extra_pnginfo"]["workflow"],
                                      feedback=feedback, captured=list(CAPTURED), errors=errors,
-                                     cached=set(cached), success=self.executor.success)
+                                     cached=set(cached), success=(run if run is not None else self.executor).success)
 
 
 # ---------------------------------------------------------------------------------------- helpers

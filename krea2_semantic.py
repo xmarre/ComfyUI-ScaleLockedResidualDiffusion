@@ -648,20 +648,29 @@ def _bytes_to_unicode() -> dict:
 _BYTE_DECODER = {c: b for b, c in _bytes_to_unicode().items()}
 
 
-def token_bytes(hf_tokenizer, ids) -> list:
-    """Exact UTF-8 bytes each token id contributes to the tokenized text."""
-    added = {}
-    decoder = getattr(hf_tokenizer, "added_tokens_decoder", None)
-    if isinstance(decoder, dict):
-        added = {int(k): getattr(v, "content", str(v)) for k, v in decoder.items()}
-    pieces = hf_tokenizer.convert_ids_to_tokens(list(ids))
+def token_bytes(tokenizer, pairs, backend) -> list:
+    """Recover raw vocabulary pieces without decoding split UTF-8 characters."""
+    # SD1Tokenizer delegates to the same SDTokenizer that produced these pairs.
+    # Its inverse vocabulary includes added tokens on both Qwen backends.
+    try:
+        entries = tokenizer.untokenize(pairs)
+    except (AttributeError, KeyError) as exc:
+        raise SemanticUnsupported(f"Krea 2 tokenizer vocabulary lookup failed: {exc}") from None
+    if not isinstance(entries, list) or len(entries) != len(pairs):
+        raise SemanticUnsupported("incomplete Krea 2 tokenizer vocabulary lookup")
+    # Embedded tokenizers can also register literal pieces outside the standard special range.
+    added = getattr(backend, "added_tokens_decoder", {})
+    if not isinstance(added, dict):
+        raise SemanticUnsupported("unsupported Krea 2 added-token table")
     out = []
-    for token_id, piece in zip(ids, pieces):
-        if token_id in added:
-            out.append(added[token_id].encode("utf-8"))
+    for pair, entry in zip(pairs, entries):
+        if not isinstance(entry, tuple) or len(entry) != 2 or entry[0] != pair \
+                or not isinstance(entry[1], str) or not entry[1]:
+            raise SemanticUnsupported("invalid or reordered Krea 2 tokenizer vocabulary entry")
+        piece = entry[1]
+        if pair[0] in added:
+            out.append(piece.encode("utf-8"))
             continue
-        if piece is None:
-            raise SemanticUnsupported(f"token id {token_id} has no vocabulary entry")
         try:
             out.append(bytes(_BYTE_DECODER[c] for c in piece))
         except KeyError:
@@ -814,12 +823,14 @@ def _token_ids(tokens: dict) -> list:
     return ids
 
 
-def _hf_tokenizer(tokenizer):
+def _qwen_backend(tokenizer):
+    """Check the active Qwen route and retain the backend name for provenance."""
     inner = getattr(tokenizer, TOKENIZER_KEY, None)
-    hf = getattr(inner, "tokenizer", None)
-    if hf is None or not hasattr(hf, "convert_ids_to_tokens"):
+    backend = getattr(inner, "tokenizer", None)
+    if getattr(tokenizer, "clip", None) != TOKENIZER_KEY or backend is None \
+            or not callable(getattr(tokenizer, "untokenize", None)):
         raise SemanticUnsupported("the CLIP tokenizer does not expose the Krea 2 Qwen tokenizer")
-    return hf
+    return backend
 
 
 def _template_parts(tokenizer, text: str):
@@ -838,8 +849,9 @@ class _Alignment:
 
     def __init__(self, tokenizer, tokens: dict, text: str):
         ids = _token_ids(tokens)
-        hf = _hf_tokenizer(tokenizer)
-        pieces = token_bytes(hf, ids)
+        backend = _qwen_backend(tokenizer)
+        self.tokenizer_name = type(backend).__name__
+        pieces = token_bytes(tokenizer, tokens[TOKENIZER_KEY][0], backend)
         prefix, user, suffix = (_nfc(_escape_roundtrip(p)) for p in _template_parts(tokenizer, text))
         expected = (prefix + user + suffix).encode("utf-8")
         if b"".join(pieces) != expected:
@@ -853,7 +865,7 @@ class _Alignment:
         for piece in pieces:
             starts.append(position)
             position += len(piece)
-        self.ids, self.hf, self.pieces, self.starts, self.end = ids, hf, pieces, starts, end
+        self.ids, self.pieces, self.starts, self.end = ids, pieces, starts, end
         self.user = user
         self.user_lo = len(prefix.encode("utf-8"))
         self.user_hi = self.user_lo + len(user.encode("utf-8"))
@@ -1065,7 +1077,7 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
     return SemanticMetadata(
         version=METADATA_VERSION, prompt_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
         ids_sha256=ids_digest, template_end=end, token_count=len(ids), rows=len(ids) - end,
-        groups=tuple(resolved), options=tuple(options), tokenizer=type(align.hf).__name__, ids=tuple(ids[end:]),
+        groups=tuple(resolved), options=tuple(options), tokenizer=align.tokenizer_name, ids=tuple(ids[end:]),
         prompt=text, annotated_prompt="" if inline is None else inline.annotated, wildcards=wildcards)
 
 
@@ -1084,7 +1096,7 @@ def empty_metadata(tokenizer, tokens: dict, text: str, annotated: str = "") -> S
         version=METADATA_VERSION, prompt_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
         ids_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest(), template_end=end,
         token_count=len(ids), rows=len(ids) - end, groups=(), options=(("inline", True),),
-        tokenizer=type(_hf_tokenizer(tokenizer)).__name__, ids=tuple(ids[end:]), prompt=text,
+        tokenizer=type(_qwen_backend(tokenizer)).__name__, ids=tuple(ids[end:]), prompt=text,
         annotated_prompt=annotated)
 
 
