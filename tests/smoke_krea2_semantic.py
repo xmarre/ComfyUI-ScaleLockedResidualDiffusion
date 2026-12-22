@@ -57,6 +57,74 @@ class FakeKrea2Clip:
         return [[torch.stack(rows).unsqueeze(0), {"pooled_output": None}]]
 
 
+def native_encoder_checks(torch, package_name):
+    """Use native CLIP, all 36 Qwen layers and 12 taps with reduced widths and random CPU weights."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import comfy.sd
+    from comfy.text_encoders import krea2, qwen3vl
+
+    sem = sys.modules[package_name + ".krea2_semantic"]
+    encode = sys.modules[package_name + ".semantic_nodes"].encode_semantic
+
+    class TinyQwen(qwen3vl.Qwen3VL_4BConfig):
+        head_dim = 16
+        rope_dims = [2, 3, 3]
+
+        def __init__(self):
+            super().__init__(hidden_size=32, intermediate_size=64, num_attention_heads=2, num_key_value_heads=1)
+
+    vision = dict(hidden_size=32, intermediate_size=64, depth=1, deepstack_visual_indexes=[])
+    target = SimpleNamespace(params={}, clip=krea2.te(), tokenizer=krea2.Krea2Tokenizer)
+    with patch.dict(qwen3vl.QWEN3VL_CONFIGS, qwen3vl_4b=TinyQwen), \
+            patch.dict(qwen3vl.QWEN3VL_VISION, qwen3vl_4b=vision):
+        clip = comfy.sd.CLIP(target, model_options={"dtype": torch.float32}, disable_dynamic=True)
+    with torch.no_grad():
+        for param in clip.cond_stage_model.parameters():
+            if param.ndim == 1:
+                param.fill_(1)
+            else:
+                param.normal_(std=0.05)
+
+    def check(active, text, neutral=False):
+        tokens = active.tokenize(text)
+        ids = [pair[0] for pair in tokens[sem.TOKENIZER_KEY][0]]
+        native, options = active.encode_from_tokens_scheduled(tokens)[0]
+        result = encode(active, text, "" if neutral else "hair: red hair", neutral_metadata=neutral)[0]
+        actual, annotated = result[0]
+        meta = sem.metadata_of(result)
+        assert meta.tokenizer == type(active.tokenizer.qwen3vl_4b.tokenizer).__name__
+        assert meta.ids == tuple(ids[meta.template_end:])
+        assert actual.shape == (1, meta.rows, 12 * 32)
+        assert actual.device == native.device and actual.dtype == native.dtype
+        assert torch.isfinite(actual).all() and torch.equal(actual, native)
+        assert annotated.keys() == options.keys() | {sem.METADATA_KEY}
+        assert ("attention_mask" in options) == ("<|endoftext|>" in text)
+        for key, value in options.items():
+            torch.testing.assert_close(annotated[key], value, atol=0, rtol=0)
+        if neutral:
+            assert not meta.groups
+        else:
+            assert meta.group("hair").rows == (7, 8)
+            assert meta.group("hair").token_ids == (2518, 6869)
+        return actual
+
+    text = "portrait of Café 🍓, red hair"
+    clone = clip.clone()
+    assert clone.tokenizer is clip.tokenizer
+    baseline = check(clip, text)
+    assert torch.equal(check(clone, text, neutral=True), baseline)
+    check(clone, text + "<|endoftext|>")
+    key = "text_encoders.qwen3vl_4b.transformer.model.layers.0.self_attn.q_proj"
+    weights = {key + ".lora_up.weight": torch.randn(32, 2), key + ".lora_down.weight": torch.randn(2, 32)}
+    _, patched = comfy.sd.load_lora_for_models(None, clone, weights, 0, 1)
+    assert patched.tokenizer is clip.tokenizer
+    assert not torch.equal(check(patched, text), baseline)
+    assert torch.equal(check(clip, text), baseline)
+    return list(baseline.shape)
+
+
 def tokenizer_checks(torch, package_name):
     sem = sys.modules[package_name + ".krea2_semantic"]
     from comfy.text_encoders.krea2 import Krea2Tokenizer
@@ -107,6 +175,11 @@ def tokenizer_checks(torch, package_name):
     raw_ids = [int(t[0]) for t in tok.tokenize_with_weights(raw)["qwen3vl_4b"][0]]
     assert raw_meta.template_end == 3 and raw_ids[3] == raw_meta.group("id").token_ids[0]
     out["raw_template_end"] = raw_meta.template_end
+    # Split UTF-8 bytes must survive token lookup even at the end of a long prompt.
+    long_text = ("cloud, " * 2048) + "Cafe\u0301 🍓"
+    long_meta = resolve(long_text, "fruit: 🍓")
+    assert long_meta.group("fruit").token_ids == (11162, 235, 241)
+    assert long_meta.group("fruit").rows[0] > 4096
     out["inline"] = inline_tokenizer_checks(sem, tok)
     return out
 
@@ -1067,6 +1140,7 @@ def main():
               "runtime": checks(torch, model, package, package_name),
               "sampler": sampler_checks(torch, model, package, package_name, spectrum),
               "workflow": workflow_checks(package)}
+    result["native_encoder_shape"] = native_encoder_checks(torch, package_name)
     print(json.dumps({"case": "semantic", "summary": result}, default=str))
     print("krea2 semantic token guidance smoke: ok")
 
