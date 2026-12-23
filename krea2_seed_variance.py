@@ -18,8 +18,9 @@ _MAX_SEED = (1 << 64) - 1
 # the knot is rounded away from it. The common end lies this far (sampling percent)
 # before the split instead. A high sampling shift flattens the sigma curve, so the lead
 # must be well above the FP32 rounding of a knot; it must also stay well below the 1e-4
-# spacing of the native Flux sigma table. A knot at the split then belongs to the
-# second interval only. The end stays shared, so no sigma is left without conditioning.
+# spacing of the native Flux sigma table. A knot at the split then normally belongs to
+# the second interval only. The end stays shared, so no sigma is left without conditioning,
+# but a sigma that equals it still selects both (see docs/krea2-seed-variance.md).
 _SWITCH_LEAD = 2e-5
 
 
@@ -175,7 +176,10 @@ class Krea2SemanticSeedVariance:
         if not torch.isfinite(noisy).all().item():
             raise ValueError("Krea 2 Semantic Seed Variance: perturbation overflowed the conditioning dtype")
         if torch.equal(noisy, emb):
-            return finish(conditioning, "No effective tensor change; conditioning unchanged.", matched_counterfactual)
+            message = "No effective tensor change; conditioning unchanged."
+            if semantic_rows and not eligible.any().item():
+                message += " There is no row outside protected_groups, the masked range and the null rows."
+            return finish(conditioning, message, matched_counterfactual)
 
         switch = steps_switchover_percent / 100.0 - _SWITCH_LEAD
         if noise_insert == "noise on all steps":
