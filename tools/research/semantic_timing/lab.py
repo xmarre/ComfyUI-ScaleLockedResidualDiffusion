@@ -48,13 +48,14 @@ import hashlib
 CACHE = OUT + "/x0"; os.makedirs(CACHE, exist_ok=True)
 def arm(name, diagnostics=False, **extra):
     """``concept[:none|desc]`` or ``concept:<mode><gain>``; modes c=coupled p=preserve_text_mass m=mass_only r=independent_residual."""
-    concept, _, spec = name.partition(":")
+    concept, _, spec = name.partition(":"); spec, _, only = spec.partition("@")
     if spec in ("none", "desc"): return CONDS[f"{concept}_{spec}"]["cond"], None
     cond = CONDS[concept]["cond"]
     if not spec: return cond, None
     kw = {"c": dict(mass_policy="coupled"), "p": dict(mass_policy="preserve_text_mass"), "m": dict(mass_policy="mass_only"),
           "r": dict(mode="independent_residual")}[spec[0]]
-    return cond, guidance(cond, gain=float(spec[1:]), diagnostics=diagnostics, **kw, **extra)
+    if only: kw.update(group_gains=f"{only}={spec[1:]}")  # one group; the others stay neutral
+    return cond, guidance(cond, gain=1.0 if only else float(spec[1:]), diagnostics=diagnostics, **kw, **extra)
 def ev(x, sigma, name, role="planner"):
     """Memoised x0 of arm ``name`` at the frozen state x."""
     key = hashlib.sha256(x.contiguous().numpy().tobytes() + f"|{float(sigma):.9g}|{name}|{role}".encode()).hexdigest()[:24]
