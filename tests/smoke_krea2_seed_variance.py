@@ -180,6 +180,17 @@ def schedule_checks(torch, model, package):
                 overlaps += sum(len(o) == 2 for o in _native_owners(
                     torch, sampling, _timed(positive, percent / 100), sigmas))
     assert overlaps > 0
+    # A high shift flattens the sigma curve, so the common end comes closest to the knot in FP32.
+    import comfy.model_sampling
+    shifted = type("Shifted", (comfy.model_sampling.ModelSamplingFlux, comfy.model_sampling.CONST), {})()
+    for shift in (.5, 3.15, 4.1, 5.0):
+        shifted.set_parameters(shift=shift)
+        for percent in (5, 10, 15, 25, 50):
+            positive, _, _ = node.apply([[emb, {}]], **dict(_OPTIONS, steps_switchover_percent=percent))
+            for steps in range(6, 21):
+                got = _native_owners(torch, shifted, positive,
+                                     comfy.samplers.calculate_sigmas(shifted, "simple", steps)[:-1])
+                assert got == [(int(100 * k >= percent * steps),) for k in range(steps)], (shift, percent, steps, got)
     # Other schedulers, and the arithmetic and geometric midpoints that multi-evaluation solvers use.
     positive, _, _ = node.apply([[emb, {}]], **_OPTIONS)
     for scheduler in comfy.samplers.SCHEDULER_NAMES:
@@ -202,9 +213,9 @@ def _dispatch(log):
     original = comfy.samplers._calc_cond_batch
 
     def spy(model, conds, x, timestep, options):
-        if len(conds) and conds[-1 if len(conds) == 1 else 0] is not None:
-            groups = [[c for c in group if comfy.samplers.get_area_and_mult(c, x, timestep) is not None]
-                      for group in conds if group is not None]
+        groups = [[c for c in group if comfy.samplers.get_area_and_mult(c, x, timestep) is not None]
+                  for group in conds if group is not None]
+        if groups:
             log.append((float(timestep[0]), max(len(g) for g in groups), min(len(g) for g in groups)))
         return original(model, conds, x, timestep, options)
 

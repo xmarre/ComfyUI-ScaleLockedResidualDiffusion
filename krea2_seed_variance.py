@@ -16,10 +16,11 @@ _MAX_SEED = (1 << 64) - 1
 # sampler sigma in its FP32 dtype. Two intervals that meet at the split percent are
 # therefore both active on a scheduler knot at that percent, or either one alone when
 # the knot is rounded away from it. The common end lies this far (sampling percent)
-# before the split instead: more than the FP32 rounding of a knot, and less than the
-# 1e-4 spacing of the native Flux sigma table. A knot at the split then belongs to the
+# before the split instead. A high sampling shift flattens the sigma curve, so the lead
+# must be well above the FP32 rounding of a knot; it must also stay well below the 1e-4
+# spacing of the native Flux sigma table. A knot at the split then belongs to the
 # second interval only. The end stays shared, so no sigma is left without conditioning.
-_SWITCH_LEAD = 1.5e-6
+_SWITCH_LEAD = 2e-5
 
 
 def _protected_rows(metadata, names):

@@ -12,11 +12,11 @@ The variance controls are based on [Krea Seed Variance Enhancer](https://github.
 
 Exactly one entry conditions each scheduler step. A step that falls on the split percent belongs to the second interval. With `simple`, 8 steps and a 25% split, the first two evaluations use the first entry and the other six use the second entry. The rule is the same for noise on beginning steps and noise on ending steps.
 
-ComfyUI includes both ends of a conditioning interval and compares them with the sampler sigma in FP32. Two intervals that meet at the split percent itself can therefore both be active on a scheduler step there. ComfyUI then evaluates both entries and averages them. Depending on rounding, the step can also fall into either interval alone. The node places the common end 1.5e-6 (sampling percent as a fraction) before the split. This is more than the FP32 rounding of a scheduler step and less than the spacing of the native Flux sigma table.
+ComfyUI includes both ends of a conditioning interval and compares them with the sampler sigma in FP32. Two intervals that meet at the split percent itself can therefore both be active on a scheduler step there. ComfyUI then evaluates both entries and averages them. Depending on rounding, the step can also fall into either interval alone. The node places the common end 0.002 percentage points before the split. This is more than the FP32 rounding of a scheduler step, also at a high sampling shift, and one fifth of the spacing of the native Flux sigma table.
 
-The two entries still share their end, so every sigma has conditioning. The one FP32 sigma equal to that end still selects both entries. Native schedulers do not place a step at the split there. A custom sigma list or a solver midpoint can hit it only by coincidence. Tools that accept two complementary intervals, such as ModeExplorer scheduled conditioning, still recognize the pair.
+The two entries still share their end, so every sigma has conditioning. The one FP32 sigma equal to that end still selects both entries. A step at the split does not land there with the native schedulers at 6 to 20 steps and sampling shifts from 0.2 to 5. A custom sigma list, a solver midpoint or a more extreme shift can still hit it by coincidence. Tools that accept two complementary intervals, such as ModeExplorer scheduled conditioning, still recognize the pair.
 
-Images change only for settings that have a scheduler step at the split percent, such as 8, 12, 16 or 20 `simple` steps at 25%. Those runs had a mixed evaluation, or an evaluation in the first interval. They now switch at that step and need no second forward. `sa_solver_pece` evaluates a step twice, so it saves two forwards. Runs without a step at the split are bit-identical.
+Images change only for settings that evaluate the model at the split percent, or less than 0.002 percentage points before it, such as 8, 12, 16 or 20 `simple` steps at 25%. Those runs had a mixed evaluation, or an evaluation in the first interval. They now switch at that step and need no second forward. `sa_solver_pece` evaluates a step twice, so it saves two forwards. All other runs are bit-identical.
 
 Spectrum does not forecast with SA-Solver or SA-Solver PECE when the conditioning is timed. This does not depend on the switch position.
 
@@ -29,4 +29,4 @@ Spectrum does not forecast with SA-Solver or SA-Solver PECE when the conditionin
 - The diagnostics report the number of protected rows.
 - Gains are set later, in Token Guidance or Prompt Weighting. This node cannot see them, so name the groups that you strengthen there.
 
-Protection covers the rows of the target phrase only. The text encoder also spreads a concept to other rows, and the DiT text layers mix all rows, so the concept can still change. Protection reduces seed variation of the protected concept.
+Protection covers the rows of the target phrase only. The text encoder also spreads a concept to other rows, and the DiT text layers mix all rows, so the concept can still change. The setting is intended to reduce the effect of the noise on a concept. It does not strengthen the concept.
