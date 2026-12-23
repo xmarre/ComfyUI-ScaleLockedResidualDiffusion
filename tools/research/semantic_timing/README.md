@@ -22,3 +22,5 @@ Arm names: `concept`, `concept:none`, `concept:desc`, `concept:<mode><gain>` wit
 `p` (preserve_text_mass), `m` (mass_only) or `r` (independent_residual).
 
 The loader targets CPU execution (`--cpu`).
+
+Results and limits: [`docs/research/semantic-timing`](../../../docs/research/semantic-timing/README.md).

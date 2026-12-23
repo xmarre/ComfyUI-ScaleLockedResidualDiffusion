@@ -1,0 +1,92 @@
+[
+ {
+  "concept": "long",
+  "step": 0,
+  "sigma": 1.0,
+  "arm": "long:c16@concept",
+  "rel": 0.4243967226127878,
+  "ratio_concept": 0.8768567798708717,
+  "cos_concept": -0.06197177718588689,
+  "projection": -0.054340372986091935
+ },
+ {
+  "concept": "long",
+  "step": 0,
+  "sigma": 1.0,
+  "arm": "long:c16",
+  "rel": 0.6787802990954792,
+  "ratio_concept": 1.4024451075879134,
+  "cos_concept": -0.2123889303052012,
+  "projection": -0.29786381621235974
+ },
+ {
+  "concept": "long",
+  "step": 0,
+  "sigma": 1.0,
+  "arm": "long:p16",
+  "rel": 0.6233906743450977,
+  "ratio_concept": 1.288003205921324,
+  "cos_concept": -0.26325598552431395,
+  "projection": -0.339074553333294
+ },
+ {
+  "concept": "long",
+  "step": 1,
+  "sigma": 0.956723690032959,
+  "arm": "long:c16@concept",
+  "rel": 0.6872243322132341,
+  "ratio_concept": 0.8697975830697465,
+  "cos_concept": -0.2341882094037836,
+  "projection": -0.2036963385228427
+ },
+ {
+  "concept": "long",
+  "step": 1,
+  "sigma": 0.956723690032959,
+  "arm": "long:c16",
+  "rel": 1.0018761965519625,
+  "ratio_concept": 1.2680422584711644,
+  "cos_concept": -0.13326187464727968,
+  "projection": -0.16898168849583772
+ },
+ {
+  "concept": "long",
+  "step": 1,
+  "sigma": 0.956723690032959,
+  "arm": "long:p16",
+  "rel": 0.8219778330022829,
+  "ratio_concept": 1.0403507253297533,
+  "cos_concept": -0.1271165238449801,
+  "projection": -0.13224576778352193
+ },
+ {
+  "concept": "long",
+  "step": 2,
+  "sigma": 0.9045307636260986,
+  "arm": "long:c16@concept",
+  "rel": 0.5586150660656217,
+  "ratio_concept": 0.8249296391238764,
+  "cos_concept": -0.2573051818619644,
+  "projection": -0.2122586708180937
+ },
+ {
+  "concept": "long",
+  "step": 2,
+  "sigma": 0.9045307636260986,
+  "arm": "long:c16",
+  "rel": 0.8775542788550544,
+  "ratio_concept": 1.2959201757055243,
+  "cos_concept": -0.18323526029201617,
+  "projection": -0.23745827071307712
+ },
+ {
+  "concept": "long",
+  "step": 2,
+  "sigma": 0.9045307636260986,
+  "arm": "long:p16",
+  "rel": 0.635608716490929,
+  "ratio_concept": 0.9386293012320184,
+  "cos_concept": -0.10157798865395948,
+  "projection": -0.09534407651081987
+ }
+]
