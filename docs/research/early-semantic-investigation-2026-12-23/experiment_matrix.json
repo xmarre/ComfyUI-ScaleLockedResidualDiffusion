@@ -1,0 +1,91 @@
+{
+  "schema_version": 2,
+  "base_workflow_note": "Pass YOUR OWN exported ComfyUI API workflow JSON to build_experiment_workflows.py; do NOT assume checked-in reference workflow settings match your installed WSL workflow.",
+  "reference_workflow_examples": [
+    "workflows/krea2-advanced.api.json",
+    "workflows/krea2-benchmark.api.json",
+    "pr-30:workflows/semantic-center.api.json"
+  ],
+  "purpose": "Controlled counterfactual experiment matrix (Sections 7A-7E) for early-stage semantic guidance in Krea 2 / SLRD. Run with matched seeds, identical initial noise, identical model weights, and identical schedules.",
+  "common_settings": {
+    "seed_list": [42, 1337, 2026, 777913614811165],
+    "target_resolution": [1536, 2304],
+    "planner_megapixels": 0.75,
+    "steps": 8,
+    "scheduler": "simple",
+    "sampler_name": "euler",
+    "cfg": 1.0,
+    "composition_lock_sigma": 0.6,
+    "coarse_lock_strength": 0.0,
+    "mid_lock_strength": 0.0,
+    "regeneration_mode": "trajectory_auto_native",
+    "stage_planning": "auto_two_passes",
+    "first_stage_source": "completed_planner_coupled_noise",
+    "first_stage_blend": 1.0,
+    "first_stage_steps": 4,
+    "first_stage_upscale": "configured",
+    "latent_upscale_method": "sesqui_wan21",
+    "mode_explorer_enabled": false,
+    "spectrum_enabled": false,
+    "handoff_diagnostics": "log_and_save_latents",
+    "save_contact_sheet_sigmas": [1.0, 0.904531, 0.759511, 0.654567, 0.512844, 0.310901, 0.0]
+  },
+  "probes": {
+    "dwarfism_structural": {
+      "absent_prompt": "A full-body standing photograph of an adult human facing forward, eye-level camera, neutral studio background, wearing plain athletic shorts and t-shirt, even soft lighting, entire body head to feet visible.",
+      "target_prompt": "A full-body standing photograph of an adult human with dwarfism, characteristic short stature, proportionally larger head, shortened arms and legs, compact torso, facing forward, eye-level camera, neutral studio background, wearing plain athletic shorts and t-shirt, even soft lighting, entire body head to feet visible.",
+      "explicit_ordinary_prompt": "A full-body standing photograph of an adult person with achondroplasia dwarfism, noticeably short limbs with shortened upper arms and thighs, broad compact torso, larger head-to-body ratio, standing straight facing forward, eye-level camera, neutral studio background, wearing plain athletic shorts and t-shirt, even soft lighting, entire body head to feet visible.",
+      "targets": "structure: dwarfism, characteristic short stature, proportionally larger head, shortened arms and legs, compact torso",
+      "reference_prompt_matched_len_note": "Keep token count matched when testing ASAG competition_strength > 0 to avoid log(N_T/N_R) length confound."
+    },
+    "fish_skin_appearance": {
+      "absent_prompt": "A full-body standing photograph of an adult human facing forward, eye-level camera, neutral studio background, wearing plain athletic shorts, even soft lighting, natural human skin, entire body head to feet visible.",
+      "target_prompt": "A full-body standing photograph of an adult human with fish-like skin covered in overlapping iridescent fish scales, nonhuman aquatic surface texture, normal human body proportions and face, facing forward, eye-level camera, neutral studio background, wearing plain athletic shorts, even soft lighting, entire body head to feet visible.",
+      "explicit_ordinary_prompt": "A full-body standing photograph of an adult human whose entire exposed skin is densely covered in glossy overlapping silver-blue fish scales like a carp, wet iridescent aquatic dermis, retaining standard human skeleton, limb lengths, and facial anatomy, facing forward, eye-level camera, neutral studio background, wearing plain athletic shorts, even soft lighting, entire body head to feet visible.",
+      "targets": "material: fish-like skin, overlapping iridescent fish scales, nonhuman aquatic surface texture",
+      "group_stage_note": "Test both reference-workflow stage=refinement_only AND stage=all / planner_only."
+    }
+  },
+  "matrix": {
+    "7A_conditioning_controls": [
+      {"id": "A0_absent", "prompt_key": "absent_prompt", "asag_enabled": false, "token_enabled": false},
+      {"id": "A1_neutral_g1", "prompt_key": "target_prompt", "asag_enabled": false, "token_enabled": true, "mode": "selective_log_odds", "gain": 1.0},
+      {"id": "A2_elevated_preserve", "prompt_key": "target_prompt", "asag_enabled": true, "token_enabled": true, "mode": "selective_log_odds", "mass_policy": "preserve_text_mass", "gain": 8.0, "stage_scope": "all"},
+      {"id": "A3_elevated_coupled", "prompt_key": "target_prompt", "asag_enabled": true, "token_enabled": true, "mode": "selective_log_odds", "mass_policy": "coupled", "gain": 8.0, "stage_scope": "all"},
+      {"id": "A4_elevated_residual", "prompt_key": "target_prompt", "asag_enabled": true, "token_enabled": true, "mode": "independent_residual", "gain": 4.0, "stage_scope": "all"},
+      {"id": "A5_explicit_ordinary", "prompt_key": "explicit_ordinary_prompt", "asag_enabled": false, "token_enabled": false},
+      {"id": "A6_asag_content_only", "prompt_key": "target_prompt", "asag_enabled": true, "content_strength": 1.0, "competition_strength": 0.0, "reference_mode": "provided_conditioning", "note": "Isolate content term q(T-R) vs competition-only (p-q)(T-I) which drops R."}
+    ],
+    "7B_temporal_controls": [
+      {"id": "B0_disabled", "gain": 1.0, "sigma_start": 1.0, "sigma_end": 0.0, "schedule": "constant"},
+      {"id": "B1_const_half_g4", "gain": 4.0, "sigma_start": 1.0, "sigma_end": 0.5, "schedule": "constant", "stage_scope": "all", "note": "Integrated sum log(g) = 7 * ln(4) = 9.7041 over SIMPLE(8) k=0..6."},
+      {"id": "B2_early_only_1_to_065", "gain": 8.0, "sigma_start": 1.0, "sigma_end": 0.65, "schedule": "constant", "stage_scope": "all", "note": "Planner k=0..5 (SIMPLE 8)."},
+      {"id": "B3_early_only_1_to_090", "gain": 8.0, "sigma_start": 1.0, "sigma_end": 0.90, "schedule": "constant", "stage_scope": "all", "note": "Planner k=0..2 only."},
+      {"id": "B4_mid_only_085_to_050", "gain": 8.0, "sigma_start": 0.85, "sigma_end": 0.50, "schedule": "constant", "stage_scope": "all", "note": "Planner k=3..6."},
+      {"id": "B5_late_only_055_to_000", "gain": 8.0, "sigma_start": 0.55, "sigma_end": 0.0, "schedule": "constant", "stage_scope": "all", "note": "Post-release k=6,7 + refinement."},
+      {"id": "B6_linear_decay_dose_matched_half", "gain": 9.77, "sigma_start": 1.0, "sigma_end": 0.5, "schedule": "linear_decay", "stage_scope": "all", "note": "Exact dose match to B1_const_half_g4 on SIMPLE(8) [1.0,0.5]: sum(w)=4.257051 -> peak g=exp(9.7041/4.257051)=9.77."},
+      {"id": "B7_linear_rise_dose_matched_half", "gain": 34.39, "sigma_start": 1.0, "sigma_end": 0.5, "schedule": "linear_rise", "stage_scope": "all", "note": "Exact dose match to B1_const_half_g4 on SIMPLE(8) [1.0,0.5]: sum(w)=2.742949 -> peak g=exp(9.7041/2.742949)=34.39. k=0 weight is 0.0 (inert)."}
+    ],
+    "7C_architecture_controls": [
+      {"id": "C0_native_single_res", "node": "KSampler", "width": 1536, "height": 2304, "steps": 8, "gain": 8.0, "mass_policy": "coupled"},
+      {"id": "C1_slrd_trajectory_lock060", "first_stage_source": "trajectory", "composition_lock_sigma": 0.60, "coarse_lock_strength": 0.0, "mid_lock_strength": 0.0, "group_stage": "all"},
+      {"id": "C2_slrd_trajectory_minlock099", "first_stage_source": "trajectory", "composition_lock_sigma": 0.99, "coarse_lock_strength": 0.0, "mid_lock_strength": 0.0, "group_stage": "all", "note": "SLRD rejects composition_lock_sigma=1.0 (nodes.py:1107-1111); 0.99 yields release=1 (only k=0 locked on SIMPLE(8))."},
+      {"id": "C3_slrd_completed_coupled_ref_overrides", "first_stage_source": "completed_planner_coupled_noise", "composition_lock_sigma": 0.60, "group_stage": "base_workflow_inherited", "note": "Preserves base workflow group_overrides (in krea2-advanced/semantic-center: material/texture/color=refinement_only, subject/setting/lighting=planner_only)."},
+      {"id": "C4_slrd_completed_coupled_all_stages", "first_stage_source": "completed_planner_coupled_noise", "composition_lock_sigma": 0.60, "group_stage": "all"},
+      {"id": "C5_slrd_planner_only", "first_stage_source": "completed_planner_coupled_noise", "composition_lock_sigma": 0.60, "group_stage": "planner_only"},
+      {"id": "C6_slrd_refinement_only", "first_stage_source": "completed_planner_coupled_noise", "composition_lock_sigma": 0.60, "group_stage": "refinement_only"}
+    ],
+    "7D_acceleration_controls": [
+      {"id": "D0_unaccelerated_euler", "sampler_name": "euler", "spectrum_enabled": false, "mode_explorer_enabled": false},
+      {"id": "D1_euler_spectrum_default", "sampler_name": "euler", "spectrum_enabled": true, "sa_planner_spectrum_forecasts": true, "extrapolation_guard_enabled": true, "max_extrapolation_span_ratio": 0.5},
+      {"id": "D2_euler_spectrum_bootstrap", "sampler_name": "euler", "spectrum_enabled": true, "warmup": 1, "bootstrap": true, "sa_planner_spectrum_forecasts": true},
+      {"id": "D3_er_sde_unaccel_vs_spectrum", "sampler_name": "er_sde", "spectrum_enabled": "sweep:[false,true]", "note": "Test H7: ER-SDE lacks sa_isolation stochastic forecast rejection."},
+      {"id": "D4_sa_pece_policies", "sampler_name": "sa_solver_pece", "spectrum_enabled": true, "sa_pece_forecast_policy": "sweep:['off','balanced_detail','max_speed']"},
+      {"id": "D5_seed_variance_pr31", "sampler_name": "euler", "seed_variance_enabled": true, "steps_switchover_percent": 25.0, "mode_explorer_enabled": "sweep:[false,true]", "note": "Check shared endpoint knot k=2 (s=0.904531) on SIMPLE(8)."}
+    ],
+    "7E_same_state_and_branching": [
+      {"id": "E0_same_state_x0", "sigmas": [1.0, 0.956724, 0.904531, 0.840349, 0.759511, 0.654567, 0.512844, 0.310901], "compare": ["A1_neutral_g1", "A2_elevated_preserve", "A3_elevated_coupled", "A4_elevated_residual", "A5_explicit_ordinary", "A6_asag_content_only"], "metric": "summarize_delta_on_device (clean-latent x0_hat, FFT bands, spatial q95/rms, RNG equality)"},
+      {"id": "E1_branch_from_intermediate", "branch_sigmas": [0.904531, 0.759511, 0.654567, 0.512844], "protocol": "Run baseline neutral trajectory to branch_sigma, clone x_t, then branch OFF->ON vs ON->ON vs ON->OFF through completion; decode final + branch points through identical production Wan 2.1 VAE."}
+    ]
+  }
+}

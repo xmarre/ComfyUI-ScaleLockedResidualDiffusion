@@ -1,0 +1,119 @@
+{
+  "snapshot_date_utc": "2026-12-23",
+  "audit_environment": {
+    "gpu": "none (no nvidia-smi)",
+    "pytorch": "not installed",
+    "krea2_weights": "not available",
+    "python": "3.12 (stdlib + PIL only; no numpy/scipy/matplotlib/torch)",
+    "note": "All findings are source-level, mathematical, and CPU-analytical unless explicitly noted otherwise."
+  },
+  "repositories": {
+    "xmarre/ComfyUI-ScaleLockedResidualDiffusion": {
+      "url": "https://github.com/xmarre/ComfyUI-ScaleLockedResidualDiffusion",
+      "base_branch": "main",
+      "base_sha": "adb912b3c63dbbd8e7adc87e061e2fa1f361a865",
+      "release": "v1.4.1",
+      "reference_manifest_runtime_sha": "63dec5cf637f563f8bf79a28d1e7c6d3d1bdb77b",
+      "open_pr_stack": [
+        {
+          "pr": 29,
+          "branch": "work/native-spark-telemetry",
+          "head_sha": "69363b42b38ff4ef1be5a49283da75573e21d537",
+          "draft": false,
+          "role": "Removes CK_SPARK_EIGH optional eigensolver counters; keeps 5-tuple spark_partition_witness()."
+        },
+        {
+          "pr": 30,
+          "branch": "work/semantic-control-v1",
+          "head_sha": "c0dbffbcf3f65c7086abfd6133fbd9db0ddbed64",
+          "draft": false,
+          "role": "Adds SEMANTIC_SELECTION_V1 / SEMANTIC_POLICY_V1 inputs, authored_groups, workflows/semantic-center.api.json.",
+          "pin_drift_note": "PR #30 body pins DoRA #97 to 0e3ba64e019b55cfbbdcf020347ef61619a18c97, behind live #97 HEAD 68d944abe7c15254cd329d76ed2cc6f87362d00c."
+        },
+        {
+          "pr": 31,
+          "branch": "work/krea2-semantic-seed-variance",
+          "head_sha": "70511f69cda371d5ddb6ae6fbdf09c5a76eb2d47",
+          "draft": true,
+          "role": "Adds krea2_seed_variance.py emitting complementary timed positive conditioning entries."
+        },
+        {
+          "pr": 32,
+          "branch": "feature/native-completed-planner",
+          "head_sha": "fb2a729feeb8ecb20f0aa5bbe972ecf9fe139c8e",
+          "draft": false,
+          "role": "Extends completed-planner cold start (first_stage_blend=1.0) to non-Euler native Krea 2 solvers."
+        },
+        {
+          "pr": 33,
+          "branch": "fix/krea2-native-untokenize",
+          "head_sha": "123b63185d17dff9de1bf61c7aae90c3d261de6e",
+          "draft": false,
+          "role": "Replaces convert_ids_to_tokens with tokenizer.untokenize(pairs) after ComfyUI #18481/#18556."
+        }
+      ]
+    },
+    "xmarre/ComfyUI-ModeExplorer": {
+      "url": "https://github.com/xmarre/ComfyUI-ModeExplorer",
+      "base_branch": "main",
+      "base_sha": "26291aeb57765ff181ccca5aa02ff17f3fed5161",
+      "release": "v0.2.0",
+      "open_prs": [
+        {
+          "pr": 4,
+          "branch": "work/seed-variance-compat",
+          "head_sha": "99497b5bd281d0b16cc7a6c4342727496fef76f6",
+          "draft": true,
+          "role": "Accepts two complementary timed positive conditioning entries from SLRD #31; skips shared endpoints."
+        }
+      ]
+    },
+    "xmarre/ComfyUI-Spectrum-Krea2": {
+      "url": "https://github.com/xmarre/ComfyUI-Spectrum-Krea2",
+      "base_branch": "main",
+      "base_sha": "cc66c10d786615c7641950a422dbf6da7d93b892",
+      "release": "v0.3.0",
+      "notes": "PR #6 merged at cc66c10 after PR #7 (dfe89a673f231c26c40e4a42fd89e41f0b190317). Base audited ComfyUI in contracts.py:2 is 7ad7adb38f6cbb6c2b0713d3bd44c3fb2b9c8ebe. SLRD #33 notes pinned Spectrum 2f4e23c rejects newer DiT source contracts."
+    },
+    "xmarre/ComfyUI-DoRA-Dynamic-LoRA-Loader": {
+      "url": "https://github.com/xmarre/ComfyUI-DoRA-Dynamic-LoRA-Loader",
+      "base_branch": "main",
+      "base_sha": "0b4e7afb0cec4a4ac5b35a2dedd2c398aaa2a1b3",
+      "release": "v1.1.0",
+      "open_prs": [
+        {"pr": 95, "head_sha": "97a7efb5ae0a89cd2b4d8c124decc6890470ae54", "draft": false, "role": "Compact auto-strength UI payloads (unrelated)."},
+        {"pr": 96, "head_sha": "cc9a4b4ae33dff8ac73ef46da323214202c7343b", "draft": true, "role": "Impact wildcard_provenance output contract test."},
+        {"pr": 97, "head_sha": "68d944abe7c15254cd329d76ed2cc6f87362d00c", "draft": false, "role": "State Text Box Semantic Control Center (work/semantic-control-v1)."},
+        {"pr": 98, "head_sha": "0e0017f102c1881285eba4cf16ac79e9f1c11cb8", "draft": false, "role": "Switchable group presets + vacant counterfactual_groups stripping (base: work/semantic-control-v1)."}
+      ]
+    },
+    "xmarre/ComfyUI-Impact-Pack": {
+      "url": "https://github.com/xmarre/ComfyUI-Impact-Pack",
+      "base_branch": "Main",
+      "base_sha": "cefd6ec120317b39b02d7ee441dca09b431014a7",
+      "open_prs": [
+        {"pr": 25, "head_sha": "f8595c01710378f3676cb0b44ae81345543449a9", "draft": true, "role": "Records wildcard_provenance in ImpactWildcardProcessor."},
+        {"pr": 26, "head_sha": "3a8e8e2467445235864944271ba9108c32304b04", "draft": true, "role": "Legacy save/restore validation (branched from Main; NO wildcard_provenance)."}
+      ]
+    },
+    "Comfy-Org/ComfyUI": {
+      "url": "https://github.com/Comfy-Org/ComfyUI",
+      "audited_clone_sha": "4bfeebcfa77eb675902dad46bd702c9f72888af2",
+      "reference_manifest_base_sha": "5be6a557ff5171ae6a289b4e00c1794ee0c532c3",
+      "reference_manifest_overlay_pr_18371_sha": "5350a79cc8dfdbd263eac6d8f5d617e94c762c6c",
+      "referenced_upstream_prs": [18371, 18481, 18556]
+    },
+    "Comfy-Org/comfy-kitchen": {
+      "url": "https://github.com/Comfy-Org/comfy-kitchen",
+      "reference_manifest_base_sha": "e259c3de3850a7997e04a3dd3bb91798de06dbfe",
+      "reference_manifest_overlays": [
+        {"pr": 408, "head_sha": "379cd1574340cb8a5325d5e16a11ed435b94a5cf", "role": "Grouped Spark LSE"},
+        {"pr": 410, "head_sha": "abaff2808f46740cb6bb9ce2b0eedc9f13b23119", "role": "Shared ConvRot prep"}
+      ]
+    },
+    "xmarre/ComfyUI-Patcher": {
+      "url": "https://github.com/xmarre/ComfyUI-Patcher",
+      "audited_revision": "3557053c6d2db27e6d601f74721cb2f9ae71ae54"
+    }
+  }
+}
