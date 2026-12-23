@@ -1,5 +1,6 @@
 """Seed variance with semantic and matched-counterfactual verification (real ComfyUI CPU)."""
 import argparse
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -50,7 +51,8 @@ def checks(torch, model, package, name):
     sem.verify_conditioning(positive, derived)
     rejected(lambda: sem.verify_conditioning(positive, meta), sem.SemanticUnsupported)
     assert torch.equal(positive[1][0], source) and not torch.equal(positive[0][0], source)
-    assert positive[0][1]["end_percent"] == positive[1][1]["start_percent"] == .25
+    shared = positive[0][1]["end_percent"]
+    assert shared == positive[1][1]["start_percent"] and 0 < .25 - shared < 1e-4
     assert torch.equal(apply()[0][0][0], positive[0][0])
     assert not torch.equal(apply(seed=124)[0][0][0], positive[0][0])
     assert apply(noise_insert="disabled")[0] is cond
@@ -136,6 +138,243 @@ def checks(torch, model, package, name):
     print("semantic seed variance: provenance, RNG, interval selection and SLRD sampling passed")
 
 
+_OPTIONS = dict(randomize_percent=50, auto_strength_factor=1, strength=20, noise_insert="noise on beginning steps",
+                steps_switchover_percent=25, seed=123, mask_starts_at="beginning", mask_percent=0,
+                log_to_console=False, noise_distribution="uniform", granularity="values")
+_BEGINNING, _ENDING = "noise on beginning steps", "noise on ending steps"
+
+
+def _timed(positive, percent):
+    """The same two entries with their common end moved to ``percent``."""
+    (first, a), (second, b) = positive
+    return [[first, dict(a, end_percent=percent)], [second, dict(b, start_percent=percent)]]
+
+
+def _native_owners(torch, sampling, positive, sigmas):
+    """Entries that ComfyUI's own interval test selects for every sigma."""
+    import comfy.samplers
+    conds = [dict(options, model_conds={}, uuid=index) for index, (_, options) in enumerate(positive)]
+    comfy.samplers.calculate_start_end_timesteps(type("Model", (), {"model_sampling": sampling})(), conds)
+    x = torch.zeros(1, 1, 1, 1)
+    return [tuple(c["uuid"] for c in conds if comfy.samplers.get_area_and_mult(c, x, sigma[None]) is not None)
+            for sigma in sigmas]
+
+
+def schedule_checks(torch, model, package):
+    """Exactly one entry owns every sigma, and a knot at the split belongs to the second one."""
+    import comfy.samplers
+    sampling = model.get_model_object("model_sampling")
+    node = package.NODE_CLASS_MAPPINGS["Krea2SemanticSeedVariance"]()
+    emb = torch.randn(1, 4, 32, generator=torch.Generator().manual_seed(5))
+    overlaps = 0
+    for mode in (_BEGINNING, _ENDING):
+        for percent in (1, 5, 10, 20, 25, 30, 35, 50, 65, 75, 90, 99):
+            positive, _, _ = node.apply([[emb, {}]], **dict(_OPTIONS, noise_insert=mode,
+                                                         steps_switchover_percent=percent))
+            assert torch.equal(positive[1 if mode == _BEGINNING else 0][0], emb)
+            for steps in range(6, 21):
+                sigmas = comfy.samplers.calculate_sigmas(sampling, "simple", steps)[:-1]
+                got = _native_owners(torch, sampling, positive, sigmas)
+                assert got == [(int(100 * k >= percent * steps),) for k in range(steps)], (mode, percent, steps, got)
+                # Control: intervals that meet at the split itself share the knot.
+                overlaps += sum(len(o) == 2 for o in _native_owners(
+                    torch, sampling, _timed(positive, percent / 100), sigmas))
+    assert overlaps > 0
+    # Other schedulers, and the arithmetic and geometric midpoints that multi-evaluation solvers use.
+    positive, _, _ = node.apply([[emb, {}]], **_OPTIONS)
+    for scheduler in comfy.samplers.SCHEDULER_NAMES:
+        for steps in range(6, 21):
+            sigmas = comfy.samplers.calculate_sigmas(sampling, scheduler, steps)[:-1]
+            sigmas = torch.cat((sigmas, (sigmas[1:] + sigmas[:-1]) / 2, (sigmas[1:] * sigmas[:-1]).sqrt()))
+            assert all(len(o) == 1 for o in _native_owners(torch, sampling, positive, sigmas)), (scheduler, steps)
+    # Every FP32 sigma around the common end is covered: a gap would remove the conditioning.
+    end = torch.tensor([sampling.percent_to_sigma(positive[0][1]["end_percent"])], dtype=torch.float32)
+    near = (end.view(torch.int32) + torch.arange(-8, 9, dtype=torch.int32)).view(torch.float32)
+    owners = _native_owners(torch, sampling, positive, near)
+    assert all(owners) and sum(len(o) == 2 for o in owners) == 1
+    print("semantic seed variance: exclusive interval ownership passed")
+
+
+@contextmanager
+def _dispatch(log):
+    """Record (sigma, active positive entries) of every native conditioning dispatch."""
+    import comfy.samplers
+    original = comfy.samplers._calc_cond_batch
+
+    def spy(model, conds, x, timestep, options):
+        if len(conds) and conds[-1 if len(conds) == 1 else 0] is not None:
+            groups = [[c for c in group if comfy.samplers.get_area_and_mult(c, x, timestep) is not None]
+                      for group in conds if group is not None]
+            log.append((float(timestep[0]), max(len(g) for g in groups), min(len(g) for g in groups)))
+        return original(model, conds, x, timestep, options)
+
+    comfy.samplers._calc_cond_batch = spy
+    try:
+        yield
+    finally:
+        comfy.samplers._calc_cond_batch = original
+
+
+def solver_checks(torch, model, package):
+    """Real guider runs: evaluation counts, solver state, stochastic parity and multistage sampling."""
+    import comfy.samplers
+    nodes = package.NODE_CLASS_MAPPINGS
+    node = nodes["Krea2SemanticSeedVariance"]()
+    inner, sampling = model.get_model_object("diffusion_model"), model.get_model_object("model_sampling")
+    emb = torch.randn(1, 6, inner.txtlayers * inner.txtdim, generator=torch.Generator().manual_seed(5))
+    negative = [[torch.zeros_like(emb), {}]]
+    latent = torch.zeros(1, 16, 1, 8, 8)
+    noise = torch.randn(latent.shape, generator=torch.Generator().manual_seed(7))
+    rows = [0]
+    handle = inner.register_forward_pre_hook(lambda module, args: rows.__setitem__(0, rows[0] + args[0].shape[0]))
+
+    def run(pos, solver, steps, patched=model):
+        rows[0], log = 0, []
+        guider = comfy.samplers.CFGGuider(patched)
+        guider.set_conds(pos, negative)
+        guider.set_cfg(1.0)
+        torch.manual_seed(3)
+        with torch.inference_mode(), _dispatch(log):
+            out = guider.sample(noise.clone(), latent.clone(), comfy.samplers.sampler_object(solver),
+                                comfy.samplers.calculate_sigmas(sampling, "simple", steps), seed=7)
+        assert torch.isfinite(out).all()
+        return out, log, rows[0], torch.get_rng_state()
+
+    try:
+        for mode in (_BEGINNING, _ENDING):
+            positive, _, _ = node.apply([[emb, {}]], **dict(_OPTIONS, noise_insert=mode))
+            closed = _timed(positive, .25)
+            for solver in ("euler", "heun", "dpm_2", "dpmpp_2m", "dpmpp_2s_ancestral", "dpmpp_sde",
+                           "er_sde", "sa_solver", "sa_solver_pece", "uni_pc"):
+                # Eight steps put a knot on the split. Oracle: the same entries, meeting between two knots.
+                out, log, count, rng = run(positive, solver, 8)
+                want, reference, expected, want_rng = run(_timed(positive, .249), solver, 8)
+                assert log == reference and all(high == low == 1 for _, high, low in log), (mode, solver, log)
+                assert count == expected == len(log), (mode, solver, count, expected)
+                assert torch.equal(out, want) and torch.equal(rng, want_rng), (mode, solver)
+                # Control: meeting at the split evaluates and averages both entries there.
+                old, old_log, old_count, _ = run(closed, solver, 8)
+                double = sum(high == 2 for _, high, _ in old_log)
+                assert double and old_count == len(old_log) + double and not torch.equal(old, out), (mode, solver)
+                # No knot on the split: bit-identical to intervals that meet at the split.
+                for steps in (6, 7, 9, 10):
+                    a, b = run(positive, solver, steps), run(closed, solver, steps)
+                    assert torch.equal(a[0], b[0]) and a[1:3] == b[1:3] and torch.equal(a[3], b[3]), (mode, solver, steps)
+
+        # All Scale-Locked stages, with the stochastic planner and refinement solvers.
+        positive, _, _ = node.apply([[emb, {}]], **_OPTIONS)
+
+        def staged(pos, solver):
+            rows[0], log = 0, []
+            with torch.inference_mode(), _dispatch(log):
+                out = nodes["Krea2TurboFlowAlignedRegenerate"]().sample(
+                    model, pos, negative, {"samples": torch.zeros(1, 4, 24, 28)}, 42, .01, 0.0, 0.0, steps=8,
+                    sampler_name=solver, regeneration_mode="trajectory_auto", stage_planning="auto_two_passes",
+                    composition_lock_sigma=.6, latent_upscale_method="interpolate")[0]["samples"]
+            return out, log, rows[0]
+
+        for solver in ("euler", "er_sde", "sa_solver_pece"):
+            out, log, count = staged(positive, solver)
+            want, reference, expected = staged(_timed(positive, .249), solver)
+            assert torch.equal(out, want) and log == reference and count == expected == len(log), solver
+            assert all(high == low == 1 for _, high, low in log), solver
+            # Control: one extra forward for each evaluation at the split; PECE predicts and corrects there.
+            assert staged(_timed(positive, .25), solver)[2] == count + (2 if solver == "sa_solver_pece" else 1), solver
+
+    finally:
+        handle.remove()
+    print("semantic seed variance: solver and multistage evaluation counts passed")
+
+
+def forecast_checks(torch, model, package, spectrum):
+    """Spectrum forecasting across the switch: qualified, exclusive and independent of the shared end."""
+    import comfy.samplers
+    node = package.NODE_CLASS_MAPPINGS["Krea2SemanticSeedVariance"]()
+    inner, sampling = model.get_model_object("diffusion_model"), model.get_model_object("model_sampling")
+    emb = torch.randn(1, 6, inner.txtlayers * inner.txtdim, generator=torch.Generator().manual_seed(5))
+    positive, _, _ = node.apply([[emb, {}]], **_OPTIONS)
+    latent = torch.zeros(1, 16, 1, 8, 8)
+    noise = torch.randn(latent.shape, generator=torch.Generator().manual_seed(7))
+    patched = spectrum.apply().apply(model)[0]
+
+    def run(pos, solver, steps):
+        reports, log = [], []
+        guider = comfy.samplers.CFGGuider(patched)
+        guider.set_conds(pos, [[torch.zeros_like(emb), {}]])
+        guider.set_cfg(1.0)
+        token = spectrum.reports.set(reports)
+        torch.manual_seed(3)
+        try:
+            with torch.inference_mode(), _dispatch(log):
+                out = guider.sample(noise.clone(), latent.clone(), comfy.samplers.sampler_object(solver),
+                                    comfy.samplers.calculate_sigmas(sampling, "simple", steps), seed=7)
+        finally:
+            spectrum.reports.reset(token)
+        assert torch.isfinite(out).all() and len(reports) == 1
+        return out, log, reports[0]
+
+    for solver in ("euler", "er_sde", "sa_solver", "sa_solver_pece"):
+        for steps in (8, 12, 16):
+            out, log, report = run(positive, solver, steps)
+            want, reference, expected = run(_timed(positive, .249), solver, steps)
+            assert torch.equal(out, want) and log == reference and report == expected, (solver, steps)
+            assert all(high == low == 1 for _, high, low in log), (solver, steps)
+            if solver.startswith("sa_"):
+                # Spectrum refuses timed conditioning with the SA solvers; the pair must stay recognizable.
+                assert report["forecast"] == 0 and "timestep-ranged" in report["fallback"], report
+            else:
+                assert report["fallback"] is None and (report["forecast"] > 0) == (steps > 8), (solver, steps, report)
+    print("semantic seed variance: Spectrum forecasting across the switch passed")
+
+def protection_checks(torch, model, package, name):
+    """Opt-in clean rows for semantic groups; the default is the unprotected result."""
+    sem = sys.modules[name + ".krea2_semantic"]
+    nodes = package.NODE_CLASS_MAPPINGS
+    inner = model.get_model_object("diffusion_model")
+    clip = FakeKrea2Clip(torch, inner.txtlayers * inner.txtdim)
+    clip.package = name
+    cond, reference, _ = nodes["Krea2SemanticTextEncode"]().encode(
+        clip, "photo of a red car in soft light", "subject: red car\nlight: soft light",
+        True, True, "all", "remove", "", counterfactual_groups="subject")
+    source, meta = cond[0][0], sem.metadata_of(cond)
+    node = nodes["Krea2SemanticSeedVariance"]()
+
+    def apply(**kwargs):
+        return node.apply(cond, **dict(_OPTIONS, **kwargs), matched_counterfactual=reference)
+
+    plain, message, _ = apply()
+    assert torch.equal(apply(protected_groups=" ")[0][0][0], plain[0][0]) and "protected" not in message
+    schema = node.INPUT_TYPES()
+    assert schema["optional"]["protected_groups"][1]["default"] == "" and list(schema["optional"])[-1] == "protected_groups"
+    everything = sorted({row for g in meta.groups for row in g.rows})
+    for value, rows in (("subject", list(meta.group("subject").rows)), ("subject, light", everything), ("*", everything)):
+        for granularity in ("values", "tokens"):
+            free = apply(granularity=granularity)[0][0][0]
+            positive, message, matched = apply(protected_groups=value, granularity=granularity)
+            keep = torch.zeros(source.shape[1], dtype=torch.bool)
+            keep[rows] = True
+            assert torch.equal(positive[0][0][:, keep], source[:, keep])
+            assert torch.equal(positive[0][0][:, ~keep], free[:, ~keep]) and not torch.equal(positive[0][0], source)
+            assert f"protected_semantic_rows={len(rows)}" in message
+            derived = sem.metadata_of(positive)
+            sem.verify_conditioning(positive, derived)
+            assert replace(derived, fingerprints=meta.fingerprints) == meta
+            sem.verify_counterfactual_source(sem.counterfactual_provenance(matched[0][1]), [t for t, _ in positive])
+
+    def rejected(call, error):
+        try:
+            call()
+        except error:
+            return
+        raise AssertionError("invalid protection accepted")
+
+    rejected(lambda: apply(protected_groups="missing"), sem.SemanticUnsupported)
+    rejected(lambda: node.apply([[source, {}]], **_OPTIONS, protected_groups="*"), ValueError)
+    # Edited rows under valid-looking metadata are rejected before any row is trusted.
+    rejected(lambda: node.apply([[source + 1, cond[0][1]]], **_OPTIONS, protected_groups="*"), sem.SemanticUnsupported)
+    print("semantic seed variance: opt-in group protection passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comfy-root", type=Path, required=True)
@@ -143,3 +382,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     torch, comfy, base, model, package, name, spectrum = setup(args)
     checks(torch, model, package, name)
+    schedule_checks(torch, model, package)
+    solver_checks(torch, model, package)
+    if spectrum is not None:
+        forecast_checks(torch, model, package, spectrum)
+    protection_checks(torch, model, package, name)

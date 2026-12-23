@@ -12,6 +12,28 @@ from . import krea2_semantic as semantic
 _LOG = logging.getLogger(__name__)
 _MODES = ("noise on beginning steps", "noise on ending steps", "noise on all steps", "disabled")
 _MAX_SEED = (1 << 64) - 1
+# ComfyUI includes both ends of a conditioning interval and compares them with the
+# sampler sigma in its FP32 dtype. Two intervals that meet at the split percent are
+# therefore both active on a scheduler knot at that percent, or either one alone when
+# the knot is rounded away from it. The common end lies this far (sampling percent)
+# before the split instead: more than the FP32 rounding of a knot, and less than the
+# 1e-4 spacing of the native Flux sigma table. A knot at the split then belongs to the
+# second interval only. The end stays shared, so no sigma is left without conditioning.
+_SWITCH_LEAD = 1.5e-6
+
+
+def _protected_rows(metadata, names):
+    """Conditioning rows of the listed semantic groups (``*``: every resolved group)."""
+    names = [name.strip() for name in names.split(",") if name.strip()]
+    if not names:
+        return ()
+    if metadata is None:
+        raise ValueError("Krea 2 Semantic Seed Variance: protected_groups needs semantic conditioning "
+                         "(Krea 2 Semantic Text Encode or Krea 2 Weighted Prompt Encode)")
+    groups = metadata.groups if names == ["*"] else [metadata.group(name) for name in names]
+    if not groups:
+        raise ValueError("Krea 2 Semantic Seed Variance: the conditioning has no semantic group to protect")
+    return sorted({row for group in groups for row in group.rows})
 
 
 def _reference_for(source, metadata, reference):
@@ -66,6 +88,7 @@ class Krea2SemanticSeedVariance:
             },
             "optional": {
                 "matched_counterfactual": ("CONDITIONING", {"tooltip": "Optional counterfactual from the same semantic encoder. Use this node's counterfactual output for ASAG reference/concept inputs; its tensor stays clean."}),
+                "protected_groups": ("STRING", {"default": "", "tooltip": "Semantic groups whose conditioning rows stay clean: comma-separated group names, or * for every group. Empty protects none. The noise of all other rows is unchanged."}),
             },
         }
 
@@ -73,7 +96,7 @@ class Krea2SemanticSeedVariance:
     def apply(self, conditioning, randomize_percent, auto_strength_factor, strength,
               noise_insert, steps_switchover_percent, seed, mask_starts_at, mask_percent,
               log_to_console, noise_distribution="uniform", granularity="values",
-              matched_counterfactual=None):
+              matched_counterfactual=None, protected_groups=""):
         def finish(positive, message, reference):
             if log_to_console:
                 _LOG.info("Krea 2 Semantic Seed Variance: %s", message)
@@ -111,6 +134,8 @@ class Krea2SemanticSeedVariance:
                 or granularity not in ("values", "tokens")):
             raise ValueError("Krea 2 Semantic Seed Variance: invalid mask, distribution or granularity")
 
+        semantic_rows = _protected_rows(metadata, protected_groups)
+
         # Match the variance controls of Krea Seed Variance Enhancer: protect
         # null rows, calibrate against the real-token embedding std, and use
         # independent seed and seed+1 streams for noise and Bernoulli selection.
@@ -140,6 +165,9 @@ class Krea2SemanticSeedVariance:
         row = torch.arange(emb.shape[1], device=emb.device)
         protected = int(real_tokens * mask_percent / 100.0)
         eligible = nonnull & (row >= protected if mask_starts_at == "beginning" else row < real_tokens - protected)
+        if semantic_rows:
+            # Applied after both random draws: the noise of the other rows does not depend on it.
+            eligible = eligible.index_fill(0, torch.tensor(semantic_rows, device=emb.device), False)
         pick = pick & eligible.view(1, -1, 1)
         # where preserves the exact clean values of protected rows (including signed zeros).
         noisy = torch.where(pick, emb + noise, emb)
@@ -148,18 +176,18 @@ class Krea2SemanticSeedVariance:
         if torch.equal(noisy, emb):
             return finish(conditioning, "No effective tensor change; conditioning unchanged.", matched_counterfactual)
 
-        split = steps_switchover_percent / 100.0
+        switch = steps_switchover_percent / 100.0 - _SWITCH_LEAD
         if noise_insert == "noise on all steps":
             noisy_options = dict(options)
             noisy_options.pop("start_percent", None)
             noisy_options.pop("end_percent", None)
             positive = [[noisy, {**noisy_options, "SVH_tag": "noisy"}]]
         elif noise_insert == "noise on beginning steps":
-            positive = [[noisy, {**options, "start_percent": 0.0, "end_percent": split, "SVH_tag": "noisy"}],
-                        [emb, {**options, "start_percent": split, "end_percent": 1.0}]]
+            positive = [[noisy, {**options, "start_percent": 0.0, "end_percent": switch, "SVH_tag": "noisy"}],
+                        [emb, {**options, "start_percent": switch, "end_percent": 1.0}]]
         else:
-            positive = [[emb, {**options, "start_percent": 0.0, "end_percent": split}],
-                        [noisy, {**options, "start_percent": split, "end_percent": 1.0, "SVH_tag": "noisy"}]]
+            positive = [[emb, {**options, "start_percent": 0.0, "end_percent": switch}],
+                        [noisy, {**options, "start_percent": switch, "end_percent": 1.0, "SVH_tag": "noisy"}]]
 
         reference = matched_counterfactual
         if metadata is not None:
@@ -174,4 +202,6 @@ class Krea2SemanticSeedVariance:
                    f"embedding_std={measured_std:.6g} effective_strength={effective:.6g} "
                    f"values_selected={fraction:.2%} L2_perturbation={delta / norm if norm else 0:.2%} "
                    f"semantic_provenance={'verified' if metadata is not None else 'absent'}")
+        if semantic_rows:
+            message += f" protected_semantic_rows={len(semantic_rows)}"
         return finish(positive, message, reference)
