@@ -1222,6 +1222,7 @@ def test_member_check_retries_cache_isolation_and_full_string_tokenization():
         backend_factory=lambda c, t: stub2,
     )
     e2 = rep_ex.entries[0]
+    assert e2.member_check_exhausted and e2.unfinished_retry_attempted
     assert e2.answer == "BestLow" and e2.attempts == 4 and e2.retries_exhausted
     assert e2.member_check_score == -1.5 and e2.member_rejected == 3 and not e2.falls_back
 
@@ -1241,6 +1242,8 @@ def test_member_check_retries_cache_isolation_and_full_string_tokenization():
     assert rep_dup.entries[1].answer == "DupName"
     assert rep_dup.entries[1].duplicate_status == "exhausted_kept_duplicate"
     assert rep_dup.entries[1].member_check_score is None
+    assert rep_dup.entries[1].attempts == 4
+    assert any("exhausted 3 retry/retries" in w for w in rep_dup.warnings)
     assert len(scored_calls) == 1  # only marker 0 scored; marker 1 saw only duplicates
 
     # 4) Verify MEMBER_CHECK_TEMPLATE tokenizes the space before answer in one call (no trailing-space split).
@@ -1280,3 +1283,17 @@ def test_member_check_mixed_sequence_telemetry_and_exhaustion_warning():
     assert e1.duplicate_rejected is False and e1.duplicate_rejection_succeeded is False
     assert e1.duplicate_rejection_attempted is True and e1.unfinished_retry_attempted is True
     assert any("member-check retry/retries" in w and "BadEarly" in w for w in rep.warnings)
+
+    # A final unfinished answer did not cause an additional retry. A repeated
+    # low-scoring name is only a membership failure when duplicate checks are off.
+    exp.clear_caches()
+    seq = iter(["BadEarly", "BadEarly", "BadEarly", "BadEarly",
+                "BadEarly", "BadEarly", "BadEarly", "<unfinished>"])
+    _, _, rep = exp.resolve_and_tokenize(
+        clip, "Compare [[a tool]] and [[a tool]].",
+        exp.ExpandConfig(enabled=True, semantic_seed=0, reject_duplicates=False, member_check=True),
+        backend_factory=lambda c, t: stub,
+    )
+    e = rep.entries[1]
+    assert e.attempts == 4 and e.member_check_exhausted
+    assert not e.duplicate_rejection_attempted and not e.unfinished_retry_attempted

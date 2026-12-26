@@ -818,7 +818,8 @@ def _pool_cache_payload(
             "exclusion_template": cfg.exclusion_template,
             "reject_duplicates": cfg.reject_duplicates,
             "max_retries": cfg.max_retries,
-            **({"member_check": True, "member_check_retries": cfg.member_check_retries} if cfg.member_check else {}),
+            **({"member_check": True, "member_check_retries": cfg.member_check_retries,
+                "member_report_version": 2} if cfg.member_check else {}),
             "prompt_text": prompt_text,
             "phrase": phrase,
             "model": dict(model_fields),
@@ -2025,8 +2026,10 @@ def resolve_and_tokenize(
             dup_ok = not cfg.reject_duplicates or not duplicate
             if usable and dup_ok and member_ok:
                 break
-            saw_duplicate = saw_duplicate or duplicate
-            saw_unfinished = saw_unfinished or not usable
+            # A failure on the last attempt cannot trigger another draw.
+            if attempt + 1 < max_attempts:
+                saw_duplicate |= cfg.reject_duplicates and duplicate
+                saw_unfinished |= not usable
         dup_ok_final = not cfg.reject_duplicates or not duplicate
         settled = usable and dup_ok_final and member_ok
         kept_duplicate = False
@@ -2140,11 +2143,11 @@ def resolve_and_tokenize(
         else:
             chosen.append((str(pick["raw_answer"]), tuple(int(t) for t in pick["ids"])))
             if pick["duplicate_status"] == "exhausted_kept_duplicate":
-                warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot} exhausted {cfg.max_retries} "
+                warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot} exhausted {pick['attempts'] - 1} "
                                 f"retry/retries; kept duplicate {pick['answer']!r}")
             elif pick.get("member_check_exhausted"):
                 warnings.append(
-                    f"marker {m.index} ({m.phrase!r}) slot {slot} exhausted {cfg.member_check_retries} "
+                    f"marker {m.index} ({m.phrase!r}) slot {slot} exhausted {pick['attempts'] - 1} "
                     f"member-check retry/retries; kept highest-scoring usable answer {pick['answer']!r} "
                     f"(score={pick['member_check_score']})"
                 )
