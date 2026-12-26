@@ -183,7 +183,11 @@
       "counterfactual",
       "replacement",
       "counterfactual_groups",
-      "inline_weights"
+      "inline_weights",
+      "semantic_expand",
+      "semantic_seed",
+      "expand_pool_mode",
+      "expand_reject_duplicates"
     ],
     "outputs": [
       [

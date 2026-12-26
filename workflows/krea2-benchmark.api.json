@@ -73,7 +73,11 @@
       "clip": [
         "2",
         0
-      ]
+      ],
+      "semantic_expand": false,
+      "semantic_seed": 0,
+      "expand_pool_mode": "fixed_8",
+      "expand_reject_duplicates": false
     }
   },
   "8": {
