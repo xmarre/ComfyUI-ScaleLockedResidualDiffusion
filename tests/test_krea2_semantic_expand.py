@@ -953,6 +953,27 @@ def test_two_markers_reach_every_pair_from_two_independent_pools():
         assert len({e.slot for e in rep.entries}) == 3
 
 
+def test_a_phrase_marked_twice_takes_two_names():
+    # Entries 0 to 2 of the pool hold one name.
+    stub = _answers(lambda ph, sl, ds: "Tanker" if sl < 3 else f"n{sl}x")
+    clip, cc, pc = _FakeClip(), exp.PoolCache(), exp.PrefixKVCache()
+    run = lambda **kw: [e.answer for e in _resolve("[[a ship]] by [[a ship]]", stub, clip=clip, pool=cc, prefix=pc, **kw)[2].entries]
+    for seed in range(64):
+        assert len(set(run(semantic_seed=seed))) == 2
+    assert run(semantic_seed=0) == ["Tanker", "n3x"]
+    # anchored excludes the name of the first marker by text, and the stored answer belongs to that list.
+    before = len(stub.gen_calls)
+    names = run(semantic_seed=8, pool_mode="anchored")
+    hf = _tokenizer().qwen3vl_4b.tokenizer
+    assert len(stub.gen_calls) == before + 2 and names[0] in hf.decode(list(stub.gen_calls[-1][3]))
+    assert run(semantic_seed=8, pool_mode="anchored") == names and len(stub.gen_calls) == before + 2
+
+
+def test_an_answer_that_ends_inside_a_character_is_not_used():
+    _, clean, rep = _resolve("A [[tree]].", _answers("Oak \ufffd"))
+    assert clean == "A tree." and rep.entries[0].falls_back
+
+
 def test_anchored_seeds_cost_one_answer_and_start_as_fixed_8():
     stub = _answers(lambda ph, sl, ds: f"n{ds % 100003} {sl}x")
     clip, cc, pc = _FakeClip(), exp.PoolCache(), exp.PrefixKVCache()

@@ -1765,8 +1765,8 @@ def tokenize_edited(clip, text: str, edits: Sequence[Mapping[str, Any]], report:
 
 
 def _usable_text(text: str) -> bool:
-    """True when an answer can enter the prompt as plain text: no escapes, no template text, NFC."""
-    return ("\\(" not in text and "\\)" not in text and "<|" not in text
+    """True when an answer can enter the prompt as plain text: no escapes, template text or cut characters, NFC."""
+    return ("\\(" not in text and "\\)" not in text and "<|" not in text and "\ufffd" not in text
             and unicodedata.normalize("NFC", text) == text)
 
 
@@ -1987,25 +1987,33 @@ def resolve_and_tokenize(
     block_id, _ = block_address(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size)
     beyond_first_block = cfg.pool_mode == "anchored" and int(cfg.semantic_seed) not in range(cfg.pool_size)
     warnings = list(parsed.warnings)
-    used_slots: dict[str, set[int]] = {}
+    used: dict[str, list[tuple[int, dict[str, Any]]]] = {}  # picks of a phrase that is marked more than once
     chosen: list[tuple[str, tuple[int, ...]] | None] = []
     picks: list[tuple[MarkerSpan, int, dict[str, Any], bool]] = []
     for m in parsed.markers:
         # Each marker is asked about the prompt as written, so its pool does not depend on the other choices.
         slot = marker_slot(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size, m.index)
-        taken = used_slots.setdefault(_norm_words(m.phrase), set())
-        while slot in taken and len(taken) < cfg.pool_size:
-            slot = (slot + 1) % cfg.pool_size  # a repeated phrase shares the pool and takes another entry
-        taken.add(slot)
+        taken = used.setdefault(_norm_words(m.phrase), [])
+        names = [str(e["answer"]) for _, e in taken if not e["unfinished"]]
+        known = {_norm_words(n) for n in names}
+        # A phrase that is marked again shares the pool and takes the next entry with another name.
+        order = [(slot + k) % cfg.pool_size for k in range(cfg.pool_size)]
+        order = [k for k in order if k not in {s for s, _ in taken}] or order
+        slot = order[0]
         if beyond_first_block:
             seed = single_draw_seed(cfg.draw_seed, cfg.semantic_seed)
-            anchor = pool(m.phrase, 0, slot)[0][:slot] if slot else []
+            anchor = (pool(m.phrase, 0, slot)[0][:slot] if slot else []) + [e for _, e in taken]
             entries, hit = cached(m.phrase, 0, seed, 1, lambda _: draw(m.phrase, slot, seed, anchor),
-                                  single={"slot": slot})
+                                  single={"slot": slot, "used": names})
             pick = entries[0]
         else:
-            entries, hit = pool(m.phrase, block_id, slot + 1)
-            pick = entries[slot]
+            hit = True
+            for slot in order:
+                entries, found = pool(m.phrase, block_id, slot + 1)
+                pick, hit = entries[slot], hit and found
+                if not names or not (pick["unfinished"] or _norm_words(str(pick["answer"])) in known):
+                    break
+        taken.append((slot, pick))
         if pick["unfinished"]:
             chosen.append(None)
             warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot}: the encoder gave no usable name "

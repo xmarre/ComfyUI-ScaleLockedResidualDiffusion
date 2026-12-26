@@ -177,7 +177,7 @@ class Krea2SemanticTextEncode:
                 "control_after_generate": "fixed",
                 "tooltip": "Seed of the choice for [[phrase]] markers, independent of the diffusion seed. A changed "
                            "seed encodes and samples again, also when semantic_expand is off, so the control "
-                           "starts as fixed; increment walks through the pool without repeats."}),
+                           "starts as fixed; increment takes the entries of the pool in turn."}),
             "expand_pool_mode": (list(_semantic_expand.POOL_MODES), {"default": "fixed_8", "advanced": True,
                 "tooltip": "fixed_8: seed mod 8 selects from one pool of eight; two markers reach all 64 pairs with "
                            "seeds 0 to 63. anchored: seeds 0 to 7 as fixed_8, every other seed draws one new "
