@@ -13,9 +13,9 @@ from test_krea2_controls import _node
 @pytest.mark.parametrize("w,h,pmp,max_u,max_inc,exp_applied,exp_hw_px,exp_stages", [
     # Real user workflows (from 27-workflow audit)
     (4096, 4096, 3.5, 4.0, 0.20, True, (2048, 2048), 1),   # HDR_25LoRAs: 1872^2 -> 2048^2 (+19.7%, uniform {4:1.0})
-    (3552, 5328, 2.0, 3.0, 0.20, True, (1184, 1776), 2),   # ComfyUI_42311: +5.6%, 3 -> 2 stg
-    (4352, 4352, 2.0, 3.0, 0.20, True, (1456, 1456), 2),   # ComfyUI_41287: +6.9%, 3 -> 2 stg
-    (3744, 5616, 2.0, 3.0, 0.20, True, (1248, 1872), 2),   # ComfyUI_41128: +17.4%, 3 -> 2 stg
+    (3552, 5328, 2.0, 3.0, 0.20, True, (1200, 1792), 2),
+    (4352, 4352, 2.0, 3.0, 0.20, True, (1472, 1472), 2),
+    (3744, 5616, 2.0, 3.0, 0.20, True, (1248, 1888), 2),
     (4576, 4576, 2.0, 3.0, 0.20, True, (1536, 1536), 2),   # ReDiverse_FT_AB: +19.0%, 3 -> 2 stg
     # Near-threshold square / portrait / landscape (decimal vs binary 1.0 MP cliff)
     (2048, 2048, 1.0, 4.0, 0.20, True, (1024, 1024), 1),   # 992^2 (2 stg) -> 1024^2 (1 stg)
@@ -40,6 +40,9 @@ def test_stage_aware_planner_geometry_and_roundtrip(w, h, pmp, max_u, max_inc, e
     if exp_applied:
         assert 0.0 < plan.area_increase_fraction <= max_inc + 1e-9
         assert plan.selected_stages < plan.original_stages
+        path = (plan.selected_hw, *plan.selected_stage_hw, (h // 8, w // 8))
+        for src, dst in zip(path, path[1:]):
+            assert math.prod(dst) <= max_u * math.prod(src) + 1e-9
         assert (h * w) / (plan.selected_hw[0] * plan.selected_hw[1] * 64.0) <= (max_u ** plan.selected_stages) + 1e-9
     else:
         assert plan.selected_hw == plan.original_hw
@@ -100,7 +103,7 @@ def test_node_stage_aware_planner_default_off_and_explicit_guards():
                 max_stage_upscale=3.0, first_stage_steps=4, restart_stage_steps=2,
                 stage_aware_planner="min_area_drop_stage", stage_aware_max_area_increase=0.20)
     assert len(calls[0]["stage_hw"]) == 1
-    assert math.isclose(calls[0]["target_megapixels"], 1456 * 1456 / 1_000_000.0, rel_tol=1e-9)
+    assert math.isclose(calls[0]["target_megapixels"], 1472 * 1472 / 1_000_000.0, rel_tol=1e-9)
 
     node, calls, args = _real_node()
     model, pos, neg, _lat, seed, _pmp, c_lock, m_lock = args

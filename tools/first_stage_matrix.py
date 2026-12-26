@@ -30,6 +30,10 @@ def inputs(graph, name):
 def reference(guided):
     variant = "advanced" if guided else "basic"
     graph = json.loads((ROOT / "workflows" / f"krea2-{variant}.api.json").read_text(encoding="utf-8"))
+    # The comparison bundle uses fixed stage geometry and inherits the disabled planner defaults.
+    sampler = inputs(graph, "Krea2TurboFlowAlignedRegenerate")
+    sampler.pop("stage_aware_planner")
+    sampler.pop("stage_aware_max_area_increase")
     if guided:
         inputs(graph, "Krea2ASAGSettings").update(strength=2.1, text_attention_gain=.75, fusion_policy="full")
         token = inputs(graph, "Krea2TokenGuidance")

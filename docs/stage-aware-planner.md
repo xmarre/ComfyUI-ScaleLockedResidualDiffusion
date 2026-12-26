@@ -11,7 +11,7 @@
 
 1. Starts from the baseline 16-pixel-aligned planner size computed from `planner_megapixels` using the decimal megapixel convention (`1_000_000` px/MP) and its automatic stage count under `max_stage_upscale`.
 2. Enumerates 16-pixel-aligned (even latent) candidate sizes strictly larger than the baseline, strictly smaller than the output latent, within `(1 + stage_aware_max_area_increase)` times the baseline area, and within `2.5%` of the target aspect ratio.
-3. Accepts only candidates that round-trip identically through `latent_target_hw_from_megapixels`, strictly reduce the actual aligned stage count, and satisfy `target_area / planner_area <= max_stage_upscale ** stages`.
+3. Accepts only candidates that round-trip identically through `latent_target_hw_from_megapixels`, strictly reduce the actual aligned stage count, and keep each aligned transition within `max_stage_upscale`. The cap applies to area growth, including the final transition.
 4. Ranks qualifying candidates by fewest stages, smallest planner area, highest modal patch-group uniformity on the first refinement stage, and smallest aspect-ratio drift.
 
 ## Explicit-control precedence

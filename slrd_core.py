@@ -1171,6 +1171,12 @@ def plan_stage_aware_planner_hw(
                 continue
             if (target_area / float(c_area)) > (max_stage_upscale ** c_n) + 1e-9:
                 continue
+            # Grid rounding can put an individual transition above the cap
+            # even when the geometric mean fits.
+            path = ((ch, cw), *c_stages_hw, (target_h, target_w))
+            if any(math.prod(dst) > math.prod(src) * max_stage_upscale + 1e-9
+                   for src, dst in zip(path, path[1:])):
+                continue
             if c_n == 1 and not allow_single_stage:
                 blocked_single = True
                 continue
