@@ -1250,3 +1250,33 @@ def test_member_check_retries_cache_isolation_and_full_string_tokenization():
         hf.encode(q_split, add_special_tokens=False)
         + hf.encode("Flameback. Does the answer belong to the subject and fit every condition in it? Answer yes or no.<|im_end|>\n<|im_start|>assistant\n", add_special_tokens=False)
     )
+
+
+def test_member_check_mixed_sequence_telemetry_and_exhaustion_warning():
+    exp.clear_caches()
+    hf = _hf()
+    clip = _FakeClip()
+    # Marker 0 gets "First"; marker 1 sees ["BadEarly" (-3.0), "First" (dup), "<unfinished>", "BadLate" (-8.0)].
+    seq = iter(["First", "BadEarly", "First", "<unfinished>", "BadLate"])
+    scores = {"First": 10.0, "BadEarly": -3.0, "BadLate": -8.0}
+
+    class _MixedStub(_StubBackend):
+        def member_score(self, phrase, answer):
+            return scores[answer], 0.01
+
+    stub = _MixedStub(lambda ph, sl, ds, cfg: {
+        "text": (t := next(seq)), "raw_text": t,
+        "ids": [] if t == "<unfinished>" else hf(t, add_special_tokens=False).input_ids, "seconds": 0.01,
+    })
+    _, _, rep = exp.resolve_and_tokenize(
+        clip, "Compare [[a tool]] and [[a tool]].",
+        exp.ExpandConfig(enabled=True, semantic_seed=0, reject_duplicates=True, member_check=True),
+        backend_factory=lambda c, t: stub,
+    )
+    e1 = rep.entries[1]
+    assert e1.answer == "BadEarly" and e1.member_check_score == -3.0
+    assert e1.member_check_exhausted is True and e1.retries_exhausted is True
+    assert e1.duplicate_status == "exhausted_kept_best_member"
+    assert e1.duplicate_rejected is False and e1.duplicate_rejection_succeeded is False
+    assert e1.duplicate_rejection_attempted is True and e1.unfinished_retry_attempted is True
+    assert any("member-check retry/retries" in w and "BadEarly" in w for w in rep.warnings)

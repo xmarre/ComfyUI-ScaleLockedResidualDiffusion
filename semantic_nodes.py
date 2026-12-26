@@ -191,7 +191,7 @@ class Krea2SemanticTextEncode:
             "expand_member_check": ("BOOLEAN", {"default": False, "advanced": True,
                 "tooltip": "Ask the encoder yes/no whether each candidate belongs to the phrase and retry up to "
                            "three times when P(yes) < P(no), keeping the highest-scoring usable answer if none passes. "
-                           "Adds ~48 ms per checked candidate (~90 ms average). Off: the tested reference behavior."}),
+                           "Adds ~48 ms per checked candidate (+~194 ms average cold across 22 pools; ~0.6-0.9 ms warm cache) and warns when exhausted. Off: the tested reference behavior."}),
         }, "hidden": _GRAPH_HIDDEN}
 
     def encode(self, clip, text, targets, case_sensitive, whole_word, occurrences, counterfactual, replacement,

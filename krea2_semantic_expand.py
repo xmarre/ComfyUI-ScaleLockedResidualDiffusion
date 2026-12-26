@@ -1617,6 +1617,7 @@ class ExpansionEntry:
     retries_exhausted: bool = False
     member_check_score: float | None = None
     member_rejected: int = 0
+    member_check_exhausted: bool = False
 
 
 @dataclass(frozen=True)
@@ -1676,6 +1677,7 @@ class ExpansionReport:
                     "retries_exhausted": e.retries_exhausted,
                     "member_check_score": e.member_check_score,
                     "member_rejected": e.member_rejected,
+                    "member_check_exhausted": e.member_check_exhausted,
                     "attempts": e.attempts,
                     "cache_hit": e.cache_hit,
                     "seconds": round(e.seconds, 4),
@@ -1978,7 +1980,7 @@ def resolve_and_tokenize(
         if cfg.member_check and not callable(member_scorer):
             raise ValueError("active CLIP backend does not support member_check")
         best_dup: dict[str, Any] | None = None  # last usable duplicate
-        best_member: tuple[float, dict[str, Any]] | None = None  # highest-scoring non-duplicate usable answer
+        best_member: tuple[float, dict[str, Any], int] | None = None  # (score, entry, attempt_idx)
         extra_retries = max(
             cfg.max_retries if cfg.reject_duplicates else 0,
             cfg.member_check_retries if cfg.member_check else 0,
@@ -2014,7 +2016,7 @@ def resolve_and_tokenize(
                     seconds += float(m_sec)
                     member_scores[answer] = float(last_score)
                 if best_member is None or float(last_score) > best_member[0]:
-                    best_member = (float(last_score), this)
+                    best_member = (float(last_score), this, attempt)
                 member_ok = float(last_score) >= 0.0
                 if not member_ok:
                     member_rejected += 1
@@ -2028,15 +2030,19 @@ def resolve_and_tokenize(
         dup_ok_final = not cfg.reject_duplicates or not duplicate
         settled = usable and dup_ok_final and member_ok
         kept_duplicate = False
+        kept_member_low = False
         chosen_score: float | None = last_score
         if cfg.member_check and not settled and best_member is not None:
-            chosen_score, this = best_member
+            chosen_score, this, _chosen_att = best_member
+            kept_member_low = True
         elif cfg.reject_duplicates and not settled and best_dup is not None:
             this = best_dup
             kept_duplicate = True
             chosen_score = None
         if this["unfinished"]:
             status = "fallback_unfinished"
+        elif kept_member_low and cfg.reject_duplicates:
+            status = "exhausted_kept_best_member"
         elif not cfg.reject_duplicates:
             status = "not_checked"
         elif kept_duplicate:
@@ -2056,6 +2062,7 @@ def resolve_and_tokenize(
             "retries_exhausted": (cfg.reject_duplicates or cfg.member_check) and not settled,
             "member_check_score": None if chosen_score is None else round(float(chosen_score), 3),
             "member_rejected": member_rejected,
+            "member_check_exhausted": kept_member_low,
             "attempts": attempt + 1,
             "seconds": seconds,
         }
@@ -2135,6 +2142,12 @@ def resolve_and_tokenize(
             if pick["duplicate_status"] == "exhausted_kept_duplicate":
                 warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot} exhausted {cfg.max_retries} "
                                 f"retry/retries; kept duplicate {pick['answer']!r}")
+            elif pick.get("member_check_exhausted"):
+                warnings.append(
+                    f"marker {m.index} ({m.phrase!r}) slot {slot} exhausted {cfg.member_check_retries} "
+                    f"member-check retry/retries; kept highest-scoring usable answer {pick['answer']!r} "
+                    f"(score={pick['member_check_score']})"
+                )
         picks.append((m, slot, pick, hit))
 
     spliced_ids, expanded_text, insertions, phrase_spans, cand_spans = _splice_tokens_direct(
@@ -2172,6 +2185,7 @@ def resolve_and_tokenize(
                 retries_exhausted=pick["retries_exhausted"],
                 member_check_score=pick.get("member_check_score"),
                 member_rejected=int(pick.get("member_rejected", 0)),
+                member_check_exhausted=bool(pick.get("member_check_exhausted", False)),
             )
         )
 

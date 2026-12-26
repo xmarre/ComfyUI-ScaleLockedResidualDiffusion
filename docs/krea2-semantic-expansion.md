@@ -29,7 +29,7 @@ The inputs stand at the end of the node, so saved workflows keep their values.
 | `semantic_seed` | 0, fixed | Selects the names, independently of the diffusion seed. A changed value encodes and samples again, also while `semantic_expand` is off. |
 | `expand_pool_mode` (advanced) | `fixed_8` | How a seed leads to a name, see below. |
 | `expand_reject_duplicates` (advanced) | off | Tries again, at most twice, when an answer repeats an earlier name of its pool or is unusable. Off is the configuration of the image tests. |
-| `expand_member_check` (advanced) | off | Opt-in yes/no category-membership check (`P(yes) >= P(no)`, exact full-string tokenization, up to three retries). Keeps the highest-scoring usable answer if all attempts fail. Adds ~48 ms per checked candidate (~90 ms average). |
+| `expand_member_check` (advanced) | off | Opt-in yes/no category-membership check (`P(yes) >= P(no)`, exact full-string tokenization, up to three retries). Keeps the highest-scoring usable answer and emits a warning if all attempts score negative. Adds ~48 ms per checked candidate (+~194 ms average cold across 22 pools; ~0.6–0.9 ms warm cache). |
 
 ### Seeds and pools
 
