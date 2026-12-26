@@ -27,7 +27,7 @@ function isExpansionControl(node, w) {
 function showExpansion(node, lines) {
     let w = widget(node, EXPANSION_RESULT);
     if (!lines?.length) {
-        if (w) node.widgets.splice(node.widgets.indexOf(w), 1);
+        if (w) node.removeWidget(w);
         return;
     }
     if (!w) {

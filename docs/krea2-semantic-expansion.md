@@ -68,7 +68,7 @@ The node adds a comma and the name behind the phrase. It inserts the token ids t
 around the name keep their own tokens. The phrase stays open for the image model, which keeps the subject recognizable when
 a name is rare.
 
-An answer is not used if it is unfinished after eight tokens, empty, a sentence, or contains template or escape text. The phrase then
+An answer is not used if it is unfinished after eight tokens, empty, a sentence ("Oak is excluded"), or contains template or escape text. The phrase then
 stays without a name and the node shows a warning.
 
 Expansion is skipped, with the markers removed and a warning, for scheduled CLIP hooks, image inputs in the prompt, another

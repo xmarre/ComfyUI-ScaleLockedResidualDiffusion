@@ -41,7 +41,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-ALGO_VERSION = "krea2-expand-1.1"
+ALGO_VERSION = "krea2-expand-1.2"
 TOKENIZER_KEY = "qwen3vl_4b"
 SPECIAL_ID_MIN = 151643
 POOL_MODES = ("fixed_8", "independent_blocks", "anchored")
@@ -1767,7 +1767,7 @@ def tokenize_edited(clip, text: str, edits: Sequence[Mapping[str, Any]], report:
 def _usable_text(text: str) -> bool:
     """True when an answer can enter the prompt as a name: no escapes, template text or cut characters, NFC, and
     no sentence such as "Oak is excluded."."""
-    if text.rstrip().endswith((".", "!", "?")) and len(text.split()) > 2:
+    if re.search(r"\b(is|are|was|were)\b", text, re.IGNORECASE):
         return False
     return ("\\(" not in text and "\\)" not in text and "<|" not in text and "\ufffd" not in text
             and unicodedata.normalize("NFC", text) == text)
