@@ -122,6 +122,7 @@ Measured on an RTX PRO 6000 Blackwell with the FP8 encoder in ComfyUI, for promp
 | One new answer | 0.2 s |
 | Complete pool of eight answers | 1.5 to 2.5 s |
 | New random seed, `anchored`, pool known | 0.2 s |
+| New random seed, `anchored`, pool not complete | 0.2 to 1.5 s, more when the entry needs a longer part of the pool |
 | New random seed, `independent_blocks` | 0.9 s on average, up to 2 s |
 | First use after loading the encoder | about 1 s more |
 
@@ -149,5 +150,20 @@ A text test with 12 prompts supports these settings. An independent language mod
 | `anchored`, random seeds | 72% | 4.2 |
 | `independent_blocks`, random seeds | 76% | 4.6 |
 
-The difference between `anchored` and `independent_blocks` is within the variation between prompts. `anchored` was tested
-only for its names, not in images.
+The difference between `anchored` and `independent_blocks` is within the variation between prompts.
+
+Over longer sequences, only new answers add kinds. Mean number of different valid kinds, 12 prompts, seeds in order from 0:
+
+| Images | `fixed_8` | `independent_blocks` | `anchored` |
+| --- | --- | --- | --- |
+| 8 | 5.0 | 5.0 | 5.0 |
+| 16 | 5.0 | 7.8 | 7.8 |
+| 32 | 5.0 | 11.0 | 11.9 |
+| 64 | 5.0 | not measured | 16.8 |
+
+New kinds become rarer with every block, and the number after 64 seeds lies between 9 and 32, by prompt. Two markers take
+their names independently of each other.
+
+In 24 Turbo images of three scenes, random `anchored` seeds showed 17 and 22 different kinds in two sets of 12 images.
+`fixed_8` showed 20 and the ordinary prompt 6. In one scene without a stated style, four of eight `anchored` pictures looked
+drawn instead of photographic. A name can change the style of the picture, so compare a few seeds before a long series.
