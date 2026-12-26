@@ -76,10 +76,10 @@ class Krea2SemanticTextEncode:
                 "control_after_generate": "randomize",
                 "tooltip": "Independent seed selecting the candidate identity for [[phrase]] markers without "
                            "changing diffusion noise. Ignored when semantic_expand is off."}),
-            "expand_pool_mode": (list(_semantic_expand.POOL_MODES), {"default": "fixed_8",
+            "expand_pool_mode": (list(_semantic_expand.POOL_MODES), {"default": "fixed_8", "advanced": True,
                 "tooltip": "fixed_8: exact research parity (seed mod 8 in one deterministic pool). "
                            "independent_blocks: O(1) independent 8-entry blocks for arbitrary 64-bit random seeds."}),
-            "expand_reject_duplicates": ("BOOLEAN", {"default": False,
+            "expand_reject_duplicates": ("BOOLEAN", {"default": False, "advanced": True,
                 "tooltip": "Retry deterministically when soft exclusion emits a duplicate or unfinished answer. "
                            "Off in the strict research-parity configuration."}),
         }, "hidden": _GRAPH_HIDDEN}

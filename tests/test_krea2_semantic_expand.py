@@ -122,10 +122,11 @@ def test_validated_reference_constants_and_gumbel_parity():
     assert exp.DEFAULT_HEAT == 2.0 and exp.DEFAULT_GATE == 0.01
     assert exp._format_without(["a"], exp.DEFAULT_EXCLUSION) == "It is not a."
     assert exp._format_without(["a", "b", "c"], exp.DEFAULT_EXCLUSION) == "It is not a, b or c."
-    # Exact first_choice.noise formula parity
+    # Exact enumeration.noise formula parity (used by stored_rows / phrase_fresh / phrase_isolation)
     g1 = exp.gumbel_table(20251249, 4, 64)
-    rows = [torch.rand(64, generator=torch.Generator().manual_seed(20251249 + s), dtype=torch.float64) for s in range(4)]
-    g_ref = -(-torch.stack(rows).clamp(1e-15, 1 - 1e-15).log()).log().float()
+    g_ref = torch.stack(
+        [torch.rand(64, generator=torch.Generator().manual_seed(20251249 * 1000 + s)) for s in range(4)]
+    ).clamp_(1e-7, 1 - 1e-7).log_().neg_().log_().neg_()
     assert torch.equal(g1, g_ref)
 
 

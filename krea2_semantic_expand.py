@@ -5,7 +5,7 @@ and ``krea2-phrase-isolation``):
 - Frozen Qwen3-VL-4B autoregressive candidate selection behind cached instruction-prefix KV rows.
 - Exact validated defaults (temperature ``2.0``, probability gate ``0.01``, ``top_k=1024``,
   ``answer_tokens=8``, ``pool_size=8``, ``draw_seed=20251249``, ``seeds=16``).
-- Exact CPU ``float64 -> float32`` Gumbel noise matching ``first_choice.noise`` with per-phrase
+- Exact CPU ``float32`` Gumbel noise matching ``enumeration.noise`` with per-phrase
   SHA-256 offset (``every_token.shift``) and per-step shift ``7919 * step``.
 - Exact direct token-ID splicing (matching ``phrase_images.expanded()`` bit-for-bit, avoiding
   BPE boundary merges introduced by text re-tokenization).
@@ -121,13 +121,13 @@ def block_address(semantic_seed: int, pool_mode: str, pool_size: int) -> tuple[i
 
 
 def gumbel_table(draw_seed: int, seeds: int, vocab_size: int) -> torch.Tensor:
-    """Exact ``first_choice.noise`` CPU Gumbel table (device- and batch-independent)."""
+    """Exact ``enumeration.noise`` CPU Gumbel table (device- and batch-independent)."""
     rows = []
     for s in range(seeds):
-        g = torch.Generator().manual_seed((int(draw_seed) + s) & 0x7FFFFFFFFFFFFFFF)
-        rows.append(torch.rand(vocab_size, generator=g, dtype=torch.float64))
-    u = torch.stack(rows)
-    return -(-u.clamp(1e-15, 1 - 1e-15).log()).log().float()
+        seed_i = (int(draw_seed) * 1000 + s) & 0x7FFFFFFFFFFFFFFF
+        g = torch.Generator().manual_seed(seed_i)
+        rows.append(torch.rand(vocab_size, generator=g, dtype=torch.float32))
+    return torch.stack(rows).clamp_(1e-7, 1 - 1e-7).log_().neg_().log_().neg_()
 
 
 @dataclass(frozen=True)
@@ -985,6 +985,44 @@ class ComfyQwen3VLBackend:
         return tuple((k.detach(), v.detach(), int(idx)) for k, v, idx in next_kv)
 
     @torch.no_grad()
+    def forward_tail_with_kv(
+        self,
+        token_ids: torch.Tensor,
+        prefix_kv: Sequence[tuple[torch.Tensor, torch.Tensor, int]],
+    ) -> tuple[torch.Tensor, Any, list[tuple[torch.Tensor, torch.Tensor, int]]]:
+        """Run a multi-token tail behind immutable tuple ``prefix_kv`` with exact causal masking.
+
+        ComfyUI's ``Llama2_.forward`` allocates a ``(past_len + seq_len, past_len + seq_len)`` mask
+        when ``past_len > 0`` and ``seq_len > 1`` on tuple KV caches; calling the layers directly
+        supplies the required ``(1, 1, seq_len, past_len + seq_len)`` mask without modifying core.
+        """
+        seq_len = int(token_ids.shape[1])
+        past_len = int(prefix_kv[0][2]) if prefix_kv else 0
+        if seq_len <= 1 or past_len == 0:
+            return self.llama(token_ids, attention_mask=None, past_key_values=list(prefix_kv), final_layer_norm_intermediate=True)
+        x = self.llama.embed_tokens(token_ids, out_dtype=self.dtype)
+        position_ids = torch.arange(past_len, past_len + seq_len, device=x.device).unsqueeze(0)
+        freqs_cis = self.llama.compute_freqs_cis(position_ids, x.device)
+        mask = torch.zeros((1, 1, seq_len, past_len + seq_len), dtype=x.dtype, device=x.device)
+        upper = torch.ones((seq_len, past_len + seq_len), dtype=torch.bool, device=x.device).triu_(diagonal=past_len + 1)
+        mask.masked_fill_(upper, torch.finfo(x.dtype).min / 4)
+        from comfy.ldm.modules.attention import optimized_attention_for_device
+        opt_attn = optimized_attention_for_device(x.device, mask=True, small_input=True)
+        next_kv = list(prefix_kv)
+        for i, layer in enumerate(self.llama.layers):
+            x, cur_kv = layer(
+                x=x,
+                attention_mask=mask,
+                freqs_cis=freqs_cis,
+                optimized_attention=opt_attn,
+                past_key_value=next_kv[i],
+            )
+            next_kv[i] = cur_kv
+        if self.llama.norm is not None:
+            x = self.llama.norm(x)
+        return x, None, next_kv
+
+    @torch.no_grad()
     def generate(
         self,
         prefix_kv: Sequence[tuple[torch.Tensor, torch.Tensor, int]],
@@ -1013,7 +1051,7 @@ class ComfyQwen3VLBackend:
         lines = 0
 
         with _device_ctx(self.device), _quantized_ctx(self.te, self.device):
-            hidden, _, kv = self.llama(x, attention_mask=None, past_key_values=kv, final_layer_norm_intermediate=True)
+            hidden, _, kv = self.forward_tail_with_kv(x, kv)
             for k in range(steps):
                 logits = self.transformer.logits(hidden)[:, -1].float()
                 allowed = self.use if k == 0 else self.use.index_fill(0, self.ends, True)
