@@ -1171,7 +1171,7 @@ def test_repeated_marker_beyond_first_block_and_cache_matrix(tmp_path):
     assert cd2 == cd1 and rd2.cache_hits == 2 and len(stub_d2.gen_calls) == 0 and cold_calls > 0
 
 
-def test_member_check_retries_cache_isolation_and_full_string_tokenization(monkeypatch):
+def test_member_check_retries_cache_isolation_and_full_string_tokenization():
     exp.clear_caches()
     hf = _hf()
     clip = _FakeClip()
@@ -1188,10 +1188,9 @@ def test_member_check_retries_cache_isolation_and_full_string_tokenization(monke
         "text": (t := next(seq)), "raw_text": t,
         "ids": hf(t, add_special_tokens=False).input_ids, "seconds": 0.01,
     })
-    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", lambda *a, **kw: stub)
 
     # 1) Default member_check=False makes zero member_score calls and omits member_check from cache key.
-    id_obj = exp._model_identity(clip, "cpu", "torch.float32")
+    id_obj = exp._model_identity(clip, "p", "s", "bf16", "fp8")
     k_off = exp.pool_cache_key(cfg=exp.ExpandConfig(enabled=True, member_check=False), block_id=0, draw_seed=1,
                                prompt_text="p", phrase="a tool", identity=id_obj)
     k_on = exp.pool_cache_key(cfg=exp.ExpandConfig(enabled=True, member_check=True), block_id=0, draw_seed=1,
@@ -1201,6 +1200,7 @@ def test_member_check_retries_cache_isolation_and_full_string_tokenization(monke
     _, _, rep_mc = exp.resolve_and_tokenize(
         clip, "On the bench lies [[a tool]].",
         exp.ExpandConfig(enabled=True, semantic_seed=0, member_check=True),
+        backend_factory=lambda c, t: stub,
     )
     e = rep_mc.entries[0]
     assert e.answer == "GoodName" and e.attempts == 3 and e.member_rejected == 2
@@ -1212,31 +1212,36 @@ def test_member_check_retries_cache_isolation_and_full_string_tokenization(monke
     seq2 = iter(["Low1", "BestLow", "<unfinished>", "Low2"])
     score_map.update({"Low1": -8.0, "BestLow": -1.5, "Low2": -4.0})
     scored_calls.clear()
+    stub2 = _MemberStub(lambda ph, sl, ds, cfg: {
+        "text": (t := next(seq2)), "raw_text": t,
+        "ids": [] if t == "<unfinished>" else hf(t, add_special_tokens=False).input_ids, "seconds": 0.01,
+    })
     _, _, rep_ex = exp.resolve_and_tokenize(
         clip, "On the bench lies [[a tool]].",
         exp.ExpandConfig(enabled=True, semantic_seed=0, member_check=True),
+        backend_factory=lambda c, t: stub2,
     )
     e2 = rep_ex.entries[0]
     assert e2.answer == "BestLow" and e2.attempts == 4 and e2.retries_exhausted
     assert e2.member_check_score == -1.5 and e2.member_rejected == 3 and not e2.falls_back
 
-    # 3) member_check + reject_duplicates prefers non-duplicate usable over duplicate, and keeps dup only if none.
+    # 3) member_check + reject_duplicates keeps dup only when no non-duplicate usable candidate exists.
     exp.clear_caches()
-    seq3 = iter(["DupName", "DupName", "DupName", "DupName", "DupName"])
+    score_map["DupName"] = 5.0
     stub3 = _MemberStub(lambda ph, sl, ds, cfg: {
-        "text": next(seq3), "raw_text": "DupName",
+        "text": "DupName", "raw_text": "DupName",
         "ids": hf("DupName", add_special_tokens=False).input_ids, "seconds": 0.01,
     })
-    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", lambda *a, **kw: stub3)
     scored_calls.clear()
     _, _, rep_dup = exp.resolve_and_tokenize(
         clip, "On the bench lies [[a tool]] and [[a tool]].",
         exp.ExpandConfig(enabled=True, semantic_seed=0, reject_duplicates=True, member_check=True),
+        backend_factory=lambda c, t: stub3,
     )
     assert rep_dup.entries[1].answer == "DupName"
     assert rep_dup.entries[1].duplicate_status == "exhausted_kept_duplicate"
     assert rep_dup.entries[1].member_check_score is None
-    assert len(scored_calls) == 1  # only marker 0 scored; marker 1 saw only duplicate
+    assert len(scored_calls) == 1  # only marker 0 scored; marker 1 saw only duplicates
 
     # 4) Verify MEMBER_CHECK_TEMPLATE tokenizes the space before answer in one call (no trailing-space split).
     q_full = exp.MEMBER_CHECK_TEMPLATE.format(subject="a garden tool", answer="Flameback")
