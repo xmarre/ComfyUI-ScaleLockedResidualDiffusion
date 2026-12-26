@@ -1,97 +1,153 @@
 # Krea 2 Semantic Expansion
 
-Opt-in marked-phrase semantic expansion inside `Krea 2 Semantic Text Encode` for **Krea 2 Turbo**. Wrap an underspecified concept in `[[...]]` to vary its specific visual identity with an independent `semantic_seed` while keeping the diffusion seed, unmarked prompt text, category attention, and surrounding conditions intact.
+Optional expansion of marked phrases inside `Krea 2 Semantic Text Encode`, for **Krea 2 Turbo**. Put an open phrase in
+`[[...]]`. The text encoder of Krea 2 then picks one specific kind of it, and `semantic_seed` decides which. The
+diffusion seed, the words outside the marker and the marked words themselves stay as written.
 
-> This feature performs training-free, discrete vocabulary-dependent token selection inside the frozen Krea 2 Qwen3-VL-4B text encoder. No external LLM, network call, download, training step, or external category inventory is used.
+`lush [[tropical plants]] beside a pot` is encoded as `lush tropical plants, Banana tree beside a pot`.
+
+The names come from the frozen Qwen3-VL-4B encoder that the workflow already loads. The node contains no list of names and
+uses no other language model, network access, download or training.
 
 ## Quick start
 
-1. Use `Krea 2 Semantic Text Encode` with a Krea 2 Turbo `CLIP` (`qwen3vl_4b`).
-2. Wrap one or more expandable phrases in double brackets:
-   - `Soft natural daylight inside a modern conservatory filled with lush [[tropical plants]] beside a terracotta pot and one wooden bench.`
-3. Enable `semantic_expand`.
-4. Adjust `semantic_seed` independently of your sampler seed.
-5. Inspect `targets_json` (`semantic_expansion.entries`) to see the chosen identity, token rows, cache hit status, and fallback flag.
+1. Connect a Krea 2 `CLIP` (`qwen3vl_4b`) to `Krea 2 Semantic Text Encode`.
+2. Mark one or more phrases: `Soft light in a conservatory with lush [[tropical plants]] beside a terracotta pot.`
+3. Switch on `semantic_expand`.
+4. Set the control of `semantic_seed` to `increment` and queue several images.
+5. Read the chosen names in the text field that appears at the bottom of the node after a run.
 
-When `semantic_expand` is `False`, execution takes the existing encoding path unchanged with zero candidate-generation overhead. When `semantic_expand` is `True` and a prompt contains no `[[...]]` markers, encoding passes through unchanged (`bypassed_reason: "no_markers"`).
+To keep a choice, leave `semantic_seed` on `fixed`, or write the name into the prompt and remove the marker.
 
-## Node inputs
+## Inputs
 
-Four optional inputs are appended at the end of `Krea 2 Semantic Text Encode` to preserve positional widget compatibility with existing saved workflows:
+The inputs stand at the end of the node, so saved workflows keep their values.
 
-| Input | Default | Advanced | Purpose |
+| Input | Default | Purpose |
+| --- | --- | --- |
+| `semantic_expand` | off | Expands `[[phrase]]` markers. Off: the node encodes exactly as before and does no extra work. |
+| `semantic_seed` | 0, fixed | Selects the names, independently of the diffusion seed. A changed value encodes and samples again, also while `semantic_expand` is off. |
+| `expand_pool_mode` (advanced) | `fixed_8` | How a seed leads to a name, see below. |
+| `expand_reject_duplicates` (advanced) | off | Tries again, at most twice, when an answer repeats an earlier name of its pool or is unusable. Off is the configuration of the image tests. |
+
+### Seeds and pools
+
+For one phrase in one prompt, the encoder answers up to eight times. Each request excludes the earlier names in words
+("It is not A or B."). These eight answers form a pool. An entry is computed when a seed first needs it, together with the
+entries before it, and then kept in memory.
+
+| Mode | Seeds 0 to 7 | Other seeds | Use |
 | --- | --- | --- | --- |
-| `semantic_expand` | `False` | No | Enables parsing and expansion of `[[phrase]]` markers. |
-| `semantic_seed` | `0` | No | Independent 64-bit seed selecting the candidate identity without changing diffusion noise. |
-| `expand_pool_mode` | `fixed_8` | Yes | `fixed_8`: single deterministic 8-entry pool (`seed mod 8`). `independent_blocks`: deterministic `O(1)` 8-entry blocks indexed by `seed // 8` to avoid permanent modulo-8 repetition for arbitrary 64-bit seeds. |
-| `expand_reject_duplicates` | `False` | Yes | When `True`, retries with distinct derived seeds (up to 2 retries) when a candidate is a duplicate, unfinished, empty, or contains unsafe escape/template syntax. Exhausted duplicate retries keep the last duplicate with a warning (`duplicate_status: "exhausted_kept_duplicate"`); unresolved unfinished or unsafe attempts fall back to the unmarked phrase (`falls_back: true`, `duplicate_status: "fallback_unfinished"`). `False` matches the validated reference configuration. |
+| `fixed_8` | the eight entries of the pool | repeat the pool (`seed mod 8`) | seeds in a row |
+| `anchored` | the same entries as `fixed_8` | one new answer for each seed, behind the first entries of the pool | random seeds |
+| `independent_blocks` | the same entries as `fixed_8` | every block of eight seeds forms a new pool, up to eight answers for a random seed | reference for random seeds |
 
-## Syntax and escaping
+- **Several markers:** every marker has its own pool and is asked about the prompt as written. In `fixed_8`, two markers take
+  the same entry number for seeds 0 to 7, and seeds 0 to 63 reach all 64 pairs.
+- **The same phrase marked twice:** the second marker takes the next entry with another name. In `anchored` the used name is
+  excluded in words only, so a repeat remains possible.
+- **Repeats:** a pool can hold one name twice, and random seeds repeat names more often than seeds in a row.
+- **Reproducibility:** the choice depends on the prompt, the phrase, the seed, the mode, the encoder weights and its
+  patches. It does not depend on earlier runs, the order of the seeds or the batch size. Another precision or another
+  PyTorch or GPU version can change a close decision, and an early change alters the later entries of that pool.
 
-- Mark expandable phrases with `[[phrase]]` (up to 4 markers per prompt).
-- Escape literal double brackets as `\[[` and `\]]`.
-- Multiple markers resolve left-to-right; each subsequent marker sees previously appended identities in its full-prompt context.
-- Repeated occurrences of the same words resolve strictly at the marked occurrence (for example, `A coat beside [[a coat]].`).
-- Malformed markers (empty `[[]]`, unbalanced `[[` / `]]`, nested `[[a [[b]]]]`, markers overlapping verified wildcard spans, or markers beyond the 4-marker limit) emit a warning and pass through without partial expansion.
-- Generated candidate text is spliced directly as token IDs after `", "` (keeping the original category tokens unmodified) and is never re-parsed as `[[...]]` markers or inline attention weights.
+## Marker syntax
 
-## Direct token-ID splicing
+- `[[phrase]]`, at most four markers in one prompt. Spaces at the edges of the phrase do not belong to it.
+- Write literal double brackets as `\[[` and `\]]`. This applies only while `semantic_expand` is on.
+- Empty, nested or unbalanced markers give a warning and stay in the text as written. Markers after the fourth give a
+  warning, lose their brackets and get no name.
+- A marker may enclose a phrase in an inline weight group: `([[a baby animal]]:1.4)`. The weight applies to the phrase and not to the
+  added name.
+- Brackets that come from a verified wildcard expansion never act as markers.
+- With `semantic_expand` off, brackets are ordinary text and reach the encoder. The node logs a warning.
 
-The encoder splices the chosen candidate's raw token IDs directly into the tokenized sequence instead of reconstructing text and re-tokenizing. Text re-tokenization merges BPE tokens across the `", "` boundary, changing row counts and conditioning vectors on common names, capitalization, punctuation, and multi-byte Unicode. Direct splicing preserves exact token sequences, template rows, and byte-aligned `krea2_semantic` row indices.
+## What enters the prompt
 
-## Inspecting resolved identities
+The node adds a comma and the name behind the phrase. It inserts the token ids that the encoder generated, so the words
+around the name keep their own tokens. The phrase stays open for the image model, which keeps the subject recognizable when
+a name is rare.
 
-When `semantic_expand` is enabled, `targets_json` preserves `original_prompt` and adds `semantic_expansion`:
+An answer is not used if it is unfinished after eight tokens, empty, a sentence, or contains template or escape text. The phrase then
+stays without a name and the node shows a warning.
 
-- `algo_version`, `pool_mode`, `semantic_seed`, `reject_duplicates`, `bypassed_reason`
-- `token_spliced`, `cache_hits`, `total_candidate_seconds`, `warnings`
-- `entries[]`: `index`, `phrase`, `block_id`, `slot`, `answer`, `raw_answer`, `answer_ids`, `falls_back`, `duplicate_rejected`, `duplicate_status`, `duplicate_rejection_attempted`, `duplicate_rejection_succeeded`, `unfinished_retry_attempted`, `retries_exhausted`, `attempts`, `cache_hit`, `seconds`, `phrase_span`, `candidate_span`, `phrase_rows`, `candidate_rows`
-  - `duplicate_status`: `"not_checked"` (`expand_reject_duplicates=False`), `"unique"`, `"replaced_duplicate"`, `"recovered_from_unfinished"`, `"exhausted_kept_duplicate"` (keeps last duplicate with a warning; `duplicate_rejected` is `false`), or `"fallback_unfinished"` (`falls_back` is `true`, pool not cached). `duplicate_rejected` equals `duplicate_rejection_succeeded` (true only when a duplicate triggered a retry and was replaced by a usable non-duplicate candidate).
+Expansion is skipped, with the markers removed and a warning, for scheduled CLIP hooks, image inputs in the prompt, another
+tokenizer, and prompts with their own chat template or embeddings.
 
-If generation returns an unfinished answer, no tokens, or escape/template syntax (`\(`, `\)`, `<|`), that marker falls back cleanly to the unmarked phrase and the incomplete pool is not cached.
+## Report
 
-## Example prompts
+`targets_json` contains `semantic_expansion`. `summary` holds the lines that the node displays. `entries[]` holds for each
+marker the phrase, slot, answer, token ids, character spans, conditioning rows, attempts, cache use and seconds.
+`duplicate_status` is one of:
 
-- **Single broad concept:**
-  `Soft natural daylight inside a modern conservatory filled with lush [[tropical plants]] beside a terracotta pot and one wooden bench.`
-- **Multiple expandable subjects:**
-  `On a weathered wooden table sits [[a ceramic vessel]] beside [[a piece of fruit]], next to a folded blue linen napkin and a brass spoon.`
-- **With inline attention weights (`inline_weights=True`):**
-  `On green grass sits ([[a baby animal]]:1.4) beside a yellow bucket.`
-- **With verified wildcard provenance:**
-  Wildcard expansions are protected so literal `[[...]]` emitted by a wildcard never triggers semantic expansion; downstream spans are remapped after insertion.
+| Value | Meaning |
+| --- | --- |
+| `not_checked` | `expand_reject_duplicates` is off |
+| `unique` | the first answer was new |
+| `replaced_duplicate`, `recovered_from_unfinished` | a retry gave a new name |
+| `exhausted_kept_duplicate` | every retry failed, the repeated name is used, with a warning |
+| `fallback_unfinished` | no usable name, the phrase stays unexpanded |
 
-## Compatibility and lifecycle
+The displayed name is the choice of the encoder. It does not confirm that the picture shows it.
 
-- **Structured semantic selection (`SEMANTIC_SELECTION_V1`):** Stacked on PR #30 (`work/semantic-control-v1`). When `semantic_selection` is connected, the node's `semantic_expand`, `semantic_seed`, `expand_pool_mode`, and `expand_reject_duplicates` widget values are forwarded into `encode_semantic` rather than silently bypassed. Group spans are remapped across marker removal and candidate insertion, `selection_key` stays bound to the authored selection document, and `Krea 2 Token Guidance` (`semantic_policy`) targets the post-expansion category rows.
-- **Scale-Locked & refinement stages:** Expansion runs once during text encoding. Passing the resulting `CONDITIONING` into `Krea 2 Turbo Flow-Aligned Regenerate` (planner + upscale/refinement stages) reuses the encoded conditioning with zero reselection.
-- **Token Guidance:** `Krea 2 Token Guidance` targets the exact byte-aligned rows after expansion. Category target groups keep their original phrase rows; candidate tokens occupy separate `candidate_rows`.
-- **Caching and LoRA isolation:**
-  - In-memory caches key on lifetime-safe per-instance tokens (`cond_stage_model` and `patcher.model`), `layer_idx`, execution dtype, tokenizer options, and a zero-copy patch state signature (`patches_uuid` plus structural metadata including `object_patches`, `weight_wrapper_patches`, `hook_patches`, `current_hooks`, `WeightAdapterBase` attributes/weights, `transformer_options`, monotonic `weakref`-backed tensor/adapter tokens preventing `id()`-reuse collisions, and tensor `_version` counters). Inference tensors created inside `torch.inference_mode()` have no `_version` counter and use sentinel `-1`; supported ComfyUI mutation paths (`add_patches`, `add_object_patch`, `add_weight_wrapper`, `set_model_compute_dtype`, `set_model_patch`, `patch_hooks`, `clip_layer`, `set_tokenizer_option`) replace objects or bump `patches_uuid` rather than mutating inference tensors in place. Distinct checkpoints with identical class and precision never collide; unchanged patched models incur zero CPU tensor copies or byte hashing on cache hits.
-  - Persistent cross-session disk caching is enabled only when a verified 64-hex checkpoint SHA-256 is explicitly attached (`model_options["semantic_expand_checkpoint_sha256"]` or `tokenizer_metadata["checkpoint_sha256"]`) and all active patches are deterministically hashable. Standard loaders without a content digest run in-memory only and never risk cross-checkpoint stale candidates.
-  - Non-weakrefable model objects fail closed (`in_memory_cacheable=False`).
-  - `PrefixKVCache(max_entries=8)`, `_VOCAB_MASK_CACHE(max_entries=4)`, `_PATCH_DIGEST_CACHE(max_entries=32)`, and in-memory `PoolCache(max_entries=256)` scopes evict entries via `weakref.finalize` when encoders are collected.
-  - Distinct `CLIP.clone()` LoRA patch stacks never share prefix KV states or candidate pools.
-  - With `expand_pool_mode="fixed_8"` and `semantic_seed` set to randomize, seeds wrap modulo 8 into one pool per prompt; switch to `independent_blocks` for non-repeating random 64-bit seeds with bounded `O(1)` cost per block.
-- **Safe bypasses:** Scheduled CLIP hooks (`use_clip_schedule` with `forced_hooks`) and multimodal image inputs (`<|image_pad|>`, `<|vision_start|>`, or image `tokenizer_options`) bypass expansion safely and pass the prompt through unchanged.
-- **Execution mode & KV mask:** `build_prefix`, `forward_tail_with_kv`, and `generate` run under `@torch.inference_mode()` to avoid autograd graph retention outside ComfyUI's `PromptExecutor`. Multi-token tail prefills behind cached tuple KV states supply an explicit `(1, 1, seq_len, past_len + seq_len)` causal mask via the transformer layers directly, avoiding ComfyUI's square mask mismatch in `Llama2_.forward` without modifying ComfyUI core.
+## Use with other nodes
 
-## Requirements and known limits
+- **Semantic targets and `Krea 2 Token Guidance`:** targets match the written prompt and never the added names. Rows are
+  aligned after the insertion.
+- **Text Box selection (`semantic_selection`):** the expansion inputs of the node stay active.
+- **Counterfactual:** `drop` and `replace` edit the target phrase and keep the added name, with the same tokens.
+- **Scale-Locked and refinement stages:** the choice is made once, during encoding. All stages use the same conditioning.
+- **LoRA and other encoder patches:** every patch state has its own pools. A patch that replaces its tensors or changes
+  through ComfyUI's patch functions is noticed. A custom node that overwrites a patch tensor in place inside
+  `torch.inference_mode()` is not. Patches that cannot be identified switch the reuse of answers off.
 
-- **Target model:** Krea 2 Turbo (`qwen3vl_4b`).
-- **PR topology:** Stacked on PR #30 (`work/semantic-control-v1`). On ComfyUI builds using the native `Qwen2Tokenizer`, `krea2_semantic._Alignment` additionally requires PR #33 (`fix/krea2-native-untokenize`, commit `123b631`).
-- **FP8 vs BF16 sampling ties:** Exact candidate sampling uses `temperature=2.0`, `gate=0.01`, `top_k=1024`, and `enumeration.noise` (`float32`, `seed * 1000 + slot` masked to signed int64, clamped to `[1e-7, 1 - 1e-7]`). Small logit rounding differences between native FP8-scaled execution and dequantized BF16 can flip close ties and alter downstream exclusion history.
-- **Counterfactuals:** `counterfactual="drop"` removes only the targeted category phrase, leaving any appended candidate text intact.
-- **Neutral insertion:** Kept separate as a future research direction and not integrated into this feature.
+## Limits
 
-## Performance and recommended settings
+- **Names are not checked.** The encoder sometimes gives an invented name, a name that does not fit the scene, or
+  a kind that the image model draws only roughly. In tests with 12 prompts, about 60% of the pool entries were
+  valid kinds of the phrase. The share varies from a quarter to nearly all between phrases.
+- The insertion can move other parts of the picture slightly.
+- A fixed phrase such as `a red apple` gains little. Use markers for open categories.
+- There is no strength control. Weights on the phrase act on the phrase only.
+- On ComfyUI versions with the native `Qwen2Tokenizer`, targets, weights and the row numbers of the report need a
+  `krea2_semantic` that reads this tokenizer. The expansion itself works without it.
 
-Measured with Krea 2 Turbo (`krea2_turbo_bf16.safetensors` + `qwen3vl_4b_fp8_scaled.safetensors` + `qwen_image_vae.safetensors`) on RTX PRO 6000 Blackwell:
+## Cost
 
-- **Incremental VRAM:** `~7.9 MB` for the cached instruction-prefix KV state; `0.0 MB` allocated VRAM growth across 27 consecutive `1024x1024` generations (`35.7 GB` allocated steady state, `41.1 GB` peak).
-- **Encoding latency:** `~1.6–2.9 s` cold first-use (prefix + pool), `~0.22–0.35 s` to extend an existing pool by one candidate, `~1.8–2.7 s` per new `independent_blocks` 64-bit block, `~65 ms` warm full encode (matching ordinary unexpanded encoding), `<0.1 ms` patch-state key check with zero CPU tensor copies.
-- **Recommended initial workflow settings:**
-  - Leave `semantic_expand=False` on prompts without `[[...]]` markers (zero extra work).
-  - Start with `semantic_expand=True`, `expand_pool_mode="fixed_8"`, `expand_reject_duplicates=False`, and vary `semantic_seed` across `0..7` while holding the sampler seed fixed to preview variation within one prompt.
-  - Switch to `expand_pool_mode="independent_blocks"` for long random-seed runs that should not repeat modulo 8.
-  - Enable `expand_reject_duplicates=True` only if a prompt produces repeated or unfinished candidates (slightly higher worst-case latency when retries fire).
+Measured on an RTX PRO 6000 Blackwell with the FP8 encoder in ComfyUI, for prompts of about 50 words:
+
+| Step | Time |
+| --- | --- |
+| Encoding without expansion, or with a known name | 0.07 s |
+| One new answer | 0.2 s |
+| Complete pool of eight answers | 1.5 to 2.5 s |
+| New random seed, `anchored`, pool known | 0.2 s |
+| New random seed, `independent_blocks` | 0.9 s on average, up to 2 s |
+| First use after loading the encoder | about 1 s more |
+
+The stored instruction needs about 8 MB of memory. A known name costs nothing more than ordinary encoding.
+Every new conditioning is sampled again, as with any changed prompt.
+
+## Recommended settings
+
+| Goal | Settings |
+| --- | --- |
+| Up to eight images of one prompt | `fixed_8`, `semantic_seed` 0 with `increment` |
+| Two markers | the same, seeds 0 to 63 give 64 pairs |
+| More than eight images, or random seeds | `anchored`. With `increment` from 0 it first takes the pool and then new answers |
+| Compare choices with the same composition | fixed diffusion seed, changing `semantic_seed` |
+| Keep one choice | `semantic_seed` control `fixed` |
+
+Switch on `expand_reject_duplicates` when a prompt repeats names. It can change the names of the affected pool.
+
+A text test with 12 prompts supports these settings. An independent language model judged which names are valid, without the settings:
+
+| Eight images of one prompt | Valid names | Different valid kinds |
+| --- | --- | --- |
+| Pool, seeds in a row | 64% | 4.9 |
+| `fixed_8`, random seeds (computed from the pools) | 64% | 3.3 |
+| `anchored`, random seeds | 72% | 4.2 |
+| `independent_blocks`, random seeds | 76% | 4.6 |
+
+The difference between `anchored` and `independent_blocks` is within the variation between prompts. `anchored` was tested
+only for its names, not in images.
