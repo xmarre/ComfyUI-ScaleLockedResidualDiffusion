@@ -969,8 +969,9 @@ def test_a_phrase_marked_twice_takes_two_names():
     assert run(semantic_seed=8, pool_mode="anchored") == names and len(stub.gen_calls) == before + 2
 
 
-def test_an_answer_that_ends_inside_a_character_is_not_used():
-    _, clean, rep = _resolve("A [[tree]].", _answers("Oak \ufffd"))
+@pytest.mark.parametrize("answer", ["Oak \ufffd", "Silver birch is excluded."])
+def test_answers_that_are_no_name_are_not_used(answer):
+    _, clean, rep = _resolve("A [[tree]].", _answers(answer))
     assert clean == "A tree." and rep.entries[0].falls_back
 
 

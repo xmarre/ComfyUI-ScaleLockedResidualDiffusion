@@ -77,11 +77,11 @@ def _sha256_json(obj: Any) -> str:
 
 
 def _norm_words(text: str) -> str:
-    """Comparison key of a name: case, punctuation, English articles and a simple plural do not count."""
+    """Comparison key of a name: case, punctuation, spaces, English articles and a simple plural do not count."""
     text = re.sub("['\u2019]", "", unicodedata.normalize("NFC", text).casefold())
     words = "".join(ch if ch.isalnum() or unicodedata.category(ch)[0] == "M" else " " for ch in text).split()
     kept = [w for w in words if w not in ("a", "an", "the")] or words
-    return " ".join(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in kept)
+    return "".join(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in kept)
 
 
 def _named(line: str) -> str:
@@ -1765,7 +1765,10 @@ def tokenize_edited(clip, text: str, edits: Sequence[Mapping[str, Any]], report:
 
 
 def _usable_text(text: str) -> bool:
-    """True when an answer can enter the prompt as plain text: no escapes, template text or cut characters, NFC."""
+    """True when an answer can enter the prompt as a name: no escapes, template text or cut characters, NFC, and
+    no sentence such as "Oak is excluded."."""
+    if text.rstrip().endswith((".", "!", "?")) and len(text.split()) > 2:
+        return False
     return ("\\(" not in text and "\\)" not in text and "<|" not in text and "\ufffd" not in text
             and unicodedata.normalize("NFC", text) == text)
 
