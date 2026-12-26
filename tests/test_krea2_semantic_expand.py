@@ -1,0 +1,382 @@
+"""CPU tests for krea2_semantic_expand with real ComfyUI Krea2Tokenizer and semantic_nodes."""
+from __future__ import annotations
+
+import gc
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+import types
+
+import torch
+
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+if "--cpu" not in sys.argv:
+    sys.argv.append("--cpu")
+if "/home/toor/ComfyUI" not in sys.path:
+    sys.path.insert(0, "/home/toor/ComfyUI")
+
+import comfy.options
+comfy.options.enable_args_parsing()
+from comfy.text_encoders.krea2 import Krea2Tokenizer
+from transformers import AutoTokenizer
+
+ROOT = Path(__file__).resolve().parents[1]
+PKG_NAME = "slrd_expand_test_pkg"
+
+
+def _load_pkg():
+    if PKG_NAME in sys.modules:
+        pkg = sys.modules[PKG_NAME]
+        return pkg.krea2_semantic, pkg.krea2_semantic_expand, pkg.semantic_nodes
+    pkg = types.ModuleType(PKG_NAME)
+    pkg.__path__ = [str(ROOT)]
+    sys.modules[PKG_NAME] = pkg
+    for name in ("krea2_guidance_ops", "krea2_semantic", "krea2_asag", "krea2_nag", "krea2_semantic_expand", "semantic_nodes"):
+        spec = importlib.util.spec_from_file_location(f"{PKG_NAME}.{name}", ROOT / f"{name}.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        setattr(pkg, name, mod)
+        spec.loader.exec_module(mod)
+    return pkg.krea2_semantic, pkg.krea2_semantic_expand, pkg.semantic_nodes
+
+
+sem, exp, nodes = _load_pkg()
+RESEARCH_TOK_DIR = "/home/toor/semantic-expansion-runs/hf/hub/models--Qwen--Qwen3-VL-4B-Instruct/snapshots/ebb281ec70b05090aa6165b016eac8ec08e71b17"
+
+
+class _FakePatcher:
+    def __init__(self, patches_uuid="u-1", patches=None, forced_hooks=None):
+        self.patches_uuid = patches_uuid
+        self.patches = patches or {}
+        self.object_patches = {}
+        self.weight_wrapper_patches = {}
+        self.forced_hooks = forced_hooks
+        self.load_device = torch.device("cpu")
+        self.model = types.SimpleNamespace(dtype=torch.bfloat16)
+
+
+class _FakeTE:
+    pass
+
+
+class _FakeClip:
+    def __init__(self, patcher=None, cond_stage_model=None, tokenizer_options=None, use_clip_schedule=False):
+        self.tokenizer = Krea2Tokenizer()
+        self.patcher = patcher or _FakePatcher()
+        self.cond_stage_model = cond_stage_model or _FakeTE()
+        self.tokenizer_metadata = {"name": "Krea2Tokenizer"}
+        self.tokenizer_options = dict(tokenizer_options or {})
+        self.use_clip_schedule = use_clip_schedule
+        self.encode_calls = []
+
+    def tokenize(self, text):
+        opts = dict(self.tokenizer_options)
+        return self.tokenizer.tokenize_with_weights(text, **opts)
+
+    def encode_from_tokens_scheduled(self, tokens):
+        ids = [int(t[0]) for t in tokens["qwen3vl_4b"][0]]
+        self.encode_calls.append(ids)
+        t_end = sem.template_end(ids)
+        rows = len(ids) - t_end
+        # Deterministic embedding of token ids so equal token sequences produce bit-equal tensors.
+        vals = torch.tensor(ids[t_end:], dtype=torch.float32).view(1, rows, 1).expand(1, rows, 16).clone()
+        return [[vals, {}]]
+
+    def load_model(self, tokens=None):
+        return self.patcher
+
+
+class _StubBackend:
+    def __init__(self, answers_fn, vocab_size=151936):
+        self.answers_fn = answers_fn
+        self.vocab_size = vocab_size
+        self.te_precision = "fp8_scaled"
+        self.prefix_calls = 0
+        self.gen_calls = []
+
+    def execution_dtype(self):
+        return "torch.bfloat16"
+
+    def build_prefix(self, head_ids):
+        self.prefix_calls += 1
+        return (("prefix", tuple(head_ids), len(head_ids)),)
+
+    def generate(self, prefix_kv, tail_ids, phrase, slot_idx, draw_seed, cfg):
+        self.gen_calls.append((phrase, slot_idx, draw_seed, tuple(tail_ids)))
+        return self.answers_fn(phrase, slot_idx, draw_seed, cfg)
+
+
+def _hf():
+    return AutoTokenizer.from_pretrained(RESEARCH_TOK_DIR)
+
+
+def test_validated_reference_constants_and_gumbel_parity():
+    assert exp.DEFAULT_WISH == "Think of 16 different specific kinds of the subject and choose one of them."
+    assert exp.DEFAULT_EXCLUSION == "It is not {}."
+    assert exp.DEFAULT_REQUEST == "Picture: {picture} Subject: {phrase}.{out} Which specific kind is it? Answer with the name only."
+    assert exp.DEFAULT_DRAW_SEED == 20251249
+    assert exp.DEFAULT_HEAT == 2.0 and exp.DEFAULT_GATE == 0.01
+    assert exp._format_without(["a"], exp.DEFAULT_EXCLUSION) == "It is not a."
+    assert exp._format_without(["a", "b", "c"], exp.DEFAULT_EXCLUSION) == "It is not a, b or c."
+    # Exact first_choice.noise formula parity
+    g1 = exp.gumbel_table(20251249, 4, 64)
+    rows = [torch.rand(64, generator=torch.Generator().manual_seed(20251249 + s), dtype=torch.float64) for s in range(4)]
+    g_ref = -(-torch.stack(rows).clamp(1e-15, 1 - 1e-15).log()).log().float()
+    assert torch.equal(g1, g_ref)
+
+
+def test_direct_token_id_splice_matches_research_phrase_images_expanded():
+    hf = _hf()
+    c_tok = Krea2Tokenizer()
+    prefix, suffix = c_tok.llama_template.split("{}")
+    cases = [
+        ("On grass sits a baby animal beside a bucket.", "a baby animal", "Baby fox"),
+        ("On grass sits a baby animal beside a bucket.", "a baby animal", " Baby fox"),
+        ("On grass sits a baby animal, beside a bucket.", "a baby animal", "baby goat"),
+        ("A studio photo of tropical plants.", "tropical plants", "Monstera deliciosa"),
+        ("Show a colorful bird!", "a colorful bird", "Scarlet Ibis"),
+        ("A tall structure over a river.", "A tall structure", "Cathédrale"),
+        ("A street snack on a plate.", "A street snack", "ラーメン"),
+        ("A coat in the rain.", "A coat", "Straße coat"),
+        ("On rug rests an old-fashioned toy beside baskets.", "an old-fashioned toy", "Jack-in-the-box"),
+        ("On mantel sits a holiday decoration beside candles.", "a holiday decoration", "ornament (glass:1.5)"),
+        ("A coat beside a blue coat.", "a blue coat", "Cape Coat"),
+        ("On grass sits a baby animal beside a bucket.", "a baby animal", "baby goat "),
+    ]
+    for text, phrase, cand in cases:
+        before, found, after = text.partition(phrase)
+        assert found and phrase not in after
+        comma = "" if after[:1] in exp.STOP_PUNCT else ","
+        research_ids = (
+            hf(prefix + before + phrase + ", ", add_special_tokens=False).input_ids
+            + hf(cand, add_special_tokens=False).input_ids
+            + hf(comma + after + suffix, add_special_tokens=False).input_ids
+        )
+        ans_ids = tuple(hf(cand, add_special_tokens=False).input_ids)
+        m = exp.MarkerSpan(index=0, phrase=phrase, start=len(before), end=len(before) + len(phrase))
+        spliced_ids, expanded_text, _, p_sp, c_sp = exp._splice_tokens_direct(
+            c_tok.qwen3vl_4b.tokenizer, prefix, suffix, text, [m], [(cand, ans_ids)]
+        )
+        assert spliced_ids == research_ids, f"mismatch on {cand!r}"
+        # Direct spliced tokens must also pass krea2_semantic._Alignment byte-exact check!
+        tok_dict = {"qwen3vl_4b": [[(t, 1.0) for t in spliced_ids]]}
+        align = sem._Alignment(c_tok, tok_dict, expanded_text)
+        assert align.user == expanded_text
+        p_rows = exp._rows_for_user_span(c_tok.qwen3vl_4b.tokenizer, spliced_ids, prefix, expanded_text, p_sp[0], tokenizer=c_tok)
+        c_rows = exp._rows_for_user_span(c_tok.qwen3vl_4b.tokenizer, spliced_ids, prefix, expanded_text, c_sp[0], tokenizer=c_tok)
+        assert p_rows and c_rows and max(p_rows) < min(c_rows)
+        # Verify exact agreement with krea2_semantic._Alignment row indices (incl. split UTF-8 CJK).
+        assert list(p_rows) == list(align.rows(phrase, p_sp[0][0], p_sp[0][1]))
+        assert list(c_rows) == list(align.rows(cand, c_sp[0][0], c_sp[0][1]))
+
+
+def test_native_vocab_masks_single_line_extraction_and_escaped_parens():
+    c_tok = Krea2Tokenizer()
+    backend = c_tok.qwen3vl_4b.tokenizer
+    use, ends, breaks = exp.build_vocab_masks(backend, 151936, torch.device("cpu"), tokenizer=c_tok)
+    assert bool(breaks[198].item()) and bool(breaks[715].item())
+    assert int(breaks.sum().item()) > 1000
+    assert not bool(use[151645].item()) and not bool(use[151643].item())
+    assert len(ends) >= 3
+
+    # Numbered prefix + second line must NOT leak "1. " or "Second" into candidate IDs.
+    ids_noisy = exp._raw_encode_ids(backend, "1. Baby fox\nSecond")
+    stop_set = set(ends.tolist())
+    break_set = set(breaks.nonzero()[:, 0].tolist())
+    parsed = exp._extract_single_line(
+        backend, ids_noisy, [-0.1] * len(ids_noisy), [-0.05] * len(ids_noisy), True, stop_set, break_set
+    )
+    assert parsed["text"] == "Baby fox"
+    assert backend.decode(parsed["ids"]) == "Baby fox"
+
+    # Escaped parens outside marker must roundtrip identically to ComfyUI SDTokenizer.
+    prefix, suffix = c_tok.llama_template.split("{}")
+    text = r"Show \(glass\) a vase."
+    ans = "amphora"
+    ans_ids = tuple(exp._raw_encode_ids(backend, ans))
+    m = exp.MarkerSpan(index=0, phrase="a vase", start=text.index("a vase"), end=text.index("a vase") + 6)
+    spliced_ids, expanded_text, _, _, _ = exp._splice_tokens_direct(
+        backend, prefix, suffix, text, [m], [(ans, ans_ids)]
+    )
+    tok_dict = {"qwen3vl_4b": [[(t, 1.0) for t in spliced_ids]]}
+    align = sem._Alignment(c_tok, tok_dict, expanded_text)
+    assert "(glass)" in align.user
+
+
+def test_disabled_and_unmarked_equivalence_and_ui_widget_order():
+    exp.clear_caches()
+    clip = _FakeClip()
+    text = "On grass sits a baby animal beside one yellow bucket."
+    c0, cf0, j0, t0 = nodes.encode_semantic(clip, text, targets="animal: a baby animal")
+    c1, cf1, j1, t1 = nodes.encode_semantic(
+        clip, text, targets="animal: a baby animal",
+        semantic_expand=False, semantic_seed=999,
+    )
+    assert torch.equal(c0[0][0], c1[0][0]) and cf0 is None and cf1 is None and j0 == j1 and t0 == t1
+    # Enabled but unmarked: bit-equal conditioning, original prompt kept in report.
+    c2, _, j2, t2 = nodes.encode_semantic(
+        clip, text, targets="animal: a baby animal", semantic_expand=True, semantic_seed=7,
+    )
+    assert torch.equal(c0[0][0], c2[0][0]) and t2 == text
+    assert json.loads(j2)["semantic_expansion"]["bypassed_reason"] == "no_markers"
+
+    # Existing optional inputs keep exact leading order (saved-workflow compatibility).
+    opt_keys = list(nodes.Krea2SemanticTextEncode.INPUT_TYPES()["optional"].keys())
+    assert opt_keys[:3] == ["counterfactual_groups", "inline_weights", "wildcard_provenance"]
+    assert opt_keys[-4:] == ["semantic_expand", "semantic_seed", "expand_pool_mode", "expand_reject_duplicates"]
+
+
+def test_repeated_phrase_marker_splices_exact_marked_occurrence():
+    exp.clear_caches()
+    hf = _hf()
+    clip = _FakeClip()
+    stub = _StubBackend(lambda ph, sl, ds, cfg: {
+        "text": "Cape Coat", "raw_text": "Cape Coat", "ids": hf("Cape Coat", add_special_tokens=False).input_ids, "seconds": 0.01
+    })
+    tokens, expanded, rep = exp.resolve_and_tokenize(
+        clip,
+        "A coat beside [[a coat]].",
+        exp.ExpandConfig(enabled=True, semantic_seed=0),
+        prefix_cache=exp.PrefixKVCache(),
+        pool_cache=exp.PoolCache(),
+        backend_factory=lambda c, t: stub,
+    )
+    assert expanded == "A coat beside a coat, Cape Coat."
+    assert rep.entries[0].phrase_span == (14, 20)
+    assert rep.token_spliced is True
+
+
+def test_inline_weights_and_wildcard_protection_with_candidate_syntax():
+    exp.clear_caches()
+    hf = _hf()
+    clip = _FakeClip()
+    text = "On grass sits ([[a baby animal]]:1.4) beside a bucket."
+    stub = _StubBackend(lambda ph, sl, ds, cfg: {
+        "text": "fox (kit:1.9)", "raw_text": "fox (kit:1.9)", "ids": hf("fox (kit:1.9)", add_special_tokens=False).input_ids, "seconds": 0.01
+    })
+    orig_resolve = exp.resolve_and_tokenize
+    try:
+        exp.resolve_and_tokenize = lambda c, t, cfg, **kw: orig_resolve(
+            c, t, cfg, prefix_cache=exp.PrefixKVCache(), pool_cache=exp.PoolCache(),
+            backend_factory=lambda cc, tt: stub, **kw,
+        )
+        cond, _, rep_json, clean = nodes.encode_semantic(
+            clip, text, inline_weights=True, semantic_expand=True, semantic_seed=0,
+        )
+    finally:
+        exp.resolve_and_tokenize = orig_resolve
+
+    assert clean == "On grass sits a baby animal, fox (kit:1.9), beside a bucket."
+    rep = json.loads(rep_json)
+    assert rep["original_prompt"] == text
+    # Candidate "(kit:1.9)" must remain literal text inside the single inline group (not parsed as nested syntax).
+    assert len(rep["groups"]) == 1
+    assert math.isclose(rep["groups"][0]["gain"], 1.4, rel_tol=1e-9)
+    assert sem.metadata_of(cond) is not None
+
+    # Wildcard returning [[literal]] stays protected and never triggers expansion.
+    w_text = "Show [[from_wild]] and [[a toy]]."
+    prov = json.dumps({
+        "format": "wildcard_provenance", "version": 1, "provider": "test",
+        "text_sha256": __import__("hashlib").sha256(w_text.encode("utf-8")).hexdigest(),
+        "text_length": len(w_text),
+        "expansions": [{"id": 0, "parent": None, "token": "__t__", "start": 5, "end": 18, "text": "[[from_wild]]"}],
+        "untraceable": [],
+    })
+    stub2 = _StubBackend(lambda ph, sl, ds, cfg: {
+        "text": "yo-yo", "raw_text": "yo-yo", "ids": hf("yo-yo", add_special_tokens=False).input_ids, "seconds": 0.01
+    })
+    try:
+        exp.resolve_and_tokenize = lambda c, t, cfg, **kw: orig_resolve(
+            c, t, cfg, prefix_cache=exp.PrefixKVCache(), pool_cache=exp.PoolCache(),
+            backend_factory=lambda cc, tt: stub2, **kw,
+        )
+        _, _, rj2, clean2 = nodes.encode_semantic(
+            clip, w_text, targets="w: __t__", wildcard_provenance=prov, semantic_expand=True, semantic_seed=0,
+        )
+    finally:
+        exp.resolve_and_tokenize = orig_resolve
+    assert clean2 == "Show [[from_wild]] and a toy, yo-yo."
+    assert json.loads(rj2)["groups"][0]["occurrences"][0]["phrase"] == "__t__ -> '[[from_wild]]'"
+
+
+def test_o1_64bit_seed_cache_lora_isolation_and_dup_unfinished_handling(tmp_path):
+    hf = _hf()
+    shared_te = _FakeTE()
+    clip_a = _FakeClip(patcher=_FakePatcher("u-a", {}), cond_stage_model=shared_te)
+    clip_b = _FakeClip(patcher=_FakePatcher("u-b", {"layers.0.q": [(0.7, torch.ones(2, 2), 1.0, None, None)]}), cond_stage_model=shared_te)
+    pc = exp.PrefixKVCache()
+    cc = exp.PoolCache(max_entries=2, disk_dir=tmp_path)
+
+    stub = _StubBackend(lambda ph, sl, ds, cfg: {
+        "text": f"kind_{ds % 100}_{sl}", "raw_text": f"kind_{ds % 100}_{sl}",
+        "ids": hf(f"kind_{ds % 100}_{sl}", add_special_tokens=False).input_ids, "seconds": 0.01,
+    })
+    huge = (1 << 62) + 7
+    exp.resolve_and_tokenize(clip_a, "A [[toy]].", exp.ExpandConfig(enabled=True, semantic_seed=huge, pool_mode="independent_blocks"), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub)
+    assert len(stub.gen_calls) == 8  # O(1) bounded cost even for 64-bit random seed
+    assert stub.prefix_calls == 1
+    # Warm pool hit does not invoke backend generation again (lazy backend creation when dtype probed).
+    calls_before = len(stub.gen_calls)
+    exp.resolve_and_tokenize(clip_a, "A [[toy]].", exp.ExpandConfig(enabled=True, semantic_seed=huge, pool_mode="independent_blocks"), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub)
+    assert len(stub.gen_calls) == calls_before
+    # Distinct LoRA clone MUST NOT reuse base prefix KV or base pool cache.
+    exp.resolve_and_tokenize(clip_b, "A [[toy]].", exp.ExpandConfig(enabled=True, semantic_seed=huge, pool_mode="independent_blocks"), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub)
+    assert stub.prefix_calls == 2
+    assert len(stub.gen_calls) == 16
+    # Weakref teardown evicts prefix KV cache cleanly.
+    del clip_a, clip_b, shared_te
+    gc.collect()
+    assert len(pc) == 0
+
+    # Duplicate rejection retries on a fresh draw_seed (no seeds=16 wraparound collision!).
+    seen_seeds = []
+    seq = iter(["Bulk carrier", "Bulk carrier", "Bulk carrier", "Tugboat"])
+    dup_stub = _StubBackend(lambda ph, sl, ds, cfg: (
+        seen_seeds.append(ds) or (
+            lambda s: {"text": s, "raw_text": s, "ids": hf(s, add_special_tokens=False).input_ids, "seconds": 0.01}
+        )(next(seq))
+    ))
+    clip_c = _FakeClip()
+    _, clean_d, rep_d = exp.resolve_and_tokenize(
+        clip_c, "A [[ship]].",
+        exp.ExpandConfig(enabled=True, semantic_seed=1, reject_duplicates=True, max_retries=2),
+        prefix_cache=exp.PrefixKVCache(), pool_cache=exp.PoolCache(),
+        backend_factory=lambda c, t: dup_stub,
+    )
+    assert "Tugboat" in clean_d
+    assert rep_d.entries[0].duplicate_rejected is True and rep_d.entries[0].attempts == 3
+    assert len(set(seen_seeds[1:])) == 3  # attempt 0, 1, 2 all used distinct draw seeds!
+
+    # Unfinished answer falls back cleanly and never poisons pool cache.
+    unf_stub = _StubBackend(lambda ph, sl, ds, cfg: {"text": exp.UNFINISHED, "raw_text": "", "ids": [], "seconds": 0.01})
+    pc_u, cc_u = exp.PrefixKVCache(), exp.PoolCache()
+    _, clean_u, rep_u = exp.resolve_and_tokenize(
+        clip_c, "A [[toy]].", exp.ExpandConfig(enabled=True, semantic_seed=0),
+        prefix_cache=pc_u, pool_cache=cc_u, backend_factory=lambda c, t: unf_stub,
+    )
+    assert clean_u == "A toy." and rep_u.entries[0].falls_back is True and len(cc_u) == 0
+
+
+def test_multimodal_scheduled_hooks_and_malformed_markers():
+    clip_mm = _FakeClip(tokenizer_options={"images": [torch.zeros(1, 3, 8, 8)]})
+    _, txt_mm, rep_mm = exp.resolve_and_tokenize(clip_mm, "A [[toy]].", exp.ExpandConfig(enabled=True))
+    assert rep_mm.bypassed_reason == "multimodal_inputs_active" and txt_mm == "A [[toy]]."
+
+    clip_hk = _FakeClip(patcher=_FakePatcher(forced_hooks=object()), use_clip_schedule=True)
+    _, txt_hk, rep_hk = exp.resolve_and_tokenize(clip_hk, "A [[toy]].", exp.ExpandConfig(enabled=True))
+    assert rep_hk.bypassed_reason == "scheduled_clip_hooks_active" and txt_hk == "A [[toy]]."
+
+    # Non-JSON-serializable tokenizer metadata never breaks cache key generation.
+    clip_obj = _FakeClip()
+    clip_obj.tokenizer_metadata = {"extra": object()}
+    ident = exp._model_identity(clip_obj, "p", "s", "bf16", "fp8")
+    assert isinstance(exp.pool_cache_key(cfg=exp.ExpandConfig(), block_id=0, draw_seed=1, prompt_text="x", marker_span=(0, 1), phrase="x", identity=ident), str)
+
+    # Malformed marker warning & passthrough
+    m = exp.parse_markers("Keep [[]] and [[a [[b]]]] and [[open")
+    assert len(m.warnings) >= 2 and m.markers == ()
