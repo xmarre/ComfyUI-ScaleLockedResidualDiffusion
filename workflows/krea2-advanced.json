@@ -422,6 +422,12 @@
         "none",
         "",
         "",
+        false,
+        false,
+        0,
+        "fixed",
+        "fixed_8",
+        false,
         false
       ],
       "title": "Positive prompt and semantic groups"

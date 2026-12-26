@@ -69,6 +69,9 @@ on:
       - "workflows/krea2-semantic-guidance.api.json"
       - "docs/krea2-semantic-guidance.md"
       - "docs/krea2-prompt-weighting.md"
+      - "krea2_semantic_expand.py"
+      - "tests/test_krea2_semantic_expand.py"
+      - "docs/krea2-semantic-expansion.md"
       - "workflows/krea2-prompt-weighting.api.json"
       - "workflows/krea2-wildcard-targets.api.json"
       - "js/**"
@@ -142,6 +145,9 @@ on:
       - "workflows/krea2-semantic-guidance.api.json"
       - "docs/krea2-semantic-guidance.md"
       - "docs/krea2-prompt-weighting.md"
+      - "krea2_semantic_expand.py"
+      - "tests/test_krea2_semantic_expand.py"
+      - "docs/krea2-semantic-expansion.md"
       - "workflows/krea2-prompt-weighting.api.json"
       - "workflows/krea2-wildcard-targets.api.json"
       - "js/**"
@@ -243,6 +249,12 @@ jobs:
         run: python tests/smoke_krea2_native.py --comfy-root _comfy --spectrum-root _spectrum --kj-root _kj
       - name: Exercise Krea 2 NAG against the native transformer and sampler
         run: python tests/smoke_krea2_nag.py --comfy-root _comfy --spectrum-root _spectrum_nag
+      - name: Marked-phrase semantic expansion (real ComfyUI tokenizer and decoder layers, CPU)
+        env:
+          COMFY_ROOT: ${{ github.workspace }}/_comfy
+        run: |
+          python -m pip install pytest
+          python -m pytest -q --rootdir=tests --confcutdir=tests tests/test_krea2_semantic_expand.py
       - name: Exercise Krea 2 ASAG against the native transformer, samplers and Spectrum
         run: python tests/smoke_krea2_asag.py --comfy-root _comfy --spectrum-root _spectrum_nag
       - name: Exercise ASAG resolution compensation, stage overrides and resolution diagnostics

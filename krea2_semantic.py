@@ -1024,12 +1024,23 @@ def _source_offsets(template, processed, provenance, record):
     return offsets
 
 
-def _authored_spans(user, group, case_sensitive, whole_word, wildcards, mapping):
+def tokenized_map(text: str):
+    """``map(position)``: tokenized-text position of a boundary of ``text`` (None inside an escape sequence)."""
+    escaped, esc_map = _escape_boundaries(text)
+
+    def position(k):
+        at = None if k is None else esc_map[k]
+        return None if at is None else _nfc_boundaries(escaped, (at,))[at]
+    return position
+
+
+def _authored_spans(user, group, case_sensitive, whole_word, wildcards, mapping, generated=()):
     spans = []
     for phrase, mode, span in group.selectors:
         if span is None:
             spans.extend(_phrase_spans(user, TargetGroup(group.name, (phrase,)), case_sensitive=case_sensitive,
-                                       whole_word=whole_word, occurrences=mode, wildcards=wildcards, mapping=mapping))
+                                       whole_word=whole_word, occurrences=mode, wildcards=wildcards, mapping=mapping,
+                                       generated=generated))
             continue
         a, b = map(mapping, span)
         if a is None or b is None or not user[a:b].strip():
@@ -1049,14 +1060,15 @@ def _authored_spans(user, group, case_sensitive, whole_word, wildcards, mapping)
 
 
 def _phrase_spans(user: str, group, *, case_sensitive: bool, whole_word: bool, occurrences: str,
-                  wildcards=None, mapping=None) -> list:
+                  wildcards=None, mapping=None, generated=()) -> list:
     """(label, start, end, expansion or None) of every selected occurrence of an explicit target group.
 
     A phrase that is one wildcard reference selects that wildcard's recorded expansions (``wildcards``,
-    ``mapping``: the verified record and its position map); other phrases are matched as text.
+    ``mapping``: the verified record and its position map); other phrases are matched as text. Matches that touch a ``generated`` span
+    (text that semantic expansion inserted, not the author's) do not count.
     """
     if group.selectors:
-        return _authored_spans(user, group, case_sensitive, whole_word, wildcards, mapping)
+        return _authored_spans(user, group, case_sensitive, whole_word, wildcards, mapping, generated)
     flags = 0 if case_sensitive else re.IGNORECASE
     spans = []
     for phrase in group.phrases:
@@ -1076,7 +1088,8 @@ def _phrase_spans(user: str, group, *, case_sensitive: bool, whole_word: bool, o
                 pattern = r"(?<!\w)" + pattern
             if re.match(r"\w", target[-1]):
                 pattern = pattern + r"(?!\w)"
-        matches = list(re.finditer(pattern, user, flags))
+        matches = [m for m in re.finditer(pattern, user, flags)
+                   if not any(m.start() < b and m.end() > a for a, b in generated)]
         if not matches:
             raise SemanticUnsupported(f"target {phrase!r} (group {group.name!r}) does not occur in the prompt"
                                       + ("" if case_sensitive else " (case-insensitive)")
@@ -1089,7 +1102,7 @@ def _phrase_spans(user: str, group, *, case_sensitive: bool, whole_word: bool, o
 
 def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool = True,
             whole_word: bool = True, occurrences: str = "all", inline: Optional["InlinePrompt"] = None,
-            wildcards: Optional[WildcardProvenance] = None, mapping=None) -> SemanticMetadata:
+            wildcards: Optional[WildcardProvenance] = None, mapping=None, generated=()) -> SemanticMetadata:
     """Resolve target groups of ``text`` to conditioning rows of ``tokens``.
 
     ``tokens`` is the output of ``clip.tokenize(text)``, the token sequence
@@ -1133,7 +1146,8 @@ def resolve(tokenizer, tokens: dict, text: str, groups, *, case_sensitive: bool 
     # (name, phrases, [(label, start, end, expansion or None)], gain or None, source, request)
     plans = [(g.name, g.phrases, _phrase_spans(align.user, g, case_sensitive=case_sensitive,
                                                 whole_word=whole_word, occurrences=occurrences,
-                                                wildcards=wildcards, mapping=mapping), None, "explicit", None)
+                                                wildcards=wildcards, mapping=mapping, generated=generated),
+              None, "explicit", None)
              for g in groups]
     names = {g.name for g in groups}
     requests = {} if inline is None else inline.requests()

@@ -15,6 +15,7 @@ import logging
 
 from . import krea2_asag, krea2_nag
 from . import krea2_semantic as semantic
+from . import krea2_semantic_expand as _semantic_expand
 from . import krea2_guidance_ops as ops
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,7 @@ class Krea2SemanticTextEncode:
     """CLIPTextEncode for Krea 2 with tokenizer-aligned semantic targets."""
 
     CATEGORY = "conditioning/scale_locked"
+    HAS_INTERMEDIATE_OUTPUT = True  # ComfyUI resends the displayed names when the node result is cached
     RETURN_TYPES = ("CONDITIONING", "CONDITIONING", "STRING")
     RETURN_NAMES = ("conditioning", "counterfactual", "targets_json")
     FUNCTION = "encode"
@@ -168,23 +170,62 @@ class Krea2SemanticTextEncode:
                            "parentheses must then be written \\( and \\). Off: the text is encoded as written."}),
             "wildcard_provenance": (WILDCARD_PROVENANCE_TYPE, {"forceInput": True, "tooltip": _PROVENANCE_TOOLTIP}),
             "semantic_selection": ("SEMANTIC_SELECTION_V1", {"forceInput": True}),
+            "semantic_expand": ("BOOLEAN", {"default": False,
+                "tooltip": "Opt-in marked-phrase semantic expansion for Krea 2 Turbo. Wrap expandable phrases in "
+                           "[[phrase]] (escape literal brackets as \\[[ and \\]]). Off: identical to existing "
+                           "Krea 2 Semantic Text Encode with zero extra computation."}),
+            "semantic_seed": ("INT", {"default": 0, "min": 0, "max": _semantic_expand.MAX_WIDGET_SEED,
+                "control_after_generate": "fixed",
+                "tooltip": "Seed of the choice for [[phrase]] markers, independent of the diffusion seed. A changed "
+                           "seed encodes and samples again, also when semantic_expand is off, so the control "
+                           "starts as fixed; increment takes the entries of the pool in turn."}),
+            "expand_pool_mode": (list(_semantic_expand.POOL_MODES), {"default": "fixed_8", "advanced": True,
+                "tooltip": "fixed_8: seed mod 8 selects from one pool of eight; two markers reach all 64 pairs with "
+                           "seeds 0 to 63. anchored: seeds 0 to 7 as fixed_8, every other seed draws one new "
+                           "answer behind the first pool; for random seeds. independent_blocks: every eight "
+                           "seeds form a new pool, up to eight answers for a random seed."}),
+            "expand_reject_duplicates": ("BOOLEAN", {"default": False, "advanced": True,
+                "tooltip": "Retry up to twice when an answer repeats an earlier one of its pool or is unusable. "
+                           "If no retry helps, a repeated name is kept and an unusable answer leaves the phrase "
+                           "unexpanded, both with a warning. Off: the tested reference behavior."}),
+            "expand_member_check": ("BOOLEAN", {"default": False, "advanced": True,
+                "tooltip": "Ask the encoder yes/no whether each candidate belongs to the phrase and retry up to "
+                           "three times when P(yes) < P(no), keeping the highest-scoring usable answer if none passes. "
+                           "Adds ~48 ms per checked candidate (+~194 ms average cold across 22 pools; ~0.6-0.9 ms warm cache) and warns when exhausted. Off: the tested reference behavior."}),
         }, "hidden": _GRAPH_HIDDEN}
 
     def encode(self, clip, text, targets, case_sensitive, whole_word, occurrences, counterfactual, replacement,
                counterfactual_groups="", inline_weights=False, wildcard_provenance=None, prompt=None,
-               unique_id=None, semantic_selection=None):
+               unique_id=None, semantic_selection=None, semantic_expand=False, semantic_seed=0,
+               expand_pool_mode="fixed_8", expand_reject_duplicates=False, expand_member_check=False):
         if semantic_selection is not None:
             selection = _control(semantic_selection, "selection")
             options = _validated_options(self, selection["options"], {
-                "text", "targets", "clip", "wildcard_provenance", "semantic_selection"}, _SELECTION_V1_DEFAULTS)
+                "text", "targets", "clip", "wildcard_provenance", "semantic_selection",
+                "semantic_expand", "semantic_seed", "expand_pool_mode", "expand_reject_duplicates",
+                "expand_member_check"},
+                _SELECTION_V1_DEFAULTS)
             result = encode_semantic(clip, text, selection=selection, wildcard_provenance=wildcard_provenance,
-                                     graph=(prompt, unique_id), **options)
-            return {"result": result[:3], "ui": {"semantic_report": [result[2]]}}
-        return encode_semantic(clip, text, targets, case_sensitive=case_sensitive, whole_word=whole_word,
-                               occurrences=occurrences, counterfactual=counterfactual, replacement=replacement,
-                               counterfactual_groups=counterfactual_groups, inline_weights=inline_weights,
-                               wildcard_provenance=wildcard_provenance, label="Krea 2 Semantic Text Encode",
-                               graph=(prompt, unique_id))[:3]
+                                     graph=(prompt, unique_id), semantic_expand=semantic_expand,
+                                     semantic_seed=semantic_seed, expand_pool_mode=expand_pool_mode,
+                                     expand_reject_duplicates=expand_reject_duplicates,
+                                     expand_member_check=expand_member_check, **options)
+            return {"result": result[:3], "ui": {"semantic_report": [result[2]], **self._shown(result[2], semantic_expand)}}
+        result = encode_semantic(clip, text, targets, case_sensitive=case_sensitive, whole_word=whole_word,
+                                 occurrences=occurrences, counterfactual=counterfactual, replacement=replacement,
+                                 counterfactual_groups=counterfactual_groups, inline_weights=inline_weights,
+                                 wildcard_provenance=wildcard_provenance, label="Krea 2 Semantic Text Encode",
+                                 graph=(prompt, unique_id), semantic_expand=semantic_expand,
+                                 semantic_seed=semantic_seed, expand_pool_mode=expand_pool_mode,
+                                 expand_reject_duplicates=expand_reject_duplicates,
+                                 expand_member_check=expand_member_check)
+        shown = self._shown(result[2], semantic_expand)
+        return {"result": result[:3], "ui": shown} if shown else result[:3]
+
+    @staticmethod
+    def _shown(report, semantic_expand):
+        """The expansion lines that the node displays."""
+        return {"semantic_expansion": json.loads(report)["semantic_expansion"]["summary"]} if semantic_expand else {}
 
 
 # The executed workflow graph and this node's id: the producer binding of a wildcard expansion record.
@@ -309,7 +350,9 @@ def routed_wildcard_provenance(record, text, graph, label):
 def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=True, occurrences="all",
                     counterfactual="none", replacement="", counterfactual_groups="", inline_weights=False,
                     label="Krea 2 Semantic Text Encode", neutral_metadata=False, wildcard_provenance=None,
-                    graph=None, selection=None):
+                    graph=None, selection=None, semantic_expand_cfg=None, semantic_expand=False,
+                    semantic_seed=0, expand_pool_mode="fixed_8", expand_reject_duplicates=False,
+                    expand_member_check=False):
     """``(conditioning, counterfactual or None, targets_json, clean prompt)`` of one prompt.
 
     The single implementation behind both encode nodes. With ``inline_weights`` the inline annotations
@@ -326,9 +369,22 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
     """
     if clip is None:
         raise RuntimeError(f"{label}: the CLIP input is invalid (no text encoder loaded)")
+    original_prompt = text
     inline = None
     annotated = ""
     wildcards = mapping = None
+    expand_report = None
+    inline_text = False  # ``text`` is the clean prompt of a parsed inline grammar
+    generated = ()  # tokenized-text spans of the inserted names
+    expand_cfg = semantic_expand_cfg
+    if expand_cfg is None and semantic_expand:
+        expand_cfg = _semantic_expand.ExpandConfig(
+            enabled=True,
+            semantic_seed=semantic_seed,
+            pool_mode=expand_pool_mode,
+            reject_duplicates=expand_reject_duplicates,
+            member_check=expand_member_check,
+        )
     try:
         groups = semantic.parse_targets(targets)
         if wildcard_provenance is not None:
@@ -343,12 +399,54 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
             inline, mapping = semantic.wildcard_mapping(text, wildcards, inline_weights,
                                                         reserved=[g.name for g in groups], extra_bounds=bounds)
         if inline is not None:
-            text, annotated = inline.clean, inline.annotated
+            text, annotated, inline_text = inline.clean, inline.annotated, True
             if not inline.annotations:
                 inline = None
     except semantic.SemanticUnsupported as exc:
         raise ValueError(f"{label}: {exc}") from None
-    tokens = clip.tokenize(text)
+    if expand_cfg is not None and expand_cfg.enabled:
+        # Before this point ``mapping`` leads to tokenized text. Without inline weights ``text`` is still the
+        # received prompt, so its own positions are used and converted once, after the insertion.
+        source_map = mapping if inline_text else (lambda k: k)
+        protected_wild = () if wildcards is None else tuple(
+            (a, b) for a, b in ((source_map(e.start), source_map(e.end)) for e in wildcards.expansions)
+            if a is not None and b is not None)
+        try:
+            tokens, text, expand_report = _semantic_expand.resolve_and_tokenize(
+                clip, text, expand_cfg, protected_spans=protected_wild,
+            )
+        except ValueError as exc:
+            raise ValueError(f"{label}: {exc}") from None
+        if expand_report.boundary_map:
+            bmap, ins = expand_report.boundary_map, expand_report.insertions
+
+            def moved(start, end, expand):
+                return _semantic_expand.remap_spans([(bmap[start], bmap[end])], ins, expand_containing=expand)[0]
+
+            if inline is not None:
+                annotations = []
+                for a in inline.annotations:
+                    start, end = moved(a.start, a.end, True)
+                    annotations.append(replace(a, start=start, end=end, phrase=text[start:end]))
+                inline = replace(inline, clean=text, annotations=tuple(annotations), boundaries=tuple(
+                    None if b is None else moved(b, b, False)[0] for b in inline.boundaries))
+            try:
+                to_tokenized = semantic.tokenized_map(text)
+                if mapping is not None:
+                    def mapping(k, _source=source_map):
+                        at = _source(k)
+                        return None if at is None else to_tokenized(moved(at, at, False)[0])
+                generated = tuple(tuple(map(to_tokenized, e.candidate_span))
+                                  for e in expand_report.entries if not e.falls_back)
+            except semantic.SemanticUnsupported as exc:
+                raise ValueError(f"{label}: {exc}") from None
+        for w in expand_report.warnings:
+            logger.warning("%s: %s", label, w)
+    else:
+        if not neutral_metadata and _semantic_expand.has_markers(text):
+            logger.warning("%s: the prompt contains [[...]] but semantic_expand is off; the brackets are encoded "
+                           "as text. Remove them for a comparison without expansion", label)
+        tokens = clip.tokenize(text)
     conditioning = clip.encode_from_tokens_scheduled(tokens)
     if not groups and inline is None:
         if counterfactual != "none":
@@ -360,11 +458,15 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
             except semantic.SemanticUnsupported as exc:
                 raise ValueError(f"{label}: {exc}") from None
             logger.info("%s: the prompt has no weighted phrase; weighting is neutral", label)
-        return (conditioning, None, json.dumps({"targets": [], "prompt": text}), text)
+        plain_report = {"targets": [], "prompt": text}
+        if expand_report is not None:
+            plain_report["original_prompt"] = original_prompt
+            plain_report["semantic_expansion"] = expand_report.to_dict()
+        return (conditioning, None, json.dumps(plain_report, indent=1 if expand_report is not None else None), text)
     try:
         metadata = semantic.resolve(clip.tokenizer, tokens, text, groups, case_sensitive=case_sensitive,
                                     whole_word=whole_word, occurrences=occurrences, inline=inline,
-                                    wildcards=wildcards, mapping=mapping)
+                                    wildcards=wildcards, mapping=mapping, generated=generated)
         if selection is not None:
             metadata = replace(metadata, selection_key=_selection_key(selection))
         conditioning, metadata = semantic.attach(conditioning, metadata)
@@ -373,6 +475,9 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
     report = metadata.describe()
     if selection is not None:
         report["aligned_prompt"] = semantic._nfc(semantic._escape_roundtrip(text))
+    if expand_report is not None:
+        report["original_prompt"] = original_prompt
+        report["semantic_expansion"] = expand_report.to_dict()
     other = None
     if counterfactual != "none":
         try:
@@ -383,7 +488,9 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
                                                          groups=names or None)
         except semantic.SemanticUnsupported as exc:
             raise ValueError(f"{label}: {exc}") from None
-        other_tokens = clip.tokenize(edited)
+        # The counterfactual keeps the inserted token ids, so that only the edit separates the two prompts.
+        other_tokens = (clip.tokenize(edited) if expand_report is None else
+                        _semantic_expand.tokenize_edited(clip, edited, edits, expand_report))
         other = clip.encode_from_tokens_scheduled(other_tokens)
         other_ids = [int(t[0]) for t in other_tokens[semantic.TOKENIZER_KEY][0]]
         provenance = {"source_prompt_sha256": metadata.prompt_sha256, "policy": counterfactual,
