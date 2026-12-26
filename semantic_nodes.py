@@ -133,6 +133,7 @@ class Krea2SemanticTextEncode:
     """CLIPTextEncode for Krea 2 with tokenizer-aligned semantic targets."""
 
     CATEGORY = "conditioning/scale_locked"
+    HAS_INTERMEDIATE_OUTPUT = True  # ComfyUI resends the displayed names when the node result is cached
     RETURN_TYPES = ("CONDITIONING", "CONDITIONING", "STRING")
     RETURN_NAMES = ("conditioning", "counterfactual", "targets_json")
     FUNCTION = "encode"
@@ -216,7 +217,7 @@ class Krea2SemanticTextEncode:
 
     @staticmethod
     def _shown(report, semantic_expand):
-        """The expansion lines that the node displays; ComfyUI resends them when the node is cached."""
+        """The expansion lines that the node displays."""
         return {"semantic_expansion": json.loads(report)["semantic_expansion"]["summary"]} if semantic_expand else {}
 
 

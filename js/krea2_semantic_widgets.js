@@ -115,6 +115,15 @@ app.registerExtension({
                 showExpansion(this, output?.semantic_expansion);
                 return result;
             };
+            const enabled = widget(node, "semantic_expand");
+            if (enabled) {
+                const toggled = enabled.callback;
+                enabled.callback = function (value, ...args) {
+                    const result = toggled?.call(this, value, ...args);
+                    if (!value) showExpansion(node, null);
+                    return result;
+                };
+            }
         }
         const configure = node.onConfigure;
         node.onConfigure = function (...args) {
