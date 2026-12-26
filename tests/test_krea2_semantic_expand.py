@@ -381,3 +381,118 @@ def test_multimodal_scheduled_hooks_and_malformed_markers():
     # Malformed marker warning & passthrough
     m = exp.parse_markers("Keep [[]] and [[a [[b]]]] and [[open")
     assert len(m.warnings) >= 2 and m.markers == ()
+
+
+def test_real_llama_kv_tail_equivalence_and_immutability():
+    """Verify build_prefix + forward_tail_with_kv matches uncached Llama2_ on CPU under inference_mode."""
+    from comfy.text_encoders.llama import Llama2_, Qwen3_4BConfig
+    import comfy.ops
+
+    cfg = Qwen3_4BConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+    )
+    cfg.head_dim = 8
+    torch.manual_seed(0)
+    llama = Llama2_(cfg, device=torch.device("cpu"), dtype=torch.float32, ops=comfy.ops.disable_weight_init)
+    llama.eval()
+    for p in llama.parameters():
+        p.requires_grad_(False)
+    torch.nn.init.normal_(llama.embed_tokens.weight, std=0.02)
+    for layer in llama.layers:
+        for name, param in layer.named_parameters():
+            if "norm" in name:
+                torch.nn.init.ones_(param)
+            else:
+                torch.nn.init.normal_(param, std=0.05)
+
+    # Lightweight mock backend exposing the real Llama2_ instance.
+    backend = object.__new__(exp.ComfyQwen3VLBackend)
+    backend.llama = llama
+    backend.te = llama
+    backend.device = torch.device("cpu")
+    backend.dtype = torch.float32
+
+    head_ids = [1, 5, 9, 12, 17]
+    tail_a = [21, 3, 7, 11]
+    tail_b = [4, 8, 15]
+    prefix_kv = backend.build_prefix(head_ids)
+    snap = [(k.clone(), v.clone(), idx) for k, v, idx in prefix_kv]
+
+    with torch.inference_mode():
+        full_a, _ = llama(torch.tensor([head_ids + tail_a]), attention_mask=None, final_layer_norm_intermediate=True)
+        h_a, _, kv_a = backend.forward_tail_with_kv(torch.tensor([tail_a]), prefix_kv)
+        full_b, _ = llama(torch.tensor([head_ids + tail_b]), attention_mask=None, final_layer_norm_intermediate=True)
+        h_b, _, _ = backend.forward_tail_with_kv(torch.tensor([tail_b]), prefix_kv)
+        # Single-token decode step behind multi-token tail KV.
+        full_next, _ = llama(torch.tensor([head_ids + tail_a + [19]]), attention_mask=None, final_layer_norm_intermediate=True)
+        h_next, _, _ = backend.forward_tail_with_kv(torch.tensor([[19]]), kv_a)
+        # Empty-prefix fallback matches uncached forward directly.
+        h_empty, _, _ = backend.forward_tail_with_kv(torch.tensor([tail_a]), ())
+        full_empty, _ = llama(torch.tensor([tail_a]), attention_mask=None, final_layer_norm_intermediate=True)
+
+    assert not h_a.requires_grad
+    assert torch.allclose(h_a, full_a[:, len(head_ids) :], atol=1e-5, rtol=1e-4)
+    assert torch.allclose(h_b, full_b[:, len(head_ids) :], atol=1e-5, rtol=1e-4)
+    assert torch.allclose(h_next, full_next[:, -1:], atol=1e-5, rtol=1e-4)
+    assert torch.allclose(h_empty, full_empty, atol=1e-5, rtol=1e-4)
+    # Cached prefix KV tensors must remain bit-unchanged after sequential tail calls.
+    for (k0, v0, i0), (k1, v1, i1) in zip(snap, prefix_kv):
+        assert i0 == i1 and torch.equal(k0, k1) and torch.equal(v0, v1)
+
+
+def test_disk_pool_cache_roundtrip_corruption_concurrency_and_64bit_boundaries(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    c1 = exp.PoolCache(max_entries=4, disk_dir=tmp_path)
+    entries = [{"position": 0, "answer": "Fiddleleaf Fig", "raw_answer": "Fiddleleaf Fig", "ids": [1, 2, 3], "unfinished": False}]
+    c1.put("abc123", entries, cacheable=True)
+    # Fresh instance reloads exact entries from disk.
+    c2 = exp.PoolCache(max_entries=4, disk_dir=tmp_path)
+    assert c2.get("abc123") == entries
+    # Concurrent reads/writes never raise or corrupt stored payloads.
+    def worker(i):
+        k = f"k_{i % 3}"
+        c2.put(k, [{"position": 0, "answer": f"v{i}", "ids": [i], "unfinished": False}], cacheable=True)
+        return c2.get(k)
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        assert all(res is not None for res in ex.map(worker, range(24)))
+    # Corrupt JSON file degrades gracefully to cache miss.
+    (tmp_path / "abc123.json").write_text("{corrupt", "utf-8")
+    c3 = exp.PoolCache(max_entries=4, disk_dir=tmp_path)
+    assert c3.get("abc123") is None
+
+    # Extreme 64-bit & negative seeds map in O(1) without RNG overflow.
+    seeds = [0, 7, 8, (1 << 63) - 1, 0xFFFFFFFFFFFFFFFF, -1]
+    seen_blocks = set()
+    for s in seeds:
+        bid, slot = exp.block_address(s, "independent_blocks", 8)
+        assert 0 <= slot < 8
+        ds = exp.block_draw_seed(exp.DEFAULT_DRAW_SEED, bid)
+        t = exp.gumbel_table(ds, 2, 16)
+        assert t.shape == (2, 16) and torch.isfinite(t).all()
+        seen_blocks.add(bid)
+    assert len(seen_blocks) == 4  # {0, 1, ((1<<63)-1)//8, 0xffffffffffffffff//8}; -1 masks to 0xffffffffffffffff
+
+    # Weakref teardown evicts vocab mask cache entries when tokenizer wrapper is collected.
+    exp.clear_caches()
+    class _DummyTok:
+        def __len__(self):
+            return 8
+        def convert_ids_to_tokens(self, ids):
+            return ["a"] * len(ids)
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [1]}
+    dt = _DummyTok()
+    exp.build_vocab_masks(dt, 16, torch.device("cpu"))
+    assert len(exp._VOCAB_MASK_CACHE) == 1
+    del dt
+    gc.collect()
+    assert len(exp._VOCAB_MASK_CACHE) == 0

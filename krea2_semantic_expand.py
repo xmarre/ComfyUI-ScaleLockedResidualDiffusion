@@ -619,6 +619,7 @@ def clear_caches() -> None:
         _DEFAULT_GUMBEL_CACHE.clear()
     with _VOCAB_LOCK:
         _VOCAB_MASK_CACHE.clear()
+        _VOCAB_FINALIZERS.clear()
 
 
 def _cached_gumbel(draw_seed: int, seeds: int, vocab_size: int) -> torch.Tensor:
@@ -684,7 +685,15 @@ def _bytes_to_unicode() -> dict[int, str]:
 
 _BYTE_DECODER = {c: b for b, c in _bytes_to_unicode().items()}
 _VOCAB_MASK_CACHE: OrderedDict[tuple[int, int, int, int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor, set[int], set[int]]] = OrderedDict()
+_VOCAB_FINALIZERS: dict[int, weakref.finalize] = {}
 _VOCAB_LOCK = threading.RLock()
+
+
+def _evict_vocab_masks(tok_id: int) -> None:
+    with _VOCAB_LOCK:
+        for k in [k for k in _VOCAB_MASK_CACHE if k[0] == tok_id]:
+            _VOCAB_MASK_CACHE.pop(k, None)
+        _VOCAB_FINALIZERS.pop(tok_id, None)
 
 
 def _token_bytes_native(tokenizer, hf_tok, ids: Sequence[int]) -> list[bytes]:
@@ -793,6 +802,12 @@ def _cached_vocab_masks(
         while len(_VOCAB_MASK_CACHE) >= 4:
             _VOCAB_MASK_CACHE.popitem(last=False)
         _VOCAB_MASK_CACHE[cache_key] = entry
+        tok_id = id(hf_tok)
+        if tok_id not in _VOCAB_FINALIZERS:
+            try:
+                _VOCAB_FINALIZERS[tok_id] = weakref.finalize(hf_tok, _evict_vocab_masks, tok_id)
+            except TypeError:
+                pass
     return entry
 
 
@@ -976,7 +991,7 @@ class ComfyQwen3VLBackend:
     def execution_dtype(self) -> str:
         return str(self.dtype)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def build_prefix(self, head_ids: Sequence[int]) -> tuple[tuple[torch.Tensor, torch.Tensor, int], ...]:
         x = torch.tensor([list(head_ids)], device=self.device, dtype=torch.long)
         kv = _empty_tuple_kv(self.llama, self.device, self.dtype)
@@ -984,7 +999,7 @@ class ComfyQwen3VLBackend:
             _, _, next_kv = self.llama(x, attention_mask=None, past_key_values=kv, final_layer_norm_intermediate=True)
         return tuple((k.detach(), v.detach(), int(idx)) for k, v, idx in next_kv)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def forward_tail_with_kv(
         self,
         token_ids: torch.Tensor,
@@ -999,7 +1014,8 @@ class ComfyQwen3VLBackend:
         seq_len = int(token_ids.shape[1])
         past_len = int(prefix_kv[0][2]) if prefix_kv else 0
         if seq_len <= 1 or past_len == 0:
-            return self.llama(token_ids, attention_mask=None, past_key_values=list(prefix_kv), final_layer_norm_intermediate=True)
+            kv_arg = list(prefix_kv) if prefix_kv else _empty_tuple_kv(self.llama, token_ids.device, self.dtype)
+            return self.llama(token_ids, attention_mask=None, past_key_values=kv_arg, final_layer_norm_intermediate=True)
         x = self.llama.embed_tokens(token_ids, out_dtype=self.dtype)
         position_ids = torch.arange(past_len, past_len + seq_len, device=x.device).unsqueeze(0)
         freqs_cis = self.llama.compute_freqs_cis(position_ids, x.device)
@@ -1022,7 +1038,7 @@ class ComfyQwen3VLBackend:
             x = self.llama.norm(x)
         return x, None, next_kv
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def generate(
         self,
         prefix_kv: Sequence[tuple[torch.Tensor, torch.Tensor, int]],

@@ -31,6 +31,8 @@ def test_ui_api_parity():
             widget_values = list(node["widgets_values"])
             if node["type"] == "Krea2TurboFlowAlignedRegenerate":
                 assert widget_values.pop(1) == "fixed"
+            if node["type"] == "Krea2SemanticTextEncode":
+                assert widget_values.pop(11) == "fixed"
             assert widget_values == [values[k] for k in schema["widgets"]]
             assert [(s["name"], s["type"]) for s in node["inputs"]] == [tuple(s) for s in schema["sockets"]]
             assert [(s["name"], s["type"]) for s in node["outputs"]] == [tuple(s) for s in schema["outputs"]]
