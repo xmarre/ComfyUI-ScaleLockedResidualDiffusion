@@ -187,7 +187,8 @@
       "semantic_expand",
       "semantic_seed",
       "expand_pool_mode",
-      "expand_reject_duplicates"
+      "expand_reject_duplicates",
+      "expand_member_check"
     ],
     "outputs": [
       [

@@ -303,7 +303,7 @@ def test_disabled_and_unmarked_equivalence_and_ui_widget_order():
     # Existing optional inputs keep exact leading order (saved-workflow compatibility).
     opt_keys = list(nodes.Krea2SemanticTextEncode.INPUT_TYPES()["optional"].keys())
     assert opt_keys[:3] == ["counterfactual_groups", "inline_weights", "wildcard_provenance"]
-    assert opt_keys[-4:] == ["semantic_expand", "semantic_seed", "expand_pool_mode", "expand_reject_duplicates"]
+    assert opt_keys[-5:] == ["semantic_expand", "semantic_seed", "expand_pool_mode", "expand_reject_duplicates", "expand_member_check"]
 
 
 def test_repeated_phrase_marker_splices_exact_marked_occurrence():
@@ -1169,3 +1169,79 @@ def test_repeated_marker_beyond_first_block_and_cache_matrix(tmp_path):
     _, cd2, rd2 = _resolve("[[a ship]] near [[a ship]].", stub_d2, clip=clip_disk, pool=disk_cc2, prefix=exp.PrefixKVCache(),
                            semantic_seed=11, pool_mode="anchored", reject_duplicates=False)
     assert cd2 == cd1 and rd2.cache_hits == 2 and len(stub_d2.gen_calls) == 0 and cold_calls > 0
+
+
+def test_member_check_retries_cache_isolation_and_full_string_tokenization(monkeypatch):
+    exp.clear_caches()
+    hf = _hf()
+    clip = _FakeClip()
+    seq = iter(["BadName", "WorseName", "GoodName", "OtherName"])
+    scored_calls = []
+    score_map = {"BadName": -5.0, "WorseName": -9.0, "GoodName": 12.5, "OtherName": -2.0}
+
+    class _MemberStub(_StubBackend):
+        def member_score(self, phrase, answer):
+            scored_calls.append((phrase, answer))
+            return score_map[answer], 0.01
+
+    stub = _MemberStub(lambda ph, sl, ds, cfg: {
+        "text": (t := next(seq)), "raw_text": t,
+        "ids": hf(t, add_special_tokens=False).input_ids, "seconds": 0.01,
+    })
+    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", lambda *a, **kw: stub)
+
+    # 1) Default member_check=False makes zero member_score calls and omits member_check from cache key.
+    id_obj = exp._model_identity(clip, "cpu", "torch.float32")
+    k_off = exp.pool_cache_key(cfg=exp.ExpandConfig(enabled=True, member_check=False), block_id=0, draw_seed=1,
+                               prompt_text="p", phrase="a tool", identity=id_obj)
+    k_on = exp.pool_cache_key(cfg=exp.ExpandConfig(enabled=True, member_check=True), block_id=0, draw_seed=1,
+                              prompt_text="p", phrase="a tool", identity=id_obj)
+    assert k_off != k_on
+
+    _, _, rep_mc = exp.resolve_and_tokenize(
+        clip, "On the bench lies [[a tool]].",
+        exp.ExpandConfig(enabled=True, semantic_seed=0, member_check=True),
+    )
+    e = rep_mc.entries[0]
+    assert e.answer == "GoodName" and e.attempts == 3 and e.member_rejected == 2
+    assert e.member_check_score == 12.5 and not e.retries_exhausted
+    assert scored_calls == [("a tool", "BadName"), ("a tool", "WorseName"), ("a tool", "GoodName")]
+
+    # 2) Exhausted retries keep highest-scoring usable answer (never <unfinished>) and cache separately from off.
+    exp.clear_caches()
+    seq2 = iter(["Low1", "BestLow", "<unfinished>", "Low2"])
+    score_map.update({"Low1": -8.0, "BestLow": -1.5, "Low2": -4.0})
+    scored_calls.clear()
+    _, _, rep_ex = exp.resolve_and_tokenize(
+        clip, "On the bench lies [[a tool]].",
+        exp.ExpandConfig(enabled=True, semantic_seed=0, member_check=True),
+    )
+    e2 = rep_ex.entries[0]
+    assert e2.answer == "BestLow" and e2.attempts == 4 and e2.retries_exhausted
+    assert e2.member_check_score == -1.5 and e2.member_rejected == 3 and not e2.falls_back
+
+    # 3) member_check + reject_duplicates prefers non-duplicate usable over duplicate, and keeps dup only if none.
+    exp.clear_caches()
+    seq3 = iter(["DupName", "DupName", "DupName", "DupName", "DupName"])
+    stub3 = _MemberStub(lambda ph, sl, ds, cfg: {
+        "text": next(seq3), "raw_text": "DupName",
+        "ids": hf("DupName", add_special_tokens=False).input_ids, "seconds": 0.01,
+    })
+    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", lambda *a, **kw: stub3)
+    scored_calls.clear()
+    _, _, rep_dup = exp.resolve_and_tokenize(
+        clip, "On the bench lies [[a tool]] and [[a tool]].",
+        exp.ExpandConfig(enabled=True, semantic_seed=0, reject_duplicates=True, member_check=True),
+    )
+    assert rep_dup.entries[1].answer == "DupName"
+    assert rep_dup.entries[1].duplicate_status == "exhausted_kept_duplicate"
+    assert rep_dup.entries[1].member_check_score is None
+    assert len(scored_calls) == 1  # only marker 0 scored; marker 1 saw only duplicate
+
+    # 4) Verify MEMBER_CHECK_TEMPLATE tokenizes the space before answer in one call (no trailing-space split).
+    q_full = exp.MEMBER_CHECK_TEMPLATE.format(subject="a garden tool", answer="Flameback")
+    q_split = "<|im_start|>user\nSubject: a garden tool. Proposed answer: "
+    assert hf.encode(q_full, add_special_tokens=False) != (
+        hf.encode(q_split, add_special_tokens=False)
+        + hf.encode("Flameback. Does the answer belong to the subject and fit every condition in it? Answer yes or no.<|im_end|>\n<|im_start|>assistant\n", add_special_tokens=False)
+    )

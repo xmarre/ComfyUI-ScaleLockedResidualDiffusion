@@ -14,7 +14,7 @@ const COEFFICIENTS = ["residual_coefficient", "group_coefficients"];
 const RETENTIONS = ["orthogonal_retention", "parallel_retention", "expansive_retention", "contractive_retention"];
 
 // Expansion controls of the encoder: they stay active when a Text Box supplies the selection.
-const EXPANSION = ["semantic_expand", "semantic_seed", "expand_pool_mode", "expand_reject_duplicates"];
+const EXPANSION = ["semantic_expand", "semantic_seed", "expand_pool_mode", "expand_reject_duplicates", "expand_member_check"];
 const EXPANSION_RESULT = "expansion_result";
 
 // The seed's "control after generate" widget has a translated label but belongs to the seed widget.

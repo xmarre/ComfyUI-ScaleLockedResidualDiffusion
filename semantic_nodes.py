@@ -188,22 +188,28 @@ class Krea2SemanticTextEncode:
                 "tooltip": "Retry up to twice when an answer repeats an earlier one of its pool or is unusable. "
                            "If no retry helps, a repeated name is kept and an unusable answer leaves the phrase "
                            "unexpanded, both with a warning. Off: the tested reference behavior."}),
+            "expand_member_check": ("BOOLEAN", {"default": False, "advanced": True,
+                "tooltip": "Ask the encoder yes/no whether each candidate belongs to the phrase and retry up to "
+                           "three times when P(yes) < P(no), keeping the highest-scoring usable answer if none passes. "
+                           "Adds ~48 ms per checked candidate (~90 ms average). Off: the tested reference behavior."}),
         }, "hidden": _GRAPH_HIDDEN}
 
     def encode(self, clip, text, targets, case_sensitive, whole_word, occurrences, counterfactual, replacement,
                counterfactual_groups="", inline_weights=False, wildcard_provenance=None, prompt=None,
                unique_id=None, semantic_selection=None, semantic_expand=False, semantic_seed=0,
-               expand_pool_mode="fixed_8", expand_reject_duplicates=False):
+               expand_pool_mode="fixed_8", expand_reject_duplicates=False, expand_member_check=False):
         if semantic_selection is not None:
             selection = _control(semantic_selection, "selection")
             options = _validated_options(self, selection["options"], {
                 "text", "targets", "clip", "wildcard_provenance", "semantic_selection",
-                "semantic_expand", "semantic_seed", "expand_pool_mode", "expand_reject_duplicates"},
+                "semantic_expand", "semantic_seed", "expand_pool_mode", "expand_reject_duplicates",
+                "expand_member_check"},
                 _SELECTION_V1_DEFAULTS)
             result = encode_semantic(clip, text, selection=selection, wildcard_provenance=wildcard_provenance,
                                      graph=(prompt, unique_id), semantic_expand=semantic_expand,
                                      semantic_seed=semantic_seed, expand_pool_mode=expand_pool_mode,
-                                     expand_reject_duplicates=expand_reject_duplicates, **options)
+                                     expand_reject_duplicates=expand_reject_duplicates,
+                                     expand_member_check=expand_member_check, **options)
             return {"result": result[:3], "ui": {"semantic_report": [result[2]], **self._shown(result[2], semantic_expand)}}
         result = encode_semantic(clip, text, targets, case_sensitive=case_sensitive, whole_word=whole_word,
                                  occurrences=occurrences, counterfactual=counterfactual, replacement=replacement,
@@ -211,7 +217,8 @@ class Krea2SemanticTextEncode:
                                  wildcard_provenance=wildcard_provenance, label="Krea 2 Semantic Text Encode",
                                  graph=(prompt, unique_id), semantic_expand=semantic_expand,
                                  semantic_seed=semantic_seed, expand_pool_mode=expand_pool_mode,
-                                 expand_reject_duplicates=expand_reject_duplicates)
+                                 expand_reject_duplicates=expand_reject_duplicates,
+                                 expand_member_check=expand_member_check)
         shown = self._shown(result[2], semantic_expand)
         return {"result": result[:3], "ui": shown} if shown else result[:3]
 
@@ -344,7 +351,8 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
                     counterfactual="none", replacement="", counterfactual_groups="", inline_weights=False,
                     label="Krea 2 Semantic Text Encode", neutral_metadata=False, wildcard_provenance=None,
                     graph=None, selection=None, semantic_expand_cfg=None, semantic_expand=False,
-                    semantic_seed=0, expand_pool_mode="fixed_8", expand_reject_duplicates=False):
+                    semantic_seed=0, expand_pool_mode="fixed_8", expand_reject_duplicates=False,
+                    expand_member_check=False):
     """``(conditioning, counterfactual or None, targets_json, clean prompt)`` of one prompt.
 
     The single implementation behind both encode nodes. With ``inline_weights`` the inline annotations
@@ -375,6 +383,7 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
             semantic_seed=semantic_seed,
             pool_mode=expand_pool_mode,
             reject_duplicates=expand_reject_duplicates,
+            member_check=expand_member_check,
         )
     try:
         groups = semantic.parse_targets(targets)

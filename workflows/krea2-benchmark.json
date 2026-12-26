@@ -302,6 +302,7 @@
         0,
         "fixed",
         "fixed_8",
+        false,
         false
       ],
       "title": "Positive prompt and semantic groups"

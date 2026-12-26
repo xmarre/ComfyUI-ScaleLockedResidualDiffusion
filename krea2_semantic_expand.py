@@ -68,6 +68,12 @@ DEFAULT_CANDIDATES = 1024
 DEFAULT_ANSWER_TOKENS = 8
 DEFAULT_POOL_SIZE = 8
 DEFAULT_MAX_MARKED_PHRASES = 4
+DEFAULT_MEMBER_CHECK_RETRIES = 3
+MEMBER_CHECK_TEMPLATE = (
+    "<|im_start|>user\nSubject: {subject}. Proposed answer: {answer}. "
+    "Does the answer belong to the subject and fit every condition in it? Answer yes or no."
+    "<|im_end|>\n<|im_start|>assistant\n"
+)
 DEFAULT_MAX_RETRIES = 2
 
 
@@ -190,6 +196,9 @@ class ExpandConfig:
     # Kept False in strict research-parity config; opt-in bounded duplicate/unfinished retry.
     reject_duplicates: bool = False
     max_retries: int = DEFAULT_MAX_RETRIES
+    # Opt-in yes/no category-membership retry (exact full-string tokenization, score >= 0.0).
+    member_check: bool = False
+    member_check_retries: int = DEFAULT_MEMBER_CHECK_RETRIES
 
 
 @dataclass(frozen=True)
@@ -809,6 +818,7 @@ def _pool_cache_payload(
             "exclusion_template": cfg.exclusion_template,
             "reject_duplicates": cfg.reject_duplicates,
             "max_retries": cfg.max_retries,
+            **({"member_check": True, "member_check_retries": cfg.member_check_retries} if cfg.member_check else {}),
             "prompt_text": prompt_text,
             "phrase": phrase,
             "model": dict(model_fields),
@@ -1406,6 +1416,51 @@ class ComfyQwen3VLBackend:
             hf_tok, self.vocab_size, self.device, tokenizer=clip.tokenizer
         )
         self.te_precision = str(getattr(self.llama.embed_tokens.weight, "dtype", self.dtype))
+        self._yes_no_ids: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def _get_yes_no_tensors(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._yes_no_ids is None:
+            yes_ids = sorted({tid for s in ("Yes", "yes", " Yes", " yes") for tid in _raw_encode_ids(self.hf_tok, s)[:1]})
+            no_ids = sorted({tid for s in ("No", "no", " No", " no") for tid in _raw_encode_ids(self.hf_tok, s)[:1]})
+            if not yes_ids or not no_ids:
+                raise ValueError("tokenizer did not yield yes/no token IDs for member_check")
+            self._yes_no_ids = (
+                torch.tensor(yes_ids, device=self.device, dtype=torch.long),
+                torch.tensor(no_ids, device=self.device, dtype=torch.long),
+            )
+        return self._yes_no_ids
+
+    @torch.inference_mode()
+    def member_score(self, phrase: str, answer: str) -> tuple[float, float]:
+        """Return ``(logsumexp(yes) - logsumexp(no), seconds)`` using exact full-string tokenization."""
+        yes_t, no_t = self._get_yes_no_tensors()
+        # Tokenize the complete prompt in one call so BPE merges the space before ``answer``.
+        q_ids = _raw_encode_ids(
+            self.hf_tok,
+            MEMBER_CHECK_TEMPLATE.format(subject=_escape_roundtrip(phrase), answer=answer),
+        )
+        if self.device.type == "cuda":
+            t0 = torch.cuda.Event(enable_timing=True)
+            t1 = torch.cuda.Event(enable_timing=True)
+            t0.record()
+        else:
+            t0 = t1 = None
+            wall0 = time.perf_counter()
+        with _device_ctx(self.device), _quantized_ctx(self.te, self.device):
+            x = torch.tensor([q_ids], device=self.device, dtype=torch.long)
+            kv = _empty_tuple_kv(self.llama, self.device, self.dtype)
+            h, _, kv = self.llama(x, attention_mask=None, past_key_values=kv, final_layer_norm_intermediate=True)
+            logits = self.transformer.logits(h[:, -1:, :])[0, 0].float()
+            score = float(torch.logsumexp(logits.index_select(0, yes_t), 0).item()
+                          - torch.logsumexp(logits.index_select(0, no_t), 0).item())
+        del kv
+        if t1 is not None:
+            t1.record()
+            t1.synchronize()
+            elapsed = float(t0.elapsed_time(t1)) / 1000.0
+        else:
+            elapsed = time.perf_counter() - wall0
+        return score, round(elapsed, 4)
 
     def execution_dtype(self) -> str:
         return str(self.dtype)
@@ -1560,6 +1615,8 @@ class ExpansionEntry:
     duplicate_rejection_succeeded: bool = False
     unfinished_retry_attempted: bool = False
     retries_exhausted: bool = False
+    member_check_score: float | None = None
+    member_rejected: int = 0
 
 
 @dataclass(frozen=True)
@@ -1578,6 +1635,7 @@ class ExpansionReport:
     pool_mode: str = "fixed_8"
     semantic_seed: int = 0
     reject_duplicates: bool = False
+    member_check: bool = False
 
     def summary(self) -> list[str]:
         """One readable line per marker (or the bypass reason), then the warnings."""
@@ -1594,6 +1652,7 @@ class ExpansionReport:
             "pool_mode": self.pool_mode,
             "semantic_seed": self.semantic_seed,
             "reject_duplicates": self.reject_duplicates,
+            "member_check": self.member_check,
             "token_spliced": self.token_spliced,
             "cache_hits": self.cache_hits,
             "total_candidate_seconds": round(self.total_candidate_seconds, 4),
@@ -1615,6 +1674,8 @@ class ExpansionReport:
                     "duplicate_rejection_succeeded": e.duplicate_rejection_succeeded,
                     "unfinished_retry_attempted": e.unfinished_retry_attempted,
                     "retries_exhausted": e.retries_exhausted,
+                    "member_check_score": e.member_check_score,
+                    "member_rejected": e.member_rejected,
                     "attempts": e.attempts,
                     "cache_hit": e.cache_hit,
                     "seconds": round(e.seconds, 4),
@@ -1911,8 +1972,20 @@ def resolve_and_tokenize(
 
         seconds = 0.0
         saw_duplicate = saw_unfinished = False
-        best: dict[str, Any] | None = None  # last usable duplicate
-        max_attempts = 1 + (cfg.max_retries if cfg.reject_duplicates else 0)
+        member_rejected = 0
+        member_scores: dict[str, float] = {}
+        member_scorer = getattr(active_backend, "member_score", None) if cfg.member_check else None
+        if cfg.member_check and not callable(member_scorer):
+            raise ValueError("active CLIP backend does not support member_check")
+        best_dup: dict[str, Any] | None = None  # last usable duplicate
+        best_member: tuple[float, dict[str, Any]] | None = None  # highest-scoring non-duplicate usable answer
+        extra_retries = max(
+            cfg.max_retries if cfg.reject_duplicates else 0,
+            cfg.member_check_retries if cfg.member_check else 0,
+        )
+        max_attempts = 1 + extra_retries
+        last_score: float | None = None
+        member_ok = True
         for attempt in range(max_attempts):
             _check_interrupt()
             got = active_backend.generate(
@@ -1930,15 +2003,38 @@ def resolve_and_tokenize(
                     "reason": "" if usable else "unfinished" if not finished else
                               "unsafe" if not safe else "empty"}
             if usable and duplicate:
-                best = this
-            if not cfg.reject_duplicates or (usable and not duplicate):
+                best_dup = this
+            member_ok = True
+            last_score = None
+            if cfg.member_check and usable and (not cfg.reject_duplicates or not duplicate):
+                if answer in member_scores:
+                    last_score = member_scores[answer]
+                else:
+                    last_score, m_sec = member_scorer(phrase, answer)
+                    seconds += float(m_sec)
+                    member_scores[answer] = float(last_score)
+                if best_member is None or float(last_score) > best_member[0]:
+                    best_member = (float(last_score), this)
+                member_ok = float(last_score) >= 0.0
+                if not member_ok:
+                    member_rejected += 1
+            if not cfg.reject_duplicates and not cfg.member_check:
+                break
+            dup_ok = not cfg.reject_duplicates or not duplicate
+            if usable and dup_ok and member_ok:
                 break
             saw_duplicate = saw_duplicate or duplicate
             saw_unfinished = saw_unfinished or not usable
-        settled = usable and not duplicate
-        kept_duplicate = cfg.reject_duplicates and not settled and best is not None
-        if kept_duplicate:
-            this = best
+        dup_ok_final = not cfg.reject_duplicates or not duplicate
+        settled = usable and dup_ok_final and member_ok
+        kept_duplicate = False
+        chosen_score: float | None = last_score
+        if cfg.member_check and not settled and best_member is not None:
+            chosen_score, this = best_member
+        elif cfg.reject_duplicates and not settled and best_dup is not None:
+            this = best_dup
+            kept_duplicate = True
+            chosen_score = None
         if this["unfinished"]:
             status = "fallback_unfinished"
         elif not cfg.reject_duplicates:
@@ -1957,7 +2053,9 @@ def resolve_and_tokenize(
             "duplicate_rejection_attempted": retried and saw_duplicate,
             "duplicate_rejection_succeeded": status == "replaced_duplicate",
             "unfinished_retry_attempted": retried and saw_unfinished,
-            "retries_exhausted": cfg.reject_duplicates and not settled,
+            "retries_exhausted": (cfg.reject_duplicates or cfg.member_check) and not settled,
+            "member_check_score": None if chosen_score is None else round(float(chosen_score), 3),
+            "member_rejected": member_rejected,
             "attempts": attempt + 1,
             "seconds": seconds,
         }
@@ -2072,6 +2170,8 @@ def resolve_and_tokenize(
                 duplicate_rejection_succeeded=pick["duplicate_rejection_succeeded"],
                 unfinished_retry_attempted=pick["unfinished_retry_attempted"],
                 retries_exhausted=pick["retries_exhausted"],
+                member_check_score=pick.get("member_check_score"),
+                member_rejected=int(pick.get("member_rejected", 0)),
             )
         )
 
@@ -2090,6 +2190,7 @@ def resolve_and_tokenize(
         pool_mode=cfg.pool_mode,
         semantic_seed=cfg.semantic_seed,
         reject_duplicates=cfg.reject_duplicates,
+        member_check=cfg.member_check,
     )
     for line in report.summary():
         logger.info("Krea 2 semantic expand (%s, seed %d): %s", cfg.pool_mode, cfg.semantic_seed, line)
