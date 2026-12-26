@@ -32,9 +32,18 @@ def reference(guided):
     graph = json.loads((ROOT / "workflows" / f"krea2-{variant}.api.json").read_text(encoding="utf-8"))
     # The comparison bundle uses fixed stage geometry and inherits the disabled planner defaults.
     sampler = inputs(graph, "Krea2TurboFlowAlignedRegenerate")
-    sampler.pop("stage_aware_planner")
-    sampler.pop("stage_aware_max_area_increase")
+    for field, default in (("stage_aware_planner", "off"), ("stage_aware_max_area_increase", 0.2)):
+        if sampler[field] == default:
+            del sampler[field]
+    # The guided reference may also expose optional semantic expansion widgets.
+    # Preserve the fixed fixture only for the disabled, default configuration.
     if guided:
+        encoder = inputs(graph, "Krea2SemanticTextEncode")
+        defaults = dict(semantic_expand=False, semantic_seed=0, expand_pool_mode="fixed_8",
+                        expand_reject_duplicates=False, expand_member_check=False)
+        if all(encoder.get(key, value) == value for key, value in defaults.items()):
+            for key in defaults:
+                encoder.pop(key, None)
         inputs(graph, "Krea2ASAGSettings").update(strength=2.1, text_attention_gain=.75, fusion_policy="full")
         token = inputs(graph, "Krea2TokenGuidance")
         key = str(max(map(int, graph)) + 1)
