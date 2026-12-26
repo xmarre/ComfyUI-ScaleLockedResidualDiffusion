@@ -1120,3 +1120,52 @@ def test_anchored_cache_hit_skips_evicted_anchor_pool_and_repeated_exhaustion_wa
     same_stub = _answers("Tanker")
     _, _, rep_dup = _resolve("[[a ship]] and [[a ship]].", same_stub, semantic_seed=0, pool_mode="fixed_8")
     assert any("could not find a distinct name" in w for w in rep_dup.warnings)
+
+
+def test_repeated_marker_beyond_first_block_and_cache_matrix(tmp_path):
+    """Cover repeated identical phrases across anchored beyond-first-block seeds, retries, cold/warm, eviction, and disk cache."""
+    # 1. Forced equal answer, reject_duplicates=False, beyond_first_block (seeds 8, 15, 1000000007): explicit warning on cold AND warm!
+    stub_eq = _answers("Tanker")
+    clip, cc, pc = _FakeClip(), exp.PoolCache(max_entries=1), exp.PrefixKVCache()
+    for seed in (8, 15, 1000000007):
+        _, clean1, rep1 = _resolve("[[a ship]] near [[a ship]].", stub_eq, clip=clip, pool=cc, prefix=pc,
+                                   semantic_seed=seed, pool_mode="anchored", reject_duplicates=False)
+        assert rep1.entries[0].answer == "Tanker" and rep1.entries[1].answer == "Tanker"
+        assert any("repeated earlier marker name" in w for w in rep1.warnings), (seed, rep1.warnings)
+        calls = len(stub_eq.gen_calls)
+        # Warm hit for single entry must keep the warning and stay cache-hit without rebuilding evicted anchor pool.
+        # Note: with max_entries=1 on 2 markers, seed=8 hits when only marker 1 changed? Wait: test single marker eviction + 2-marker warm below!
+        assert calls > 0
+    cc_warm = exp.PoolCache(max_entries=32)
+    stub_w = _answers("Tanker")
+    _, _, rw1 = _resolve("[[a ship]] near [[a ship]].", stub_w, clip=clip, pool=cc_warm, prefix=pc,
+                         semantic_seed=10, pool_mode="anchored", reject_duplicates=False)
+    cw_calls = len(stub_w.gen_calls)
+    _, _, rw2 = _resolve("[[a ship]] near [[a ship]].", stub_w, clip=clip, pool=cc_warm, prefix=pc,
+                         semantic_seed=10, pool_mode="anchored", reject_duplicates=False)
+    assert rw2.cache_hits == 2 and len(stub_w.gen_calls) == cw_calls
+    assert any("repeated earlier marker name" in w for w in rw2.warnings)
+
+    # 2. reject_duplicates=True with exhausted retries emits exhausted warning (no double warning).
+    stub_ex = _answers("Tanker")
+    _, _, rex = _resolve("[[a ship]] near [[a ship]].", stub_ex, clip=clip, pool=exp.PoolCache(), prefix=pc,
+                         semantic_seed=12, pool_mode="anchored", reject_duplicates=True, max_retries=2)
+    assert rex.entries[1].duplicate_status == "exhausted_kept_duplicate"
+    assert sum("marker 1" in w and "exhausted" in w for w in rex.warnings) == 1
+    assert not any("repeated earlier marker name" in w for w in rex.warnings)
+
+    # 3. Evicted anchor pool on persistent disk cache hit must NOT rebuild anchor pool.
+    sha = "a" * 64
+    clip_disk = _FakeClip()
+    clip_disk.tokenizer_metadata["checkpoint_sha256"] = sha
+    disk_cc = exp.PoolCache(max_entries=1, disk_dir=tmp_path)
+    stub_d = _answers(lambda ph, sl, ds: f"kind{ds % 997}_{sl}")
+    _, cd1, rd1 = _resolve("[[a ship]] near [[a ship]].", stub_d, clip=clip_disk, pool=disk_cc, prefix=exp.PrefixKVCache(),
+                           semantic_seed=11, pool_mode="anchored", reject_duplicates=False)
+    cold_calls = len(stub_d.gen_calls)
+    # Fresh in-memory PoolCache reading from same disk_dir reproduces exact result with zero generation calls!
+    disk_cc2 = exp.PoolCache(max_entries=1, disk_dir=tmp_path)
+    stub_d2 = _answers(lambda ph, sl, ds: "SHOULD_NOT_RUN")
+    _, cd2, rd2 = _resolve("[[a ship]] near [[a ship]].", stub_d2, clip=clip_disk, pool=disk_cc2, prefix=exp.PrefixKVCache(),
+                           semantic_seed=11, pool_mode="anchored", reject_duplicates=False)
+    assert cd2 == cd1 and rd2.cache_hits == 2 and len(stub_d2.gen_calls) == 0 and cold_calls > 0

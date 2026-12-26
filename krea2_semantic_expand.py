@@ -2012,6 +2012,10 @@ def resolve_and_tokenize(
             entries, hit = cached(m.phrase, 0, seed, 1, make_anchored,
                                   single={"slot": slot, "used": names})
             pick = entries[0]
+            if (names and not pick["unfinished"] and _norm_words(str(pick["answer"])) in known
+                    and pick["duplicate_status"] != "exhausted_kept_duplicate"):
+                warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot} repeated earlier marker name "
+                                f"{pick['answer']!r} despite text exclusion")
         else:
             hit = True
             for slot in order:
