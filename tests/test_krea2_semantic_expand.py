@@ -1287,13 +1287,13 @@ def test_member_check_mixed_sequence_telemetry_and_exhaustion_warning():
     # A final unfinished answer did not cause an additional retry. A repeated
     # low-scoring name is only a membership failure when duplicate checks are off.
     exp.clear_caches()
-    seq = iter(["BadEarly", "BadEarly", "BadEarly", "BadEarly",
-                "BadEarly", "BadEarly", "BadEarly", "<unfinished>"])
+    seq = iter(["BadLate", "BadLate", "BadLate", "BadLate",
+                "BadLate", "BadEarly", "BadEarly", "<unfinished>"])
     _, _, rep = exp.resolve_and_tokenize(
         clip, "Compare [[a tool]] and [[a tool]].",
         exp.ExpandConfig(enabled=True, semantic_seed=0, reject_duplicates=False, member_check=True),
         backend_factory=lambda c, t: stub,
     )
     e = rep.entries[1]
-    assert e.attempts == 4 and e.member_check_exhausted
+    assert e.answer == 'BadEarly' and e.attempts == 4 and e.member_check_exhausted
     assert not e.duplicate_rejection_attempted and not e.unfinished_retry_attempted
