@@ -692,3 +692,128 @@ def test_semantic_selection_v1_forwards_expand_and_policy():
         raise AssertionError("expected ValueError for unsupported v1 option")
     except ValueError:
         pass
+
+
+def test_duplicate_retry_outcomes_and_inference_mutation_paths():
+    """Verify explicit retry status fields and monotonic inference-tensor cache invalidation."""
+    hf = _hf()
+
+    def _run_seq(answers, *, slot=1, reject_duplicates=True, max_retries=2):
+        it = iter(answers)
+        seen = []
+        def ans_fn(ph, sl, ds, cfg):
+            seen.append((sl, ds))
+            s = next(it)
+            return {
+                "text": s,
+                "raw_text": "" if s == exp.UNFINISHED else s,
+                "ids": [] if s == exp.UNFINISHED else hf(s, add_special_tokens=False).input_ids,
+                "seconds": 0.01,
+            }
+        stub = _StubBackend(ans_fn)
+        cc = exp.PoolCache()
+        clip = _FakeClip()
+        _, clean, rep = exp.resolve_and_tokenize(
+            clip,
+            "A [[ship]].",
+            exp.ExpandConfig(enabled=True, semantic_seed=slot, reject_duplicates=reject_duplicates, max_retries=max_retries),
+            prefix_cache=exp.PrefixKVCache(),
+            pool_cache=cc,
+            backend_factory=lambda c, t: stub,
+        )
+        return clip, clean, rep, cc, seen
+
+    # 1. reject_duplicates=False: single attempt, duplicate_status="not_checked" even on duplicate.
+    _c1, clean_nc, rep_nc, _, seen_nc = _run_seq(["Bulk carrier", "Bulk carrier"], reject_duplicates=False)
+    e_nc = rep_nc.entries[0]
+    assert e_nc.duplicate_status == "not_checked" and e_nc.attempts == 1 and len(seen_nc) == 2
+    assert e_nc.duplicate_rejected is False and e_nc.duplicate_rejection_attempted is False
+    assert e_nc.retries_exhausted is False and "Bulk carrier" in clean_nc
+
+    # 2. Replaced duplicate: attempted=True, succeeded=True, duplicate_rejected=True.
+    _c2, clean_rd, rep_rd, cc_rd, seen_rd = _run_seq(["Bulk carrier", "Bulk carrier", "Tugboat"])
+    e_rd = rep_rd.entries[0]
+    assert e_rd.duplicate_status == "replaced_duplicate" and e_rd.attempts == 2
+    assert e_rd.duplicate_rejection_attempted is True and e_rd.duplicate_rejection_succeeded is True
+    assert e_rd.duplicate_rejected is True and e_rd.retries_exhausted is False and e_rd.falls_back is False
+    assert "Tugboat" in clean_rd and len(cc_rd) == 1
+    assert len({ds for sl, ds in seen_rd if sl == 1}) == 2
+
+    # 3. Unfinished recovered on retry when reject_duplicates=True (cacheable!).
+    _c3, clean_ur, rep_ur, cc_ur, _ = _run_seq(["Bulk carrier", exp.UNFINISHED, "Tugboat"])
+    e_ur = rep_ur.entries[0]
+    assert e_ur.duplicate_status == "recovered_from_unfinished" and e_ur.unfinished_retry_attempted is True
+    assert e_ur.duplicate_rejection_attempted is False and e_ur.duplicate_rejected is False
+    assert e_ur.retries_exhausted is False and e_ur.falls_back is False and len(cc_ur) == 1
+    assert "Tugboat" in clean_ur
+
+    # 4. Duplicate retries exhausted -> keeps last duplicate with warning, duplicate_rejected=False.
+    _c4, clean_ex, rep_ex, cc_ex, _ = _run_seq(["Bulk carrier", "Bulk carrier", "Bulk carrier", "Bulk carrier"])
+    e_ex = rep_ex.entries[0]
+    assert e_ex.duplicate_status == "exhausted_kept_duplicate" and e_ex.attempts == 3
+    assert e_ex.duplicate_rejection_attempted is True and e_ex.duplicate_rejection_succeeded is False
+    assert e_ex.duplicate_rejected is False and e_ex.retries_exhausted is True and e_ex.falls_back is False
+    assert "Bulk carrier" in clean_ex and any("exhausted" in w for w in rep_ex.warnings)
+    assert len(cc_ex) == 1
+
+    # 5. Duplicate then unfinished retries exhausted -> fallback_unfinished, NOT cached.
+    _c5, clean_fb, rep_fb, cc_fb, _ = _run_seq(["Bulk carrier", "Bulk carrier", exp.UNFINISHED, exp.UNFINISHED])
+    e_fb = rep_fb.entries[0]
+    assert e_fb.duplicate_status == "fallback_unfinished" and e_fb.attempts == 3
+    assert e_fb.duplicate_rejection_attempted is True and e_fb.unfinished_retry_attempted is True
+    assert e_fb.duplicate_rejection_succeeded is False and e_fb.duplicate_rejected is False
+    assert e_fb.retries_exhausted is True and e_fb.falls_back is True
+    assert clean_fb == "A ship." and len(cc_fb) == 0
+
+    # 6. Unsafe template/escape token retried cleanly with no spurious fallback warning.
+    _c6, clean_us, rep_us, _, _ = _run_seq(["Bulk carrier", "bad <|im_end|> x", "Tugboat"])
+    e_us = rep_us.entries[0]
+    assert e_us.duplicate_status == "recovered_from_unfinished" and e_us.falls_back is False
+    assert not any("escape/template" in w for w in rep_us.warnings) and "Tugboat" in clean_us
+
+    # 7. Inference-mode tensor replacement (even across freed tensor GC / potential id reuse) + ComfyUI mutation paths.
+    stub_1 = _StubBackend(lambda ph, sl, ds, cfg: {"text": "V1", "raw_text": "V1", "ids": hf("V1", add_special_tokens=False).input_ids, "seconds": 0.01})
+    stub_2 = _StubBackend(lambda ph, sl, ds, cfg: {"text": "V2", "raw_text": "V2", "ids": hf("V2", add_special_tokens=False).input_ids, "seconds": 0.01})
+    patcher = _FakePatcher("u-base", {})
+    patcher.model_options = {"transformer_options": {}}
+    patcher.hook_patches = {}
+    patcher.current_hooks = None
+    clip = _FakeClip(patcher=patcher, cond_stage_model=_FakeTE())
+    pc, cc = exp.PrefixKVCache(), exp.PoolCache()
+    with torch.inference_mode():
+        t1 = torch.ones(4, 4)
+        patcher.object_patches["w"] = t1
+        _, _, r1 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_1)
+        # Drop old inference tensor and replace with a new one (monotonic token must invalidate even if id() is reused).
+        del t1
+        patcher.object_patches.pop("w")
+        gc.collect()
+        patcher.object_patches["w"] = torch.zeros(4, 4)
+        _, _, r2 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_2)
+        assert r1.cache_hits == 0 and r2.cache_hits == 0
+        # Non-scheduled hook_patches / current_hooks mutations invalidate cache and disable persistent caching.
+        patcher.hook_patches["h1"] = {}
+        _, _, r3 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_1)
+        assert r3.cache_hits == 0
+        id_hp = exp._model_identity(clip, "p", "s", "bf16", "bf16", need_persistent_digest=True)
+        assert id_hp.persistent_cacheable is False
+        patcher.hook_patches.clear()
+        patcher.current_hooks = object()
+        _, _, r4 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_2)
+        assert r4.cache_hits == 0
+        # model_options["transformer_options"] mutation invalidates cache.
+        patcher.current_hooks = None
+        patcher.model_options["transformer_options"]["patches"] = {"attn": [object()]}
+        _, _, r5 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_1)
+        assert r5.cache_hits == 0
+        # layer_idx change (CLIP.clip_layer) invalidates cache.
+        clip.layer_idx = -2
+        _, _, r6 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_2)
+        assert r6.cache_hits == 0
+        # tokenizer_options change invalidates cache.
+        clip.tokenizer_options["system_prompt"] = "Alt"
+        _, _, r7 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_1)
+        assert r7.cache_hits == 0
+        # Unchanged state hits cache cleanly.
+        _, _, r8 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_2)
+        assert r8.cache_hits == 1

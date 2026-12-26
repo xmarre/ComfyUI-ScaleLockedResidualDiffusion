@@ -181,8 +181,9 @@ class Krea2SemanticTextEncode:
                 "tooltip": "fixed_8: exact research parity (seed mod 8 in one deterministic pool). "
                            "independent_blocks: O(1) independent 8-entry blocks for arbitrary 64-bit random seeds."}),
             "expand_reject_duplicates": ("BOOLEAN", {"default": False, "advanced": True,
-                "tooltip": "Retry deterministically when soft exclusion emits a duplicate or unfinished answer. "
-                           "Off in the strict research-parity configuration."}),
+                "tooltip": "Retry deterministically when a candidate is a duplicate, unfinished, empty, or unsafe. "
+                           "Exhausted duplicate retries keep the last duplicate with a warning; unresolved "
+                           "unfinished/unsafe attempts fall back to the unmarked phrase. Off for strict parity."}),
         }, "hidden": _GRAPH_HIDDEN}
 
     def encode(self, clip, text, targets, case_sensitive, whole_word, occurrences, counterfactual, replacement,

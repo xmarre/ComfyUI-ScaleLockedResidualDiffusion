@@ -417,23 +417,26 @@ def _structural_sig_of(value: Any, *, _depth: int = 0, _seen: set[int] | None = 
     if vid in seen:
         return ("CYCLE", vid), False
     if torch.is_tensor(value):
+        # Monotonic weakref-backed token avoids id()-reuse collisions when a patch tensor is replaced.
+        tok, tok_ok = _object_scope_token(value, "t")
         # Inference tensors created under ComfyUI's torch.inference_mode() do not track _version.
         ver = -1 if value.is_inference() else int(value._version)
         return (
             "T",
-            vid,
+            tok if tok is not None else f"id:{vid}",
             ver,
             tuple(value.shape),
             str(value.dtype),
-        ), True
+        ), tok_ok
     if _is_weight_adapter(value):
         seen.add(vid)
         try:
+            tok, tok_ok = _object_scope_token(value, "wa")
             w_sig, w_ok = _structural_sig_of(value.weights, _depth=_depth + 1, _seen=seen)
             lk = getattr(value, "loaded_keys", ())
             lk_sig = tuple(sorted(str(k) for k in lk)) if isinstance(lk, (set, frozenset, list, tuple)) else ()
             mult = getattr(value, "multiplier", 1.0)
-            return ("WA", type(value).__module__, type(value).__qualname__, vid, lk_sig, mult, w_sig), w_ok
+            return ("WA", type(value).__module__, type(value).__qualname__, tok if tok is not None else f"id:{vid}", lk_sig, mult, w_sig), (tok_ok and w_ok)
         finally:
             seen.discard(vid)
     if isinstance(value, (tuple, list)):
@@ -496,6 +499,16 @@ def _patch_structural_signature(patcher: object | None) -> tuple[Any, bool]:
         sig, i_ok = _structural_sig_of(to_opts)
         parts.append(("TO", sig))
         ok = ok and i_ok
+    hook_patches = getattr(patcher, "hook_patches", None)
+    if isinstance(hook_patches, Mapping) and hook_patches:
+        h_tok, h_ok = _object_scope_token(hook_patches, "hp")
+        parts.append(("HP", h_tok if h_tok is not None else f"id:{id(hook_patches)}", tuple(sorted(str(k) for k in hook_patches))))
+        ok = False  # hook_patches require fail-closed handling for persistent disk caching
+    current_hooks = getattr(patcher, "current_hooks", None)
+    if current_hooks is not None:
+        ch_tok, _ = _object_scope_token(current_hooks, "ch")
+        parts.append(("CH", ch_tok if ch_tok is not None else f"id:{id(current_hooks)}"))
+        ok = False
     return tuple(parts), ok
 
 
@@ -1492,6 +1505,11 @@ class ExpansionEntry:
     candidate_span: tuple[int, int]
     phrase_rows: tuple[int, ...] = ()
     candidate_rows: tuple[int, ...] = ()
+    duplicate_status: str = "not_checked"
+    duplicate_rejection_attempted: bool = False
+    duplicate_rejection_succeeded: bool = False
+    unfinished_retry_attempted: bool = False
+    retries_exhausted: bool = False
 
 
 @dataclass(frozen=True)
@@ -1534,6 +1552,11 @@ class ExpansionReport:
                     "answer_ids": list(e.answer_ids),
                     "falls_back": e.falls_back,
                     "duplicate_rejected": e.duplicate_rejected,
+                    "duplicate_status": e.duplicate_status,
+                    "duplicate_rejection_attempted": e.duplicate_rejection_attempted,
+                    "duplicate_rejection_succeeded": e.duplicate_rejection_succeeded,
+                    "unfinished_retry_attempted": e.unfinished_retry_attempted,
+                    "retries_exhausted": e.retries_exhausted,
                     "attempts": e.attempts,
                     "cache_hit": e.cache_hit,
                     "seconds": round(e.seconds, 4),
@@ -1831,7 +1854,15 @@ def resolve_and_tokenize(
                 tail_ids = request_tail_ids(current_text, m.phrase, excluded)
 
                 attempts = 0
-                dup_rejected = False
+                dup_attempted = False
+                unfin_attempted = False
+                retries_exhausted = False
+                final_unfin = False
+                final_is_dup = False
+                final_unsafe = False
+                ans = UNFINISHED
+                ids_out: list[int] = []
+                raw_ans = ""
                 got: dict[str, Any] = {}
                 max_attempts = 1 + (cfg.max_retries if cfg.reject_duplicates else 0)
                 for attempt in range(max_attempts):
@@ -1841,33 +1872,67 @@ def resolve_and_tokenize(
                     got = active_backend.generate(active_kv, tail_ids, m.phrase, idx, attempt_seed, cfg)
                     ans = str(got.get("text", UNFINISHED))
                     ids_out = [int(t) for t in got.get("ids", ()) if int(t) < SPECIAL_ID_MIN]
-                    unfin = (ans == UNFINISHED) or (not ids_out)
-                    if unfin or not cfg.reject_duplicates:
+                    raw_ans = str(got.get("raw_text", _raw_decode(hf_tok, ids_out) if ids_out else ""))
+                    is_unsafe = bool(ans != UNFINISHED and ids_out and not _escape_safe_for_alignment(raw_ans))
+                    is_unfin = (ans == UNFINISHED) or (not ids_out) or is_unsafe
+                    is_dup = (not is_unfin) and (_norm_words(ans) in excluded_norms)
+                    if not cfg.reject_duplicates:
+                        final_unfin = is_unfin
+                        final_is_dup = is_dup
+                        final_unsafe = is_unsafe
                         break
-                    if _norm_words(ans) not in excluded_norms:
+                    if not is_unfin and not is_dup:
+                        final_unfin = False
+                        final_is_dup = False
+                        final_unsafe = False
                         break
-                    dup_rejected = True
+                    if attempt + 1 < max_attempts:
+                        if is_unfin:
+                            unfin_attempted = True
+                        else:
+                            dup_attempted = True
+                    else:
+                        retries_exhausted = True
+                        final_unfin = is_unfin
+                        final_is_dup = is_dup
+                        final_unsafe = is_unsafe
 
                 total_sec += float(got.get("seconds", 0.0))
-                ans = str(got.get("text", UNFINISHED))
-                ids_out = [int(t) for t in got.get("ids", ()) if int(t) < SPECIAL_ID_MIN]
-                raw_ans = str(got.get("raw_text", _raw_decode(hf_tok, ids_out) if ids_out else ""))
-                unfin = (ans == UNFINISHED) or (not ids_out)
-                if not unfin and not _escape_safe_for_alignment(raw_ans):
-                    warnings.append(
-                        f"marker {m.index} ({m.phrase!r}) candidate {ans!r} contains escape/template text; fell back"
-                    )
-                    unfin = True
-                if unfin:
+                dup_succeeded = bool(cfg.reject_duplicates and dup_attempted and not final_unfin and not final_is_dup)
+                if final_unfin:
+                    dup_status = "fallback_unfinished"
                     has_unfinished = True
+                    if final_unsafe:
+                        warnings.append(
+                            f"marker {m.index} ({m.phrase!r}) candidate {ans!r} contains escape/template text; fell back"
+                        )
+                elif not cfg.reject_duplicates:
+                    dup_status = "not_checked"
+                elif final_is_dup:
+                    dup_status = "exhausted_kept_duplicate"
+                    warnings.append(
+                        f"marker {m.index} ({m.phrase!r}) slot {idx} exhausted {cfg.max_retries} retry/retries; kept duplicate {ans!r}"
+                    )
+                elif dup_attempted:
+                    dup_status = "replaced_duplicate"
+                elif unfin_attempted:
+                    dup_status = "recovered_from_unfinished"
+                else:
+                    dup_status = "unique"
+
                 entries.append(
                     {
                         "position": idx,
                         "answer": ans,
                         "raw_answer": raw_ans,
                         "ids": ids_out,
-                        "unfinished": unfin,
-                        "duplicate_rejected": dup_rejected,
+                        "unfinished": final_unfin,
+                        "duplicate_rejected": dup_succeeded,
+                        "duplicate_status": dup_status,
+                        "duplicate_rejection_attempted": dup_attempted,
+                        "duplicate_rejection_succeeded": dup_succeeded,
+                        "unfinished_retry_attempted": unfin_attempted,
+                        "retries_exhausted": retries_exhausted,
                         "attempts": attempts,
                         "seconds": float(got.get("seconds", 0.0)),
                     }
@@ -1932,14 +1997,19 @@ def resolve_and_tokenize(
                 candidate_span=c_sp,
                 phrase_rows=p_rows,
                 candidate_rows=c_rows,
+                duplicate_status=str(pick.get("duplicate_status", "not_checked")),
+                duplicate_rejection_attempted=bool(pick.get("duplicate_rejection_attempted", False)),
+                duplicate_rejection_succeeded=bool(pick.get("duplicate_rejection_succeeded", False)),
+                unfinished_retry_attempted=bool(pick.get("unfinished_retry_attempted", False)),
+                retries_exhausted=bool(pick.get("retries_exhausted", False)),
             )
         )
 
     for e in report_entries:
         logger.info(
-            "Krea 2 semantic expand [%d] %r -> %r (mode=%s, block=%d, slot=%d, hit=%s, fb=%s, dup_rej=%s, %.3fs)",
+            "Krea 2 semantic expand [%d] %r -> %r (mode=%s, block=%d, slot=%d, hit=%s, fb=%s, dup_status=%s, %.3fs)",
             e.index, e.phrase, e.answer if not e.falls_back else "<fallback>",
-            cfg.pool_mode, e.block_id, e.slot, e.cache_hit, e.falls_back, e.duplicate_rejected, e.seconds,
+            cfg.pool_mode, e.block_id, e.slot, e.cache_hit, e.falls_back, e.duplicate_status, e.seconds,
         )
 
     report = ExpansionReport(
