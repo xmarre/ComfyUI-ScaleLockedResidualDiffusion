@@ -588,6 +588,14 @@ def test_distinct_checkpoint_isolation_zero_copy_hits_and_adapter_hashing(tmp_pa
     _, _, rep_mut = exp.resolve_and_tokenize(clip_mut, "Lush [[tropical plants]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc_m, pool_cache=cc_m, backend_factory=lambda c, t: stub_b)
     assert rep_mut.cache_hits == 0
 
+    # Inference-mode patch tensors (as inside ComfyUI PromptExecutor) do not crash on _version.
+    with torch.inference_mode():
+        inf_delta = torch.ones(2, 2)
+        p_inf = _FakePatcher("u-inf", {"k": [(1.0, ("diff", (inf_delta,)), 1.0, None, None)]})
+        clip_inf = _FakeClip(patcher=p_inf, cond_stage_model=_FakeTE())
+        id_inf = exp._model_identity(clip_inf, "p", "s", "bf16", "bf16")
+        assert id_inf.in_memory_cacheable is True
+
     # Opaque object patch fails closed for persistent disk caching.
     p_op = _FakePatcher("u-op", {"k": [(1.0, object(), 1.0, None, None)]})
     _, rel_op = exp.patch_stack_digest_with_status(p_op)

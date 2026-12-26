@@ -417,10 +417,12 @@ def _structural_sig_of(value: Any, *, _depth: int = 0, _seen: set[int] | None = 
     if vid in seen:
         return ("CYCLE", vid), False
     if torch.is_tensor(value):
+        # Inference tensors created under ComfyUI's torch.inference_mode() do not track _version.
+        ver = -1 if value.is_inference() else int(value._version)
         return (
             "T",
             vid,
-            int(getattr(value, "_version", 0)),
+            ver,
             tuple(value.shape),
             str(value.dtype),
         ), True

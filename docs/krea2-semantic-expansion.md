@@ -82,3 +82,15 @@ If generation returns an unfinished answer, no tokens, or escape/template syntax
 - **FP8 vs BF16 sampling ties:** Exact candidate sampling uses `temperature=2.0`, `gate=0.01`, `top_k=1024`, and `enumeration.noise` (`float32`, `seed * 1000 + slot` masked to signed int64, clamped to `[1e-7, 1 - 1e-7]`). Small logit rounding differences between native FP8-scaled execution and dequantized BF16 can flip close ties and alter downstream exclusion history.
 - **Counterfactuals:** `counterfactual="drop"` removes only the targeted category phrase, leaving any appended candidate text intact.
 - **Neutral insertion:** Kept separate as a future research direction and not integrated into this feature.
+
+## Performance and recommended settings
+
+Measured with Krea 2 Turbo (`krea2_turbo_bf16.safetensors` + `qwen3vl_4b_fp8_scaled.safetensors` + `qwen_image_vae.safetensors`) on RTX PRO 6000 Blackwell:
+
+- **Incremental VRAM:** `~7.9 MB` for the cached instruction-prefix KV state; `0.0 MB` allocated VRAM growth across 27 consecutive `1024x1024` generations (`35.7 GB` allocated steady state, `41.1 GB` peak).
+- **Encoding latency:** `~1.6–2.9 s` cold first-use (prefix + pool), `~0.22–0.35 s` to extend an existing pool by one candidate, `~1.8–2.7 s` per new `independent_blocks` 64-bit block, `~65 ms` warm full encode (matching ordinary unexpanded encoding), `<0.1 ms` patch-state key check with zero CPU tensor copies.
+- **Recommended initial workflow settings:**
+  - Leave `semantic_expand=False` on prompts without `[[...]]` markers (zero extra work).
+  - Start with `semantic_expand=True`, `expand_pool_mode="fixed_8"`, `expand_reject_duplicates=False`, and vary `semantic_seed` across `0..7` while holding the sampler seed fixed to preview variation within one prompt.
+  - Switch to `expand_pool_mode="independent_blocks"` for long random-seed runs that should not repeat modulo 8.
+  - Enable `expand_reject_duplicates=True` only if a prompt produces repeated or unfinished candidates (slightly higher worst-case latency when retries fire).
