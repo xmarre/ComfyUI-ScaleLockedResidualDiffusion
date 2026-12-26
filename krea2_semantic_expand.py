@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import unicodedata
 import weakref
 
 import numpy as np
@@ -40,13 +41,15 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-ALGO_VERSION = "krea2-expand-1.0"
+ALGO_VERSION = "krea2-expand-1.1"
 TOKENIZER_KEY = "qwen3vl_4b"
 SPECIAL_ID_MIN = 151643
-POOL_MODES = ("fixed_8", "independent_blocks")
+POOL_MODES = ("fixed_8", "independent_blocks", "anchored")
 UNFINISHED = "<unfinished>"
 ENDS = ("<|im_end|>", "<|endoftext|>", "\n")
 STOP_PUNCT = (",", ".", ";", ":", "!", "?")
+# ComfyUI's frontend changes seeds only up to 2**50, which JavaScript numbers hold exactly.
+MAX_WIDGET_SEED = 1 << 50
 OPEN_MARK = "[["
 CLOSE_MARK = "]]"
 ESC_OPEN = r"\[["
@@ -74,7 +77,11 @@ def _sha256_json(obj: Any) -> str:
 
 
 def _norm_words(text: str) -> str:
-    return " ".join("".join(ch if ch.isalnum() else " " for ch in text.lower()).split())
+    """Comparison key of a name: case, punctuation, English articles and a simple plural do not count."""
+    text = re.sub("['\u2019]", "", unicodedata.normalize("NFC", text).casefold())
+    words = "".join(ch if ch.isalnum() or unicodedata.category(ch)[0] == "M" else " " for ch in text).split()
+    kept = [w for w in words if w not in ("a", "an", "the")] or words
+    return " ".join(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in kept)
 
 
 def _named(line: str) -> str:
@@ -106,6 +113,37 @@ def block_draw_seed(base_draw_seed: int, block_id: int) -> int:
     return struct.unpack("<Q", digest)[0]
 
 
+def retry_draw_seed(draw_seed: int, attempt: int) -> int:
+    """Draw seed of retry ``attempt`` (``0``: the seed itself), in its own domain apart from the block seeds."""
+    if attempt == 0:
+        return int(draw_seed) & 0xFFFFFFFFFFFFFFFF
+    digest = hashlib.blake2b(struct.pack("<QQ", int(draw_seed) & 0xFFFFFFFFFFFFFFFF, attempt),
+                             digest_size=8, person=b"expand-retry").digest()
+    return struct.unpack("<Q", digest)[0]
+
+
+def single_draw_seed(base_draw_seed: int, semantic_seed: int) -> int:
+    """Draw seed of the one answer that ``anchored`` draws for a ``semantic_seed`` outside the first block."""
+    digest = hashlib.blake2b(struct.pack("<QQ", int(base_draw_seed) & 0xFFFFFFFFFFFFFFFF,
+                                         int(semantic_seed) & 0xFFFFFFFFFFFFFFFF),
+                             digest_size=8, person=b"expand-anchored").digest()
+    return struct.unpack("<Q", digest)[0]
+
+
+def marker_slot(semantic_seed: int, pool_mode: str, pool_size: int, index: int) -> int:
+    """Pool slot of marker ``index``.
+
+    Every marker uses ``seed mod pool_size`` for the first ``pool_size`` seeds. Outside ``independent_blocks``,
+    higher digits of the seed then move the later markers against the first one, so that ``pool_size ** n``
+    consecutive seeds reach every combination of ``n`` markers.
+    """
+    _, slot = block_address(semantic_seed, pool_mode, pool_size)
+    if index == 0 or pool_mode == "independent_blocks":
+        return slot
+    seed = int(semantic_seed) & 0xFFFFFFFFFFFFFFFF
+    return (seed + seed // pool_size ** index) % pool_size
+
+
 def block_address(semantic_seed: int, pool_mode: str, pool_size: int) -> tuple[int, int]:
     """Return ``(block_id, slot_in_block)`` in ``O(1)`` time for any 64-bit ``semantic_seed``."""
     if pool_mode not in POOL_MODES:
@@ -115,19 +153,21 @@ def block_address(semantic_seed: int, pool_mode: str, pool_size: int) -> tuple[i
     seed = int(semantic_seed)
     if seed < 0:
         seed &= 0xFFFFFFFFFFFFFFFF
-    if pool_mode == "fixed_8":
+    if pool_mode in ("fixed_8", "anchored"):
         return 0, seed % pool_size
     return seed // pool_size, seed % pool_size
 
 
+def gumbel_row(draw_seed: int, slot: int, vocab_size: int) -> torch.Tensor:
+    """Row ``slot`` of the ``enumeration.noise`` CPU Gumbel table (device- and batch-independent)."""
+    seed_i = (int(draw_seed) * 1000 + int(slot)) & 0x7FFFFFFFFFFFFFFF
+    row = torch.rand(vocab_size, generator=torch.Generator().manual_seed(seed_i), dtype=torch.float32)
+    return row.clamp_(1e-7, 1 - 1e-7).log_().neg_().log_().neg_()
+
+
 def gumbel_table(draw_seed: int, seeds: int, vocab_size: int) -> torch.Tensor:
-    """Exact ``enumeration.noise`` CPU Gumbel table (device- and batch-independent)."""
-    rows = []
-    for s in range(seeds):
-        seed_i = (int(draw_seed) * 1000 + s) & 0x7FFFFFFFFFFFFFFF
-        g = torch.Generator().manual_seed(seed_i)
-        rows.append(torch.rand(vocab_size, generator=g, dtype=torch.float32))
-    return torch.stack(rows).clamp_(1e-7, 1 - 1e-7).log_().neg_().log_().neg_()
+    """The first ``seeds`` rows of the noise table."""
+    return torch.stack([gumbel_row(draw_seed, s, vocab_size) for s in range(seeds)])
 
 
 @dataclass(frozen=True)
@@ -277,15 +317,16 @@ def parse_markers(
                     bmap[close_pos + 2] = out_len
                     i = close_pos + 2
                     continue
-                m_start = out_len
+                # Whitespace just inside the brackets stays in the prompt but is not part of the phrase.
+                m_start = out_len + len(inner) - len(inner.lstrip())
                 bmap[i] = out_len
                 bmap[i + 1] = out_len
                 emit(inner, i + 2, close_pos)
-                m_end = out_len
+                m_end = m_start + len(inner.strip())
                 bmap[close_pos] = out_len
                 bmap[close_pos + 1] = out_len
                 bmap[close_pos + 2] = out_len
-                markers.append(MarkerSpan(index=len(markers), phrase=inner, start=m_start, end=m_end))
+                markers.append(MarkerSpan(index=len(markers), phrase=inner.strip(), start=m_start, end=m_end))
                 i = close_pos + 2
                 continue
             if text.startswith(CLOSE_MARK, i):
@@ -302,6 +343,11 @@ def parse_markers(
         warnings=tuple(warnings),
         boundary_map=tuple(bmap),
     )
+
+
+def has_markers(text: str) -> bool:
+    """True when ``text`` contains at least one well-formed ``[[phrase]]``."""
+    return OPEN_MARK in text and bool(parse_markers(text).markers)
 
 
 def remap_spans(
@@ -412,6 +458,8 @@ def _structural_sig_of(value: Any, *, _depth: int = 0, _seen: set[int] | None = 
         return ("V", type(value).__name__, value), True
     if _depth > 12:
         return ("DEPTH", type(value).__qualname__, id(value)), False
+    if isinstance(value, (torch.dtype, torch.device)):
+        return ("V", type(value).__name__, str(value)), True
     seen = set() if _seen is None else _seen
     vid = id(value)
     if vid in seen:
@@ -472,11 +520,19 @@ def _structural_sig_of(value: Any, *, _depth: int = 0, _seen: set[int] | None = 
             return ("FP", f_sig, a_sig, k_sig), (f_ok and a_ok and k_ok)
         finally:
             seen.discard(vid)
-    if isinstance(value, torch.nn.Module):
-        return ("NN", type(value).__module__, type(value).__qualname__, vid), False
-    if callable(value):
-        return ("C", getattr(value, "__module__", ""), getattr(value, "__qualname__", ""), vid), False
-    return ("O", type(value).__module__, type(value).__qualname__, vid), False
+    # Opaque payloads are keyed by a token that dies with the object: id() alone returns for a later object.
+    # The third element of a "?" signature marks a payload that cannot be tracked at all.
+    tok, _ = _object_scope_token(value, "o")
+    kind = "C" if callable(value) else "O"
+    name = getattr(value, "__qualname__", type(value).__qualname__)
+    return ((kind, str(name), tok) if tok is not None else ("?", str(name), vid)), False
+
+
+def _untrackable(sig: Any) -> bool:
+    """True when a structural signature holds a payload without a lifetime-safe identity."""
+    if not isinstance(sig, tuple):
+        return False
+    return (len(sig) == 3 and sig[0] == "?") or any(_untrackable(part) for part in sig)
 
 
 def _patch_structural_signature(patcher: object | None) -> tuple[Any, bool]:
@@ -508,6 +564,13 @@ def _patch_structural_signature(patcher: object | None) -> tuple[Any, bool]:
     if current_hooks is not None:
         ch_tok, _ = _object_scope_token(current_hooks, "ch")
         parts.append(("CH", ch_tok if ch_tok is not None else f"id:{id(current_hooks)}"))
+        ok = False
+    forced_hooks = getattr(patcher, "forced_hooks", None)
+    if forced_hooks is not None:
+        # Applied at load even without a CLIP schedule, and not covered by patches_uuid.
+        hooks = getattr(forced_hooks, "hooks", None)
+        items = [(h, getattr(h, "strength", None)) for h in hooks] if isinstance(hooks, (list, tuple)) else [forced_hooks]
+        parts.append(("FH", _structural_sig_of(items)[0]))
         ok = False
     return tuple(parts), ok
 
@@ -702,7 +765,8 @@ def prefix_cache_key(
     cond_stage_model: object,
     identity: ModelIdentity,
     prefix_ids: Sequence[int],
-) -> tuple[str, str, str, str, str, str]:
+    device: str = "",
+) -> tuple[str, ...]:
     """In-memory prefix KV cache key isolating distinct checkpoints and ``CLIP.clone()`` LoRA stacks."""
     ids_hash = hashlib.sha256(json.dumps(list(prefix_ids)).encode("ascii")).hexdigest()
     scope = identity.model_scope or f"id:{id(cond_stage_model)}"
@@ -714,6 +778,7 @@ def prefix_cache_key(
         identity.execution_dtype,
         _sha256_json(dict(identity.tokenizer_options)),
         ids_hash,
+        device,
     )
 
 
@@ -723,14 +788,14 @@ def _pool_cache_payload(
     block_id: int,
     draw_seed: int,
     prompt_text: str,
-    marker_span: tuple[int, int],
     phrase: str,
+    single: Mapping[str, Any] | None,
     model_fields: Mapping[str, Any],
 ) -> str:
     return _sha256_json(
         {
             "algo_version": ALGO_VERSION,
-            "pool_mode": cfg.pool_mode,
+            "single": dict(single) if single else None,
             "pool_size": cfg.pool_size,
             "block_id": block_id,
             "draw_seed": draw_seed,
@@ -745,7 +810,6 @@ def _pool_cache_payload(
             "reject_duplicates": cfg.reject_duplicates,
             "max_retries": cfg.max_retries,
             "prompt_text": prompt_text,
-            "marker_span": list(marker_span),
             "phrase": phrase,
             "model": dict(model_fields),
         }
@@ -758,9 +822,9 @@ def pool_cache_key(
     block_id: int,
     draw_seed: int,
     prompt_text: str,
-    marker_span: tuple[int, int],
     phrase: str,
     identity: ModelIdentity,
+    single: Mapping[str, Any] | None = None,
 ) -> str:
     """Persistent SHA-256 key when ``persistent_cacheable`` else lifetime-safe in-memory key."""
     fields = identity.disk_fields() if identity.persistent_cacheable else identity.memory_fields()
@@ -769,8 +833,8 @@ def pool_cache_key(
         block_id=block_id,
         draw_seed=draw_seed,
         prompt_text=prompt_text,
-        marker_span=marker_span,
         phrase=phrase,
+        single=single,
         model_fields=fields,
     )
 
@@ -831,7 +895,7 @@ class PrefixKVCache:
 class PoolCache:
     """Thread-safe bounded LRU candidate-pool cache with optional atomic JSON disk store."""
 
-    DISK_SCHEMA_VERSION = "1.0"
+    DISK_SCHEMA_VERSION = "1.1"
 
     def __init__(self, max_entries: int = 256, disk_dir: Path | None = None):
         if max_entries < 1:
@@ -866,18 +930,22 @@ class PoolCache:
                 return None
             try:
                 payload = json.loads(path.read_text("utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 return None
-            if payload.get("schema_version") != self.DISK_SCHEMA_VERSION or payload.get("key") != key:
+            if not isinstance(payload, dict) or payload.get("schema_version") != self.DISK_SCHEMA_VERSION or payload.get("key") != key:
                 return None
             entries = payload.get("entries")
-            if not isinstance(entries, list):
+            if not isinstance(entries, list) or not all(
+                isinstance(e, dict) and isinstance(e.get("answer"), str) and isinstance(e.get("ids"), list) for e in entries
+            ):
                 return None
             self._remember_locked(key, entries)
             return [dict(e) for e in entries]
 
     def _remember_locked(self, key: str, entries: Sequence[Mapping[str, Any]], scope: str | None = None, owner: object | None = None) -> None:
         copied = [dict(e) for e in entries]
+        if key in self._items and len(self._items[key]) > len(copied):
+            return  # another thread already stored a longer pool of the same deterministic answers
         if key in self._items:
             self._items.move_to_end(key)
             self._items[key] = copied
@@ -942,37 +1010,18 @@ class PoolCache:
 
 _DEFAULT_PREFIX_CACHE = PrefixKVCache(max_entries=8)
 _DEFAULT_POOL_CACHE = PoolCache(max_entries=256)
-_DEFAULT_GUMBEL_CACHE: OrderedDict[tuple[int, int, int], torch.Tensor] = OrderedDict()
-_GUMBEL_LOCK = threading.RLock()
 
 
 def clear_caches() -> None:
-    """Release all cached prefix KV states, candidate pools, vocab masks, and CPU Gumbel tables."""
+    """Release all cached prefix KV states, candidate pools, and vocab masks."""
     _DEFAULT_PREFIX_CACHE.clear()
     _DEFAULT_POOL_CACHE.clear()
-    with _GUMBEL_LOCK:
-        _DEFAULT_GUMBEL_CACHE.clear()
     with _VOCAB_LOCK:
         _VOCAB_MASK_CACHE.clear()
         _VOCAB_FINALIZERS.clear()
     with _PATCH_DIGEST_LOCK:
         _PATCH_DIGEST_CACHE.clear()
         _PATCH_DIGEST_FINALIZERS.clear()
-
-
-def _cached_gumbel(draw_seed: int, seeds: int, vocab_size: int) -> torch.Tensor:
-    key = (int(draw_seed) & 0xFFFFFFFFFFFFFFFF, int(seeds), int(vocab_size))
-    with _GUMBEL_LOCK:
-        table = _DEFAULT_GUMBEL_CACHE.get(key)
-        if table is not None:
-            _DEFAULT_GUMBEL_CACHE.move_to_end(key)
-            return table
-    table = gumbel_table(key[0], key[1], key[2])
-    with _GUMBEL_LOCK:
-        while len(_DEFAULT_GUMBEL_CACHE) >= 8:
-            _DEFAULT_GUMBEL_CACHE.popitem(last=False)
-        _DEFAULT_GUMBEL_CACHE[key] = table
-    return table
 
 
 # ---------------------------------------------------------------------------
@@ -987,16 +1036,16 @@ def _qwen_wrapper(tokenizer):
     return hf_tok
 
 
-def effective_template(tokenizer, tokenizer_options: Mapping[str, Any] | None = None) -> tuple[str, str]:
-    """Return ``(prefix, suffix)`` matching ``Qwen3VLTokenizer.tokenize_with_weights``."""
-    opts = tokenizer_options or {}
-    tpl = opts.get("llama_template") or getattr(tokenizer, "llama_template", None)
+def effective_template(tokenizer) -> tuple[str, str]:
+    """``(prefix, suffix)`` around the user text in ``Qwen3VLTokenizer.tokenize_with_weights``.
+
+    ``CLIP.tokenizer_options`` do not reach the template in ComfyUI; ``resolve_and_tokenize`` compares the
+    result with ``clip.tokenize`` before it is used.
+    """
+    tpl = getattr(tokenizer, "llama_template", None)
     if not isinstance(tpl, str) or tpl.count("{}") != 1:
         raise ValueError("unsupported Krea 2 tokenizer template for semantic expansion")
     prefix, suffix = tpl.split("{}")
-    system_prompt = opts.get("system_prompt") or ""
-    if system_prompt and "<|im_start|>user" in prefix:
-        prefix = "<|im_start|>system\n" + system_prompt + "<|im_end|>\n" + prefix[prefix.index("<|im_start|>user"):]
     return prefix, suffix
 
 
@@ -1241,6 +1290,7 @@ def _model_identity(
 
     uuid_str = str(getattr(patcher, "patches_uuid", "") or "")
     struct_sig, struct_ok = _patch_structural_signature(patcher)
+    in_mem_ok = in_mem_ok and not _untrackable(struct_sig)
     # Pure Python metadata key: zero CPU tensor transfers, zero NumPy conversions, catches object patches & _version edits.
     patch_in_mem_key = _sha256_json((uuid_str, struct_sig)) if struct_sig else _sha256_json(())
 
@@ -1423,7 +1473,7 @@ class ComfyQwen3VLBackend:
             t0.record()
         wall0 = time.perf_counter()
 
-        gumbel = _cached_gumbel(draw_seed, cfg.seeds, self.vocab_size).to(self.device)
+        gumbel = gumbel_row(draw_seed, slot_idx, self.vocab_size).to(self.device)
         moved = _prompt_shift(phrase, self.vocab_size)
         steps = cfg.answer_tokens + 1
         x = torch.tensor([list(tail_ids)], device=self.device, dtype=torch.long)
@@ -1446,7 +1496,7 @@ class ComfyQwen3VLBackend:
                 values, which = log_probs.topk(top_k, -1)
                 if cfg.heat:
                     g_idx = (which + moved + 7919 * k) % self.vocab_size
-                    g = gumbel[slot_idx, g_idx]
+                    g = gumbel[g_idx]
                     scores = values / cfg.heat + g
                     scores = scores.masked_fill(values < values[:, :1] + float(np.log(cfg.gate)), -torch.inf)
                     best_i = int(scores.argmax(-1).item())
@@ -1529,6 +1579,13 @@ class ExpansionReport:
     semantic_seed: int = 0
     reject_duplicates: bool = False
 
+    def summary(self) -> list[str]:
+        """One readable line per marker (or the bypass reason), then the warnings."""
+        lines = [f"{e.phrase} \u2192 {'(unchanged)' if e.falls_back else e.answer}" for e in self.entries]
+        if self.bypassed_reason:
+            lines.append(f"not expanded: {self.bypassed_reason.replace('_', ' ')}")
+        return [*lines, *(f"warning: {w}" for w in self.warnings)]
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "algo_version": ALGO_VERSION,
@@ -1540,6 +1597,7 @@ class ExpansionReport:
             "token_spliced": self.token_spliced,
             "cache_hits": self.cache_hits,
             "total_candidate_seconds": round(self.total_candidate_seconds, 4),
+            "summary": self.summary(),
             "warnings": list(self.warnings),
             "entries": [
                 {
@@ -1638,7 +1696,7 @@ def _splice_tokens_direct(
     for m, pick in zip(markers, chosen):
         between = clean_text[cursor : m.start]
         if pick is None:
-            seg_prefix += between + m.phrase
+            seg_prefix += _escape_roundtrip(between + m.phrase)
             p_start = user_len + len(between)
             p_end = p_start + len(m.phrase)
             user_parts.append(between + m.phrase)
@@ -1673,9 +1731,61 @@ def _splice_tokens_direct(
     return ids, "".join(user_parts), tuple(insertions), tuple(phrase_spans), tuple(cand_spans)
 
 
-def _escape_safe_for_alignment(text: str) -> bool:
-    """True when ``text`` contains no ComfyUI escape sequences or chat-template specials."""
-    return "\\(" not in text and "\\)" not in text and "<|" not in text
+def splice_candidates(hf_tok, prefix: str, suffix: str, text: str,
+                      candidates: Sequence[tuple[int, int, Sequence[int]]]) -> list[int]:
+    """Token ids of templated ``text`` whose ``(start, end, ids)`` candidate spans keep their own token ids."""
+    ids: list[int] = []
+    head, cursor = prefix, 0
+    for start, end, cand_ids in sorted(candidates):
+        ids.extend(_raw_encode_ids(hf_tok, head + _escape_roundtrip(text[cursor:start])))
+        ids.extend(int(t) for t in cand_ids)
+        head, cursor = "", end
+    ids.extend(_raw_encode_ids(hf_tok, head + _escape_roundtrip(text[cursor:]) + suffix))
+    return ids
+
+
+def tokenize_edited(clip, text: str, edits: Sequence[Mapping[str, Any]], report: "ExpansionReport"):
+    """Tokens of an edited copy of ``report.expanded_text`` that keep the inserted candidate ids.
+
+    ``edits`` are ``{"start", "end", "inserted"}`` in coordinates of the expanded text. A candidate that an
+    edit touches is tokenized as ordinary text.
+    """
+    kept = []
+    for e in report.entries:
+        a, b = e.candidate_span
+        if e.falls_back or any(x["start"] < b and x["end"] > a for x in edits):
+            continue
+        shift = sum(len(x["inserted"]) - (x["end"] - x["start"]) for x in edits if x["end"] <= a)
+        kept.append((a + shift, b + shift, e.answer_ids))
+    if not kept:
+        return clip.tokenize(text)
+    prefix, suffix = effective_template(clip.tokenizer)
+    ids = splice_candidates(_qwen_wrapper(clip.tokenizer), prefix, suffix, text, kept)
+    return {TOKENIZER_KEY: [[(t, 1.0) for t in ids]]}
+
+
+def _usable_text(text: str) -> bool:
+    """True when an answer can enter the prompt as plain text: no escapes, no template text, NFC."""
+    return ("\\(" not in text and "\\)" not in text and "<|" not in text
+            and unicodedata.normalize("NFC", text) == text)
+
+
+def _check_interrupt() -> None:
+    try:
+        import comfy.model_management
+    except ImportError:
+        return
+    comfy.model_management.throw_exception_if_processing_interrupted()
+
+
+def _single_batch_ids(tokens: Any) -> list[int] | None:
+    """Token ids of a plain one-batch, unweighted Krea 2 token dict, else ``None``."""
+    batches = tokens.get(TOKENIZER_KEY) if isinstance(tokens, Mapping) else None
+    if not batches or len(batches) != 1 or len(tokens) != 1:
+        return None
+    if any(isinstance(p[0], bool) or not isinstance(p[0], int) or p[1] != 1.0 for p in batches[0]):
+        return None
+    return [int(p[0]) for p in batches[0]]
 
 
 def resolve_and_tokenize(
@@ -1692,98 +1802,78 @@ def resolve_and_tokenize(
 
     When ``cfg.enabled`` is ``False``, callers skip this function completely for zero overhead.
     """
-    original_text = text
-    tok_opts = dict(getattr(clip, "tokenizer_options", None) or {})
-    if not cfg.enabled:
-        tokens = clip.tokenize(text)
-        return tokens, text, ExpansionReport(
-            enabled=False, bypassed_reason="disabled", original_prompt=original_text,
-            expanded_text=text, token_spliced=False, entries=(), warnings=(),
-            cache_hits=0, total_candidate_seconds=0.0, pool_mode=cfg.pool_mode,
-            semantic_seed=cfg.semantic_seed, reject_duplicates=cfg.reject_duplicates,
-        )
-    if _has_multimodal_marker(text, tok_opts):
-        tokens = clip.tokenize(text)
-        return tokens, text, ExpansionReport(
-            enabled=True, bypassed_reason="multimodal_inputs_active", original_prompt=original_text,
-            expanded_text=text, token_spliced=False, entries=(),
-            warnings=("semantic expansion bypassed: multimodal image inputs are not supported",),
-            cache_hits=0, total_candidate_seconds=0.0, pool_mode=cfg.pool_mode,
-            semantic_seed=cfg.semantic_seed, reject_duplicates=cfg.reject_duplicates,
-        )
-    if _has_scheduled_hooks(clip):
-        tokens = clip.tokenize(text)
-        return tokens, text, ExpansionReport(
-            enabled=True, bypassed_reason="scheduled_clip_hooks_active", original_prompt=original_text,
-            expanded_text=text, token_spliced=False, entries=(),
-            warnings=("semantic expansion bypassed: scheduled CLIP hooks produce time-varying encoder states",),
-            cache_hits=0, total_candidate_seconds=0.0, pool_mode=cfg.pool_mode,
-            semantic_seed=cfg.semantic_seed, reject_duplicates=cfg.reject_duplicates,
+    def plain(reason: str, clean: str, *, enabled: bool = True, warnings: Sequence[str] = (),
+              boundary_map: tuple[int, ...] = (), tokens=None):
+        return clip.tokenize(clean) if tokens is None else tokens, clean, ExpansionReport(
+            enabled=enabled, bypassed_reason=reason, original_prompt=text, expanded_text=clean,
+            token_spliced=False, entries=(), warnings=tuple(warnings), cache_hits=0, total_candidate_seconds=0.0,
+            boundary_map=boundary_map, pool_mode=cfg.pool_mode, semantic_seed=cfg.semantic_seed,
+            reject_duplicates=cfg.reject_duplicates,
         )
 
+    if not cfg.enabled:
+        return plain("disabled", text, enabled=False)
+    tok_opts = dict(getattr(clip, "tokenizer_options", None) or {})
     parsed = parse_markers(
         text,
         protected=protected_spans,
         max_marked_phrases=cfg.max_marked_phrases,
         on_malformed=cfg.on_malformed,
     )
-    if not parsed.markers:
-        tokens = clip.tokenize(parsed.clean_text)
-        return tokens, parsed.clean_text, ExpansionReport(
-            enabled=True, bypassed_reason="no_markers", original_prompt=original_text,
-            expanded_text=parsed.clean_text, token_spliced=False, entries=(),
-            warnings=parsed.warnings, cache_hits=0, total_candidate_seconds=0.0,
-            boundary_map=parsed.boundary_map, pool_mode=cfg.pool_mode,
-            semantic_seed=cfg.semantic_seed, reject_duplicates=cfg.reject_duplicates,
-        )
 
+    def bypass(reason: str, why: str = "", tokens=None):
+        # The marker syntax is always removed, so that brackets never reach the image model.
+        extra = (f"semantic expansion bypassed: {why}",) if why and parsed.markers else ()
+        return plain(reason, parsed.clean_text, warnings=(*parsed.warnings, *extra),
+                     boundary_map=parsed.boundary_map, tokens=tokens)
+
+    if not parsed.markers:
+        return bypass("no_markers")
+    if _has_multimodal_marker(text, tok_opts):
+        return bypass("multimodal_inputs_active", "multimodal image inputs are not supported")
+    if _has_scheduled_hooks(clip):
+        return bypass("scheduled_clip_hooks_active", "scheduled CLIP hooks produce time-varying encoder states")
     hf_tok = _qwen_wrapper(clip.tokenizer)
     if hf_tok is None:
-        tokens = clip.tokenize(parsed.clean_text)
-        return tokens, parsed.clean_text, ExpansionReport(
-            enabled=True, bypassed_reason="unsupported_tokenizer", original_prompt=original_text,
-            expanded_text=parsed.clean_text, token_spliced=False, entries=(),
-            warnings=(*parsed.warnings, "semantic expansion bypassed: CLIP does not expose Krea 2 Qwen3-VL tokenizer"),
-            cache_hits=0, total_candidate_seconds=0.0, boundary_map=parsed.boundary_map,
-            pool_mode=cfg.pool_mode, semantic_seed=cfg.semantic_seed, reject_duplicates=cfg.reject_duplicates,
-        )
+        return bypass("unsupported_tokenizer", "CLIP does not expose Krea 2 Qwen3-VL tokenizer")
 
-    prefix, suffix = effective_template(clip.tokenizer, tok_opts)
+    prefix, suffix = effective_template(clip.tokenizer)
+    plain_tokens = clip.tokenize(parsed.clean_text)
+    if _single_batch_ids(plain_tokens) != _raw_encode_ids(hf_tok, prefix + _escape_roundtrip(parsed.clean_text) + suffix):
+        return bypass("unsupported_tokenization",
+                      "this prompt or CLIP uses its own chat template, embeddings, padding or token weights",
+                      tokens=plain_tokens)
+
     p_cache = _DEFAULT_PREFIX_CACHE if prefix_cache is None else prefix_cache
     c_cache = _DEFAULT_POOL_CACHE if pool_cache is None else pool_cache
-
-    probe_tokens = None
+    te_model = getattr(clip, "cond_stage_model", None)
     probed = _probe_model_dtypes(clip) if backend_factory is None else None
     backend = None
     prefix_kv = None
-    head_ids = None
+    head_ids: list[int] = []
     start_str = prefix + cfg.wish
 
-    def _ensure_probe_tokens():
-        nonlocal probe_tokens
-        if probe_tokens is None:
-            probe_tokens = clip.tokenize(parsed.clean_text)
-        return probe_tokens
+    def make_backend():
+        if backend_factory is None and hasattr(clip, "load_model"):
+            clip.load_model(plain_tokens)
+        return (backend_factory or ComfyQwen3VLBackend)(clip, hf_tok)
 
     if probed is not None:
         exec_dtype, te_prec = probed
     else:
-        if backend_factory is None and hasattr(clip, "load_model"):
-            clip.load_model(_ensure_probe_tokens())
-        backend = (backend_factory or ComfyQwen3VLBackend)(clip, hf_tok)
+        backend = make_backend()
         exec_dtype, te_prec = backend.execution_dtype(), backend.te_precision
 
-    need_disk = c_cache.disk_dir is not None
-    identity = _model_identity(clip, prefix, suffix, exec_dtype, te_prec, need_persistent_digest=need_disk)
-    block_id, slot = block_address(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size)
-    b_draw_seed = block_draw_seed(cfg.draw_seed, block_id)
+    identity = _model_identity(clip, prefix, suffix, exec_dtype, te_prec,
+                               need_persistent_digest=c_cache.disk_dir is not None)
+    can_cache = identity.in_memory_cacheable or identity.persistent_cacheable
+    # The request shows the prompt as the encoder receives it, without ComfyUI escapes.
+    picture = _escape_roundtrip(parsed.clean_text)
 
     def ensure_backend_and_prefix():
         nonlocal backend, prefix_kv, head_ids
         if backend is None:
-            if backend_factory is None and hasattr(clip, "load_model"):
-                clip.load_model(_ensure_probe_tokens())
-            backend = (backend_factory or ComfyQwen3VLBackend)(clip, hf_tok)
+            backend = make_backend()
         if prefix_kv is None:
             sample_texts = [
                 _raw_encode_ids(hf_tok, start_str + " " + cfg.request_template.format(picture=m.phrase, phrase=m.phrase, out=out) + suffix)
@@ -1791,241 +1881,194 @@ def resolve_and_tokenize(
                 for out in ("", " It is not x.")
             ]
             head_ids = longest_common_prefix(sample_texts, len(_raw_encode_ids(hf_tok, start_str)))
-            pk_key = prefix_cache_key(getattr(clip, "cond_stage_model", None), identity, head_ids)
+            pk_key = prefix_cache_key(te_model, identity, head_ids, str(getattr(backend, "device", "")))
             prefix_kv = p_cache.get(pk_key) if identity.in_memory_cacheable else None
             if prefix_kv is None:
                 prefix_kv = backend.build_prefix(head_ids)
                 if identity.in_memory_cacheable:
-                    p_cache.put(pk_key, prefix_kv, cond_stage_model=getattr(clip, "cond_stage_model", None))
-        return backend, prefix_kv, head_ids
+                    p_cache.put(pk_key, prefix_kv, cond_stage_model=te_model)
+        return backend, prefix_kv
 
-    def request_tail_ids(picture: str, phrase: str, excluded: Sequence[str]) -> list[int]:
-        _, _, h_ids = ensure_backend_and_prefix()
-        out = _format_without(excluded, cfg.exclusion_template)
-        req = cfg.request_template.format(picture=picture, phrase=phrase, out=(" " + out) if out else "") + suffix
-        full = _raw_encode_ids(hf_tok, start_str + " " + req)
-        if full[: len(h_ids)] != h_ids:
+    generated_seconds = 0.0
+
+    def draw(phrase: str, idx: int, draw_seed: int, earlier: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """One pool entry behind the exclusion list of the ``earlier`` entries."""
+        nonlocal generated_seconds
+        excluded: dict[str, str] = {}
+        for e in earlier:
+            if not e.get("unfinished"):
+                excluded.setdefault(_norm_words(str(e["answer"])), str(e["answer"]))
+        active_backend, active_kv = ensure_backend_and_prefix()
+        out = _format_without(list(excluded.values()), cfg.exclusion_template)
+        request = cfg.request_template.format(
+            picture=picture, phrase=_escape_roundtrip(phrase), out=(" " + out) if out else "") + suffix
+        full = _raw_encode_ids(hf_tok, start_str + " " + request)
+        if full[: len(head_ids)] != head_ids:
             raise ValueError("stored instruction-prefix rows do not match this request")
-        return full[len(h_ids) :]
 
-    current_text = parsed.clean_text
-    shift = 0
-    chosen_for_splice: list[tuple[str, tuple[int, ...]] | None] = []
-    meta_rows: list[dict[str, Any]] = []
-    warnings = list(parsed.warnings)
-    cache_hits = 0
-    total_sec = 0.0
-
-    for m in parsed.markers:
-        span_in_current = (m.start + shift, m.end + shift)
-        ck = pool_cache_key(
-            cfg=cfg,
-            block_id=block_id,
-            draw_seed=b_draw_seed,
-            prompt_text=current_text,
-            marker_span=span_in_current,
-            phrase=m.phrase,
-            identity=identity,
-        )
-        can_mem = identity.in_memory_cacheable or identity.persistent_cacheable
-        cached = (
-            c_cache.get(ck, allow_disk=identity.persistent_cacheable)
-            if can_mem
-            else None
-        )
-        if cached is not None and len(cached) > slot:
-            entries = cached
-            hit = True
-            cache_hits += 1
+        seconds = 0.0
+        saw_duplicate = saw_unfinished = False
+        best: dict[str, Any] | None = None  # last usable duplicate
+        max_attempts = 1 + (cfg.max_retries if cfg.reject_duplicates else 0)
+        for attempt in range(max_attempts):
+            _check_interrupt()
+            got = active_backend.generate(
+                active_kv, full[len(head_ids):], phrase, idx, retry_draw_seed(draw_seed, attempt), cfg)
+            seconds += float(got.get("seconds", 0.0))
+            answer = str(got.get("text", UNFINISHED))
+            ids = [int(t) for t in got.get("ids", ())]
+            raw = str(got.get("raw_text", _raw_decode(hf_tok, ids) if ids else ""))
+            finished = answer != UNFINISHED and bool(ids)
+            # Control tokens such as <think> decode to text that the encoder would not read back.
+            safe = finished and all(t < SPECIAL_ID_MIN for t in ids) and _usable_text(raw)
+            usable = safe and bool(_norm_words(answer))
+            duplicate = usable and _norm_words(answer) in excluded
+            this = {"answer": answer, "raw_answer": raw, "ids": ids if usable else [], "unfinished": not usable,
+                    "reason": "" if usable else "unfinished" if not finished else
+                              "unsafe" if not safe else "empty"}
+            if usable and duplicate:
+                best = this
+            if not cfg.reject_duplicates or (usable and not duplicate):
+                break
+            saw_duplicate = saw_duplicate or duplicate
+            saw_unfinished = saw_unfinished or not usable
+        settled = usable and not duplicate
+        kept_duplicate = cfg.reject_duplicates and not settled and best is not None
+        if kept_duplicate:
+            this = best
+        if this["unfinished"]:
+            status = "fallback_unfinished"
+        elif not cfg.reject_duplicates:
+            status = "not_checked"
+        elif kept_duplicate:
+            status = "exhausted_kept_duplicate"
         else:
-            entries = list(cached) if cached is not None else []
-            hit = False
-            has_unfinished = any(bool(e.get("unfinished")) for e in entries)
-            while len(entries) <= slot:
-                idx = len(entries)
-                earlier: dict[str, str] = {}
-                for e in entries:
-                    if not e.get("unfinished") and e.get("answer") != UNFINISHED:
-                        norm = _norm_words(str(e["answer"]))
-                        if norm and norm not in earlier:
-                            earlier[norm] = str(e["answer"])
-                excluded = list(earlier.values())
-                excluded_norms = set(earlier.keys())
-                tail_ids = request_tail_ids(current_text, m.phrase, excluded)
+            status = "replaced_duplicate" if saw_duplicate else "recovered_from_unfinished" if saw_unfinished else "unique"
+        generated_seconds += seconds
+        retried = attempt > 0
+        return {
+            "position": idx,
+            **this,
+            "duplicate_rejected": status == "replaced_duplicate",
+            "duplicate_status": status,
+            "duplicate_rejection_attempted": retried and saw_duplicate,
+            "duplicate_rejection_succeeded": status == "replaced_duplicate",
+            "unfinished_retry_attempted": retried and saw_unfinished,
+            "retries_exhausted": cfg.reject_duplicates and not settled,
+            "attempts": attempt + 1,
+            "seconds": seconds,
+        }
 
-                attempts = 0
-                dup_attempted = False
-                unfin_attempted = False
-                retries_exhausted = False
-                final_unfin = False
-                final_is_dup = False
-                final_unsafe = False
-                ans = UNFINISHED
-                ids_out: list[int] = []
-                raw_ans = ""
-                got: dict[str, Any] = {}
-                max_attempts = 1 + (cfg.max_retries if cfg.reject_duplicates else 0)
-                for attempt in range(max_attempts):
-                    attempts = attempt + 1
-                    attempt_seed = b_draw_seed if attempt == 0 else block_draw_seed(b_draw_seed, attempt)
-                    active_backend, active_kv, _ = ensure_backend_and_prefix()
-                    got = active_backend.generate(active_kv, tail_ids, m.phrase, idx, attempt_seed, cfg)
-                    ans = str(got.get("text", UNFINISHED))
-                    ids_out = [int(t) for t in got.get("ids", ()) if int(t) < SPECIAL_ID_MIN]
-                    raw_ans = str(got.get("raw_text", _raw_decode(hf_tok, ids_out) if ids_out else ""))
-                    is_unsafe = bool(ans != UNFINISHED and ids_out and not _escape_safe_for_alignment(raw_ans))
-                    is_unfin = (ans == UNFINISHED) or (not ids_out) or is_unsafe
-                    is_dup = (not is_unfin) and (_norm_words(ans) in excluded_norms)
-                    if not cfg.reject_duplicates:
-                        final_unfin = is_unfin
-                        final_is_dup = is_dup
-                        final_unsafe = is_unsafe
-                        break
-                    if not is_unfin and not is_dup:
-                        final_unfin = False
-                        final_is_dup = False
-                        final_unsafe = False
-                        break
-                    if attempt + 1 < max_attempts:
-                        if is_unfin:
-                            unfin_attempted = True
-                        else:
-                            dup_attempted = True
-                    else:
-                        retries_exhausted = True
-                        final_unfin = is_unfin
-                        final_is_dup = is_dup
-                        final_unsafe = is_unsafe
-
-                total_sec += float(got.get("seconds", 0.0))
-                dup_succeeded = bool(cfg.reject_duplicates and dup_attempted and not final_unfin and not final_is_dup)
-                if final_unfin:
-                    dup_status = "fallback_unfinished"
-                    has_unfinished = True
-                    if final_unsafe:
-                        warnings.append(
-                            f"marker {m.index} ({m.phrase!r}) candidate {ans!r} contains escape/template text; fell back"
-                        )
-                elif not cfg.reject_duplicates:
-                    dup_status = "not_checked"
-                elif final_is_dup:
-                    dup_status = "exhausted_kept_duplicate"
-                    warnings.append(
-                        f"marker {m.index} ({m.phrase!r}) slot {idx} exhausted {cfg.max_retries} retry/retries; kept duplicate {ans!r}"
-                    )
-                elif dup_attempted:
-                    dup_status = "replaced_duplicate"
-                elif unfin_attempted:
-                    dup_status = "recovered_from_unfinished"
-                else:
-                    dup_status = "unique"
-
-                entries.append(
-                    {
-                        "position": idx,
-                        "answer": ans,
-                        "raw_answer": raw_ans,
-                        "ids": ids_out,
-                        "unfinished": final_unfin,
-                        "duplicate_rejected": dup_succeeded,
-                        "duplicate_status": dup_status,
-                        "duplicate_rejection_attempted": dup_attempted,
-                        "duplicate_rejection_succeeded": dup_succeeded,
-                        "unfinished_retry_attempted": unfin_attempted,
-                        "retries_exhausted": retries_exhausted,
-                        "attempts": attempts,
-                        "seconds": float(got.get("seconds", 0.0)),
-                    }
-                )
+    def cached(phrase: str, block_id: int, draw_seed: int, size: int, make: Callable[[list], dict[str, Any]],
+               single: Mapping[str, Any] | None = None) -> tuple[list[dict[str, Any]], bool]:
+        """The first ``size`` answers of one deterministic list, extended by ``make(entries)`` where needed."""
+        key = pool_cache_key(cfg=cfg, block_id=block_id, draw_seed=draw_seed, prompt_text=parsed.clean_text,
+                             phrase=phrase, identity=identity, single=single)
+        entries = (c_cache.get(key, allow_disk=identity.persistent_cacheable) if can_cache else None) or []
+        if len(entries) >= size:
+            return entries, True
+        while len(entries) < size:
+            entries.append(make(entries))
+            # Answers are a function of the key, unfinished ones included, so every completed one is kept.
             c_cache.put(
-                ck,
+                key,
                 entries,
-                cacheable=bool(not has_unfinished and can_mem),
-                persist=identity.persistent_cacheable,
+                cacheable=can_cache,
+                persist=identity.persistent_cacheable and not any(e["unfinished"] for e in entries),
                 scope=identity.model_scope if not identity.persistent_cacheable else None,
-                owner=getattr(clip, "cond_stage_model", None) if not identity.persistent_cacheable else None,
+                owner=te_model if not identity.persistent_cacheable else None,
             )
+        return entries, False
 
-        pick = entries[slot]
-        falls_back = bool(pick.get("unfinished") or not pick.get("ids"))
-        if falls_back:
-            chosen_for_splice.append(None)
+    def pool(phrase: str, block_id: int, size: int) -> tuple[list[dict[str, Any]], bool]:
+        seed = block_draw_seed(cfg.draw_seed, block_id)
+        return cached(phrase, block_id, seed, size, lambda entries: draw(phrase, len(entries), seed, entries))
+
+    block_id, _ = block_address(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size)
+    beyond_first_block = cfg.pool_mode == "anchored" and int(cfg.semantic_seed) not in range(cfg.pool_size)
+    warnings = list(parsed.warnings)
+    used_slots: dict[str, set[int]] = {}
+    chosen: list[tuple[str, tuple[int, ...]] | None] = []
+    picks: list[tuple[MarkerSpan, int, dict[str, Any], bool]] = []
+    for m in parsed.markers:
+        # Each marker is asked about the prompt as written, so its pool does not depend on the other choices.
+        slot = marker_slot(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size, m.index)
+        taken = used_slots.setdefault(_norm_words(m.phrase), set())
+        while slot in taken and len(taken) < cfg.pool_size:
+            slot = (slot + 1) % cfg.pool_size  # a repeated phrase shares the pool and takes another entry
+        taken.add(slot)
+        if beyond_first_block:
+            seed = single_draw_seed(cfg.draw_seed, cfg.semantic_seed)
+            anchor = pool(m.phrase, 0, slot)[0][:slot] if slot else []
+            entries, hit = cached(m.phrase, 0, seed, 1, lambda _: draw(m.phrase, slot, seed, anchor),
+                                  single={"slot": slot})
+            pick = entries[0]
         else:
-            raw_ans = str(pick.get("raw_answer", _raw_decode(hf_tok, pick["ids"])))
-            ans_ids = tuple(int(t) for t in pick["ids"])
-            chosen_for_splice.append((raw_ans, ans_ids))
-            after_head = current_text[span_in_current[1] : span_in_current[1] + 1]
-            trailing = "" if after_head in STOP_PUNCT else ","
-            inserted = f", {raw_ans}{trailing}"
-            current_text = current_text[: span_in_current[1]] + inserted + current_text[span_in_current[1] :]
-            shift += len(inserted)
-        meta_rows.append({"marker": m, "pick": pick, "hit": hit, "falls_back": falls_back})
+            entries, hit = pool(m.phrase, block_id, slot + 1)
+            pick = entries[slot]
+        if pick["unfinished"]:
+            chosen.append(None)
+            warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot}: the encoder gave no usable name "
+                            f"({pick.get('reason') or 'unfinished'}); the phrase stays unexpanded")
+        else:
+            chosen.append((str(pick["raw_answer"]), tuple(int(t) for t in pick["ids"])))
+            if pick["duplicate_status"] == "exhausted_kept_duplicate":
+                warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot} exhausted {cfg.max_retries} "
+                                f"retry/retries; kept duplicate {pick['answer']!r}")
+        picks.append((m, slot, pick, hit))
 
     spliced_ids, expanded_text, insertions, phrase_spans, cand_spans = _splice_tokens_direct(
-        hf_tok, prefix, suffix, parsed.clean_text, parsed.markers, chosen_for_splice
+        hf_tok, prefix, suffix, parsed.clean_text, parsed.markers, chosen
     )
-    any_spliced = any(c is not None for c in chosen_for_splice)
-    if not any_spliced:
-        final_tokens = _ensure_probe_tokens()
-        final_text = parsed.clean_text
-    else:
-        final_tokens = {TOKENIZER_KEY: [[(int(tid), 1.0) for tid in spliced_ids]]}
-        final_text = expanded_text
-
+    any_spliced = any(c is not None for c in chosen)
+    final_tokens = {TOKENIZER_KEY: [[(int(tid), 1.0) for tid in spliced_ids]]} if any_spliced else plain_tokens
     final_ids = [int(t[0]) for t in final_tokens[TOKENIZER_KEY][0]]
+
     report_entries = []
-    for row, p_sp, c_sp in zip(meta_rows, phrase_spans, cand_spans):
-        pick = row["pick"]
-        fb = row["falls_back"]
-        p_rows = () if fb else _rows_for_user_span(hf_tok, final_ids, prefix, final_text, p_sp, tokenizer=clip.tokenizer)
-        c_rows = () if fb else _rows_for_user_span(hf_tok, final_ids, prefix, final_text, c_sp, tokenizer=clip.tokenizer)
+    for (m, slot, pick, hit), p_sp, c_sp in zip(picks, phrase_spans, cand_spans):
+        fb = bool(pick["unfinished"])
         report_entries.append(
             ExpansionEntry(
-                index=row["marker"].index,
-                phrase=row["marker"].phrase,
+                index=m.index,
+                phrase=m.phrase,
                 block_id=block_id,
                 slot=slot,
                 answer="" if fb else str(pick["answer"]),
-                raw_answer="" if fb else str(pick.get("raw_answer", "")),
+                raw_answer="" if fb else str(pick["raw_answer"]),
                 answer_ids=() if fb else tuple(int(t) for t in pick["ids"]),
                 falls_back=fb,
-                duplicate_rejected=bool(pick.get("duplicate_rejected", False)),
-                attempts=int(pick.get("attempts", 1)),
-                cache_hit=bool(row["hit"]),
-                seconds=float(pick.get("seconds", 0.0)),
+                duplicate_rejected=pick["duplicate_rejected"],
+                attempts=pick["attempts"],
+                cache_hit=hit,
+                seconds=pick["seconds"],
                 phrase_span=p_sp,
                 candidate_span=c_sp,
-                phrase_rows=p_rows,
-                candidate_rows=c_rows,
-                duplicate_status=str(pick.get("duplicate_status", "not_checked")),
-                duplicate_rejection_attempted=bool(pick.get("duplicate_rejection_attempted", False)),
-                duplicate_rejection_succeeded=bool(pick.get("duplicate_rejection_succeeded", False)),
-                unfinished_retry_attempted=bool(pick.get("unfinished_retry_attempted", False)),
-                retries_exhausted=bool(pick.get("retries_exhausted", False)),
+                phrase_rows=() if fb else _rows_for_user_span(hf_tok, final_ids, prefix, expanded_text, p_sp, tokenizer=clip.tokenizer),
+                candidate_rows=() if fb else _rows_for_user_span(hf_tok, final_ids, prefix, expanded_text, c_sp, tokenizer=clip.tokenizer),
+                duplicate_status=pick["duplicate_status"],
+                duplicate_rejection_attempted=pick["duplicate_rejection_attempted"],
+                duplicate_rejection_succeeded=pick["duplicate_rejection_succeeded"],
+                unfinished_retry_attempted=pick["unfinished_retry_attempted"],
+                retries_exhausted=pick["retries_exhausted"],
             )
-        )
-
-    for e in report_entries:
-        logger.info(
-            "Krea 2 semantic expand [%d] %r -> %r (mode=%s, block=%d, slot=%d, hit=%s, fb=%s, dup_status=%s, %.3fs)",
-            e.index, e.phrase, e.answer if not e.falls_back else "<fallback>",
-            cfg.pool_mode, e.block_id, e.slot, e.cache_hit, e.falls_back, e.duplicate_status, e.seconds,
         )
 
     report = ExpansionReport(
         enabled=True,
         bypassed_reason=None,
-        original_prompt=original_text,
-        expanded_text=final_text,
+        original_prompt=text,
+        expanded_text=expanded_text,
         token_spliced=any_spliced,
         entries=tuple(report_entries),
         warnings=tuple(warnings),
-        cache_hits=cache_hits,
-        total_candidate_seconds=total_sec,
+        cache_hits=sum(hit for *_, hit in picks),
+        total_candidate_seconds=generated_seconds,
         insertions=insertions,
         boundary_map=parsed.boundary_map,
         pool_mode=cfg.pool_mode,
         semantic_seed=cfg.semantic_seed,
         reject_duplicates=cfg.reject_duplicates,
     )
-    return final_tokens, final_text, report
+    for line in report.summary():
+        logger.info("Krea 2 semantic expand (%s, seed %d): %s", cfg.pool_mode, cfg.semantic_seed, line)
+    return final_tokens, expanded_text, report

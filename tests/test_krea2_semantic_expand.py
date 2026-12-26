@@ -1,7 +1,13 @@
-"""CPU tests for krea2_semantic_expand with real ComfyUI Krea2Tokenizer and semantic_nodes."""
+"""CPU tests for krea2_semantic_expand with the real ComfyUI Krea2Tokenizer and semantic_nodes.
+
+``COMFY_ROOT`` names the ComfyUI checkout. Tests that resolve targets need a ``krea2_semantic`` that reads the
+installed tokenizer; they are skipped where it does not.
+"""
 from __future__ import annotations
 
+import functools
 import gc
+import hashlib
 import importlib.util
 import json
 import math
@@ -11,18 +17,19 @@ import sys
 import tempfile
 import types
 
+import pytest
 import torch
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-if "--cpu" not in sys.argv:
-    sys.argv.append("--cpu")
-if "/home/toor/ComfyUI" not in sys.path:
-    sys.path.insert(0, "/home/toor/ComfyUI")
-
-import comfy.options
-comfy.options.enable_args_parsing()
-from comfy.text_encoders.krea2 import Krea2Tokenizer
-from transformers import AutoTokenizer
+COMFY_ROOT = os.environ.get("COMFY_ROOT")
+if COMFY_ROOT and COMFY_ROOT not in sys.path:
+    sys.path.insert(0, COMFY_ROOT)
+pytest.importorskip("comfy", reason="set COMFY_ROOT to a ComfyUI checkout")
+from comfy.cli_args import args  # noqa: E402
+args.cpu = True
+import comfy.text_encoders.krea2  # noqa: E402
+from comfy.text_encoders.krea2 import Krea2Tokenizer  # noqa: E402
+from transformers import AutoTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PKG_NAME = "slrd_expand_test_pkg"
@@ -45,7 +52,15 @@ def _load_pkg():
 
 
 sem, exp, nodes = _load_pkg()
-RESEARCH_TOK_DIR = "/home/toor/semantic-expansion-runs/hf/hub/models--Qwen--Qwen3-VL-4B-Instruct/snapshots/ebb281ec70b05090aa6165b016eac8ec08e71b17"
+
+
+@functools.lru_cache(maxsize=1)
+def _tokenizer():
+    return Krea2Tokenizer()
+
+
+# The Qwen vocabulary that ComfyUI ships, read by the Hugging Face tokenizer as an independent reference.
+RESEARCH_TOK_DIR = str(Path(comfy.text_encoders.krea2.__file__).with_name("qwen25_tokenizer"))
 
 
 class _FakeModel:
@@ -70,7 +85,7 @@ class _FakeTE:
 
 class _FakeClip:
     def __init__(self, patcher=None, cond_stage_model=None, tokenizer_options=None, use_clip_schedule=False):
-        self.tokenizer = Krea2Tokenizer()
+        self.tokenizer = _tokenizer()
         self.patcher = patcher or _FakePatcher()
         self.cond_stage_model = cond_stage_model or _FakeTE()
         self.tokenizer_metadata = {"name": "Krea2Tokenizer"}
@@ -79,7 +94,8 @@ class _FakeClip:
         self.encode_calls = []
 
     def tokenize(self, text):
-        opts = dict(self.tokenizer_options)
+        # As CLIP.tokenize: the options reach the tokenizer as one keyword.
+        opts = {"tokenizer_options": dict(self.tokenizer_options)} if self.tokenizer_options else {}
         return self.tokenizer.tokenize_with_weights(text, **opts)
 
     def encode_from_tokens_scheduled(self, tokens):
@@ -115,6 +131,57 @@ class _StubBackend:
         return self.answers_fn(phrase, slot_idx, draw_seed, cfg)
 
 
+def _aligned() -> bool:
+    tok = _tokenizer()
+    try:
+        sem._Alignment(tok, tok.tokenize_with_weights("a"), "a")
+    except sem.SemanticUnsupported:
+        return False
+    return True
+
+
+needs_alignment = pytest.mark.skipif(not _aligned(), reason="krea2_semantic cannot read this ComfyUI's tokenizer")
+
+
+def _ids(text):
+    return exp._raw_encode_ids(_tokenizer().qwen3vl_4b.tokenizer, text)
+
+
+def _answers(pick, seconds=0.01):
+    """Stub backend whose answer text is ``pick(phrase, slot, draw_seed)`` or a fixed string."""
+    def answer(ph, sl, ds, cfg):
+        t = pick(ph, sl, ds) if callable(pick) else pick
+        return {"text": t, "raw_text": "" if t == exp.UNFINISHED else t,
+                "ids": [] if t == exp.UNFINISHED else _ids(t), "seconds": seconds}
+    return _StubBackend(answer)
+
+
+def _resolve(text, stub, *, clip=None, pool=None, prefix=None, **cfg):
+    return exp.resolve_and_tokenize(
+        clip or _FakeClip(), text, exp.ExpandConfig(enabled=True, **cfg),
+        prefix_cache=exp.PrefixKVCache() if prefix is None else prefix,
+        pool_cache=exp.PoolCache() if pool is None else pool, backend_factory=lambda c, t: stub)
+
+
+def _encode(monkeypatch, text, stub, clip=None, **kw):
+    real = exp.resolve_and_tokenize
+    with monkeypatch.context() as m:
+        m.setattr(exp, "resolve_and_tokenize", lambda c, t, cfg, **k: real(
+            c, t, cfg, prefix_cache=exp.PrefixKVCache(), pool_cache=exp.PoolCache(),
+            backend_factory=lambda a, b: stub, **k))
+        cond, other, report, clean = nodes.encode_semantic(clip or _FakeClip(), text, semantic_expand=True, **kw)
+    return cond, other, json.loads(report), clean
+
+
+def _record(text, *spans):
+    return json.dumps({
+        "format": "wildcard_provenance", "version": 1, "provider": "test",
+        "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "text_length": len(text),
+        "expansions": [{"id": i, "parent": None, "token": t, "start": text.index(w), "end": text.index(w) + len(w), "text": w}
+                       for i, (t, w) in enumerate(spans)], "untraceable": []})
+
+
+@functools.lru_cache(maxsize=1)
 def _hf():
     return AutoTokenizer.from_pretrained(RESEARCH_TOK_DIR)
 
@@ -135,9 +202,10 @@ def test_validated_reference_constants_and_gumbel_parity():
     assert torch.equal(g1, g_ref)
 
 
+@needs_alignment
 def test_direct_token_id_splice_matches_research_phrase_images_expanded():
     hf = _hf()
-    c_tok = Krea2Tokenizer()
+    c_tok = _tokenizer()
     prefix, suffix = c_tok.llama_template.split("{}")
     cases = [
         ("On grass sits a baby animal beside a bucket.", "a baby animal", "Baby fox"),
@@ -180,8 +248,9 @@ def test_direct_token_id_splice_matches_research_phrase_images_expanded():
         assert list(c_rows) == list(align.rows(cand, c_sp[0][0], c_sp[0][1]))
 
 
+@needs_alignment
 def test_native_vocab_masks_single_line_extraction_and_escaped_parens():
-    c_tok = Krea2Tokenizer()
+    c_tok = _tokenizer()
     backend = c_tok.qwen3vl_4b.tokenizer
     use, ends, breaks = exp.build_vocab_masks(backend, 151936, torch.device("cpu"), tokenizer=c_tok)
     assert bool(breaks[198].item()) and bool(breaks[715].item())
@@ -213,6 +282,7 @@ def test_native_vocab_masks_single_line_extraction_and_escaped_parens():
     assert "(glass)" in align.user
 
 
+@needs_alignment
 def test_disabled_and_unmarked_equivalence_and_ui_widget_order():
     exp.clear_caches()
     clip = _FakeClip()
@@ -256,6 +326,7 @@ def test_repeated_phrase_marker_splices_exact_marked_occurrence():
     assert rep.token_spliced is True
 
 
+@needs_alignment
 def test_inline_weights_and_wildcard_protection_with_candidate_syntax():
     exp.clear_caches()
     hf = _hf()
@@ -358,30 +429,31 @@ def test_o1_64bit_seed_cache_lora_isolation_and_dup_unfinished_handling(tmp_path
     assert rep_d.entries[0].duplicate_rejected is True and rep_d.entries[0].attempts == 3
     assert len(set(seen_seeds[1:])) == 3  # attempt 0, 1, 2 all used distinct draw seeds!
 
-    # Unfinished answer falls back cleanly and never poisons pool cache.
+    # Unfinished answer falls back with a warning; it is a function of the key, so it is kept in memory.
     unf_stub = _StubBackend(lambda ph, sl, ds, cfg: {"text": exp.UNFINISHED, "raw_text": "", "ids": [], "seconds": 0.01})
     pc_u, cc_u = exp.PrefixKVCache(), exp.PoolCache()
     _, clean_u, rep_u = exp.resolve_and_tokenize(
         clip_c, "A [[toy]].", exp.ExpandConfig(enabled=True, semantic_seed=0),
         prefix_cache=pc_u, pool_cache=cc_u, backend_factory=lambda c, t: unf_stub,
     )
-    assert clean_u == "A toy." and rep_u.entries[0].falls_back is True and len(cc_u) == 0
+    assert clean_u == "A toy." and rep_u.entries[0].falls_back is True and len(cc_u) == 1
+    assert any("no usable name" in w for w in rep_u.warnings)
 
 
 def test_multimodal_scheduled_hooks_and_malformed_markers():
     clip_mm = _FakeClip(tokenizer_options={"images": [torch.zeros(1, 3, 8, 8)]})
     _, txt_mm, rep_mm = exp.resolve_and_tokenize(clip_mm, "A [[toy]].", exp.ExpandConfig(enabled=True))
-    assert rep_mm.bypassed_reason == "multimodal_inputs_active" and txt_mm == "A [[toy]]."
+    assert rep_mm.bypassed_reason == "multimodal_inputs_active" and txt_mm == "A toy."
 
     clip_hk = _FakeClip(patcher=_FakePatcher(forced_hooks=object()), use_clip_schedule=True)
     _, txt_hk, rep_hk = exp.resolve_and_tokenize(clip_hk, "A [[toy]].", exp.ExpandConfig(enabled=True))
-    assert rep_hk.bypassed_reason == "scheduled_clip_hooks_active" and txt_hk == "A [[toy]]."
+    assert rep_hk.bypassed_reason == "scheduled_clip_hooks_active" and txt_hk == "A toy."
 
     # Non-JSON-serializable tokenizer metadata never breaks cache key generation.
     clip_obj = _FakeClip()
     clip_obj.tokenizer_metadata = {"extra": object()}
     ident = exp._model_identity(clip_obj, "p", "s", "bf16", "fp8")
-    assert isinstance(exp.pool_cache_key(cfg=exp.ExpandConfig(), block_id=0, draw_seed=1, prompt_text="x", marker_span=(0, 1), phrase="x", identity=ident), str)
+    assert isinstance(exp.pool_cache_key(cfg=exp.ExpandConfig(), block_id=0, draw_seed=1, prompt_text="x", phrase="x", identity=ident), str)
 
     # Malformed marker warning & passthrough
     m = exp.parse_markers("Keep [[]] and [[a [[b]]]] and [[open")
@@ -618,6 +690,7 @@ def test_distinct_checkpoint_isolation_zero_copy_hits_and_adapter_hashing(tmp_pa
     assert len(cc_ev) == 0
 
 
+@needs_alignment
 def test_semantic_selection_v1_forwards_expand_and_policy():
     """PR #30 semantic_selection must forward semantic_expand and preserve policy row targeting."""
     hf = _hf()
@@ -756,14 +829,17 @@ def test_duplicate_retry_outcomes_and_inference_mutation_paths():
     assert "Bulk carrier" in clean_ex and any("exhausted" in w for w in rep_ex.warnings)
     assert len(cc_ex) == 1
 
-    # 5. Duplicate then unfinished retries exhausted -> fallback_unfinished, NOT cached.
+    # 5. Duplicate, then only unfinished retries -> the usable duplicate is kept.
     _c5, clean_fb, rep_fb, cc_fb, _ = _run_seq(["Bulk carrier", "Bulk carrier", exp.UNFINISHED, exp.UNFINISHED])
     e_fb = rep_fb.entries[0]
-    assert e_fb.duplicate_status == "fallback_unfinished" and e_fb.attempts == 3
+    assert e_fb.duplicate_status == "exhausted_kept_duplicate" and e_fb.attempts == 3
     assert e_fb.duplicate_rejection_attempted is True and e_fb.unfinished_retry_attempted is True
-    assert e_fb.duplicate_rejection_succeeded is False and e_fb.duplicate_rejected is False
-    assert e_fb.retries_exhausted is True and e_fb.falls_back is True
-    assert clean_fb == "A ship." and len(cc_fb) == 0
+    assert e_fb.duplicate_rejected is False and e_fb.retries_exhausted is True and e_fb.falls_back is False
+    assert clean_fb == "A ship, Bulk carrier." and len(cc_fb) == 1
+    # Only unfinished answers -> the phrase stays unexpanded, with a warning.
+    _c5, clean_un, rep_un, _, _ = _run_seq(["Bulk carrier"] + [exp.UNFINISHED] * 3)
+    assert rep_un.entries[0].duplicate_status == "fallback_unfinished" and clean_un == "A ship."
+    assert any("no usable name" in w for w in rep_un.warnings)
 
     # 6. Unsafe template/escape token retried cleanly with no spurious fallback warning.
     _c6, clean_us, rep_us, _, _ = _run_seq(["Bulk carrier", "bad <|im_end|> x", "Tugboat"])
@@ -803,7 +879,7 @@ def test_duplicate_retry_outcomes_and_inference_mutation_paths():
         assert r4.cache_hits == 0
         # model_options["transformer_options"] mutation invalidates cache.
         patcher.current_hooks = None
-        patcher.model_options["transformer_options"]["patches"] = {"attn": [object()]}
+        patcher.model_options["transformer_options"]["patches"] = {"attn": [_ids]}
         _, _, r5 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_1)
         assert r5.cache_hits == 0
         # layer_idx change (CLIP.clip_layer) invalidates cache.
@@ -817,3 +893,189 @@ def test_duplicate_retry_outcomes_and_inference_mutation_paths():
         # Unchanged state hits cache cleanly.
         _, _, r8 = exp.resolve_and_tokenize(clip, "A [[ship]].", exp.ExpandConfig(enabled=True, semantic_seed=0), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub_2)
         assert r8.cache_hits == 1
+
+
+def test_seed_control_starts_fixed_and_is_exact_in_javascript():
+    optional = nodes.Krea2SemanticTextEncode.INPUT_TYPES()["optional"]
+    kind, opts = optional["semantic_seed"]
+    # A control that starts as "randomize" would invalidate every cached run, also with the feature off.
+    assert kind == "INT" and opts["control_after_generate"] == "fixed" and opts["max"] == 2 ** 50
+    assert optional["expand_pool_mode"][1]["default"] == "fixed_8"
+
+
+def test_unfinished_slot_does_not_disable_the_pool_cache():
+    stub = _answers(lambda ph, sl, ds: exp.UNFINISHED if sl == 3 else f"kind {sl}x")
+    clip, cc, pc = _FakeClip(), exp.PoolCache(), exp.PrefixKVCache()
+    for _ in range(3):
+        _, clean, rep = _resolve("A [[toy]].", stub, clip=clip, pool=cc, prefix=pc, semantic_seed=7)
+        assert clean == "A toy, kind 7x."
+    assert len(stub.gen_calls) == 8 and rep.cache_hits == 1
+    # The unusable slot keeps its warning on a cache hit.
+    _, clean, rep = _resolve("A [[toy]].", stub, clip=clip, pool=cc, prefix=pc, semantic_seed=3)
+    assert clean == "A toy." and rep.cache_hits == 1 and any("slot 3" in w for w in rep.warnings)
+
+
+def test_answers_without_a_usable_name_fall_back():
+    for answer in ("...", "<think> fox", "fox \\(red\\)", "cafe\u0301"):
+        _, clean, rep = _resolve("A [[toy]].", _answers(answer))
+        assert clean == "A toy." and rep.entries[0].falls_back and rep.warnings, answer
+
+
+def test_retry_noise_and_time_are_separate_and_complete():
+    seeds = {exp.block_draw_seed(exp.DEFAULT_DRAW_SEED, b) for b in range(1, 4)}
+    assert not seeds & {exp.retry_draw_seed(exp.DEFAULT_DRAW_SEED, a) for a in range(4)}
+    texts = iter(["Oak", "Oak", "an oak", "Elm"])
+    _, clean, rep = _resolve("A [[tree]].", _answers(lambda *a: next(texts), seconds=1.0),
+                             semantic_seed=1, reject_duplicates=True)
+    assert clean == "A tree, Elm." and rep.entries[0].attempts == 3
+    assert rep.entries[0].seconds == 3.0 and rep.total_candidate_seconds == 4.0
+
+
+def test_gumbel_row_matches_the_table():
+    table = exp.gumbel_table(20251249, 8, 500)
+    assert all(torch.equal(exp.gumbel_row(20251249, s, 500), table[s]) for s in range(8))
+
+
+def test_two_markers_reach_every_pair_from_two_independent_pools():
+    stub = _answers(lambda ph, sl, ds: f"{ph} {sl}x")
+    clip, cc, pc = _FakeClip(), exp.PoolCache(), exp.PrefixKVCache()
+    pairs = []
+    for seed in range(64):
+        _, _, rep = _resolve("A [[toy]] by [[a tree]].", stub, clip=clip, pool=cc, prefix=pc, semantic_seed=seed)
+        pairs.append(tuple(e.slot for e in rep.entries))
+    assert pairs[:8] == [(s, s) for s in range(8)] and len(set(pairs)) == 64
+    assert len(stub.gen_calls) == 16
+    triples = {tuple(exp.marker_slot(s, "fixed_8", 8, i) for i in range(3)) for s in range(512)}
+    assert len(triples) == 512
+    # A repeated phrase shares the pool and never repeats the entry.
+    for seed in range(64):
+        _, _, rep = _resolve("[[a bird]] by [[a bird]] and [[A Bird]]", stub, clip=clip, pool=cc, prefix=pc, semantic_seed=seed)
+        assert len({e.slot for e in rep.entries}) == 3
+
+
+def test_anchored_seeds_cost_one_answer_and_start_as_fixed_8():
+    stub = _answers(lambda ph, sl, ds: f"n{ds % 100003} {sl}x")
+    clip, cc, pc = _FakeClip(), exp.PoolCache(), exp.PrefixKVCache()
+    run = lambda seed, mode: _resolve("A [[toy]].", stub, clip=clip, pool=cc, prefix=pc, semantic_seed=seed, pool_mode=mode)[1]
+    first = [run(s, "fixed_8") for s in range(8)]
+    assert [run(s, "anchored") for s in range(8)] == first and len(stub.gen_calls) == 8
+    big = [run(s, "anchored") for s in (8, 15, 1000000007, (1 << 50) - 1)]
+    assert len(stub.gen_calls) == 12 and len({*first, *big}) == 12
+    # The exclusion list is the one of the first pool: slot 7 excludes its first seven names.
+    assert stub.gen_calls[9][1] == 7 and stub.gen_calls[9][3] == stub.gen_calls[7][3]
+    assert [run(s, "anchored") for s in (1000000007, 8)] == [big[2], big[0]] and len(stub.gen_calls) == 12
+    # A cold random seed builds only the entries that its list needs.
+    cold = _answers(lambda ph, sl, ds: f"n{ds % 100003} {sl}x")
+    assert _resolve("A [[toy]].", cold, semantic_seed=1000000007, pool_mode="anchored")[1] == big[2]
+    assert len(cold.gen_calls) == 8
+
+
+def test_request_and_markers_use_the_prompt_that_is_encoded():
+    clip, hf = _FakeClip(), _tokenizer().qwen3vl_4b.tokenizer
+    stub = _answers("Oak")
+    _, clean, rep = _resolve(r"A \(big\) [[ tree ]] here", stub, clip=clip)
+    assert clean == r"A \(big\)  tree, Oak,  here" and rep.entries[0].phrase == "tree"
+    assert "A (big)  tree  here Subject: tree." in hf.decode(list(stub.gen_calls[0][3]))
+    # Options that ComfyUI does not apply to the template do not change it here either.
+    clip.tokenizer_options = {"system_prompt": "Other"}
+    tokens, _, _ = _resolve("A [[tree]].", stub, clip=clip)
+    assert hf.decode([t[0] for t in tokens["qwen3vl_4b"][0]]).startswith("<|im_start|>system\nDescribe the image")
+    # A tokenization that the splice cannot reproduce is not replaced.
+    text = "<|im_start|>user\nA [[tree]]<|im_end|>\n"
+    tokens, clean, rep = _resolve(text, stub)
+    assert rep.bypassed_reason == "unsupported_tokenization" and clean == text.replace("[[", "").replace("]]", "")
+    assert tokens == _tokenizer().tokenize_with_weights(clean)
+
+
+def test_opaque_patches_are_tracked_by_lifetime():
+    patcher = _FakePatcher("u")
+    clip = _FakeClip(patcher=patcher)
+    patcher.object_patches["manual_cast_dtype"] = torch.bfloat16
+    key = lambda: exp._model_identity(clip, "p", "s", "bf16", "bf16")
+    assert key().in_memory_cacheable and key() == key()
+    seen = set()
+    for _ in range(20):
+        patcher.object_patches["f"] = (lambda x: lambda: x)(1)
+        seen.add(key().patch_in_memory_key)
+        assert key().in_memory_cacheable
+    assert len(seen) == 20
+    patcher.object_patches["f"] = object()  # cannot be tracked
+    assert key().in_memory_cacheable is False
+    del patcher.object_patches["f"]
+    before = key().patch_in_memory_key
+    hook = types.SimpleNamespace(strength=1.0)
+    patcher.forced_hooks = types.SimpleNamespace(hooks=[hook])
+    one = key().patch_in_memory_key
+    hook.strength = 0.5
+    assert len({before, one, key().patch_in_memory_key}) == 3
+
+
+def test_damaged_disk_pools_are_misses_and_longer_pools_stay(tmp_path):
+    entry = lambda i: {"position": i, "answer": f"a{i}", "raw_answer": f"a{i}", "ids": [i], "unfinished": False}
+    good = {"schema_version": exp.PoolCache.DISK_SCHEMA_VERSION, "key": "k", "entries": [entry(0)]}
+    for data in (b"[]", b"\xff\xfe", json.dumps({**good, "entries": [1]}).encode(),
+                 json.dumps({**good, "schema_version": "1.0"}).encode()):
+        (tmp_path / "k.json").write_bytes(data)
+        assert exp.PoolCache(disk_dir=tmp_path).get("k") is None
+    cc = exp.PoolCache()
+    cc.put("k", [entry(0), entry(1)])
+    cc.put("k", [entry(0)])
+    assert len(cc.get("k")) == 2
+
+
+@needs_alignment
+def test_fallback_marker_after_escapes_keeps_targets(monkeypatch):
+    stub = _answers(lambda ph, sl, ds: exp.UNFINISHED if ph == "toy" else "Robin")
+    clip = _FakeClip()
+    _, _, rep, clean = _encode(monkeypatch, r"A \(big\) [[toy]] near [[a bird]].", stub, clip, targets="b: a bird")
+    assert clean == r"A \(big\) toy near a bird, Robin." and rep["groups"][0]["pieces"] == [" a", " bird"]
+    assert "\\(" not in _tokenizer().qwen3vl_4b.tokenizer.decode(clip.encode_calls[-1])
+
+
+@needs_alignment
+def test_wildcard_spans_survive_escapes_and_decomposed_text(monkeypatch):
+    cases = [
+        (r"\(a\) \(b\) \(c\) [[toy]] red apple here.", "red apple", [" red", " apple"]),
+        (r"\(a\) \(b\) \(c\) \(d\) red apple [[toy]] here.", "red apple", [" red", " apple"]),
+        (r"\(a\) \(b\) \(c\) [[wild]] [[toy]] here.", "[[wild]]", [" [[", "wild", "]]"]),
+        ("e\u0301" * 8 + " [[toy]] red apple here.", "red apple", [" red", " apple"]),
+    ]
+    for text, word, pieces in cases:
+        _, _, rep, clean = _encode(monkeypatch, text, _answers("Oak"), targets="w: __t__",
+                                   wildcard_provenance=_record(text, ("__t__", word)))
+        assert "toy, Oak, " in clean and word in clean, text
+        assert rep["groups"][0]["pieces"] == pieces and rep["semantic_expansion"]["warnings"] == []
+
+
+@needs_alignment
+def test_targets_do_not_match_generated_names(monkeypatch):
+    _, _, rep, _ = _encode(monkeypatch, "A garden of [[plants]] by a wall.", _answers("Ice plants"), targets="p: plants")
+    assert rep["groups"][0]["pieces"] == [" plants"]
+    assert rep["groups"][0]["rows"] == rep["semantic_expansion"]["entries"][0]["phrase_rows"]
+
+
+@needs_alignment
+def test_counterfactual_differs_only_by_its_edit(monkeypatch):
+    clip = _FakeClip()
+    _, other, _, _ = _encode(monkeypatch, "On grass [[a baby animal]] beside a bucket.", _answers("Baby fox"), clip,
+                             targets="b: bucket", counterfactual="replace", replacement="basket")
+    positive, negative = clip.encode_calls
+    assert other is not None and len(positive) == len(negative)
+    assert [i for i, (a, b) in enumerate(zip(positive, negative)) if a != b] == [positive.index(_ids(" bucket")[0])]
+    # An edit in front of the name moves it but keeps its ids.
+    _encode(monkeypatch, "On green grass [[a baby animal]] beside a bucket.", _answers("Baby fox"), clip,
+            targets="b: green", counterfactual="remove")
+    positive, negative = clip.encode_calls[2:]
+    assert len(negative) == len(positive) - 1 and negative[-15:] == positive[-15:]
+
+
+@needs_alignment
+def test_node_shows_the_chosen_names_only_when_expansion_is_on(monkeypatch):
+    real = exp.resolve_and_tokenize
+    monkeypatch.setattr(exp, "resolve_and_tokenize", lambda c, t, cfg, **k: real(
+        c, t, cfg, prefix_cache=exp.PrefixKVCache(), pool_cache=exp.PoolCache(),
+        backend_factory=lambda a, b: _answers("Oak"), **k))
+    call = lambda **kw: nodes.Krea2SemanticTextEncode().encode(_FakeClip(), "A [[tree]].", "", True, True, "all", "none", "", **kw)
+    out = call(semantic_expand=True)
+    assert out["ui"] == {"semantic_expansion": ["tree \u2192 Oak"]} and len(out["result"]) == 3
+    assert isinstance(call(), tuple) and len(call()) == 3
