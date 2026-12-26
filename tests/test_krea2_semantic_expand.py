@@ -1102,3 +1102,21 @@ def test_node_shows_the_chosen_names_only_when_expansion_is_on(monkeypatch):
     out = call(semantic_expand=True)
     assert out["ui"] == {"semantic_expansion": ["tree \u2192 Oak"]} and len(out["result"]) == 3
     assert isinstance(call(), tuple) and len(call()) == 3
+
+
+def test_anchored_cache_hit_skips_evicted_anchor_pool_and_repeated_exhaustion_warns():
+    """Single-entry anchored cache hits must not rebuild an evicted base pool, and forced repeats warn."""
+    stub = _answers(lambda ph, sl, ds: f"n{ds % 100003} {sl}x")
+    clip, cc, pc = _FakeClip(), exp.PoolCache(max_entries=1), exp.PrefixKVCache()
+    # Build anchored seed 10 (slot 2 -> builds base pool 0 then stores single entry, evicting base pool since max_entries=1).
+    _, clean1, rep1 = _resolve("A [[toy]].", stub, clip=clip, pool=cc, prefix=pc, semantic_seed=10, pool_mode="anchored")
+    calls_after_cold = len(stub.gen_calls)
+    assert calls_after_cold == 3 and rep1.cache_hits == 0
+    # Calling seed 10 again hits the single-entry cache and must NOT call stub to rebuild evicted pool 0.
+    _, clean2, rep2 = _resolve("A [[toy]].", stub, clip=clip, pool=cc, prefix=pc, semantic_seed=10, pool_mode="anchored")
+    assert clean2 == clean1 and rep2.cache_hits == 1 and len(stub.gen_calls) == calls_after_cold
+
+    # Repeated phrase whose pool holds only one name emits an explicit warning instead of silently duplicating.
+    same_stub = _answers("Tanker")
+    _, _, rep_dup = _resolve("[[a ship]] and [[a ship]].", same_stub, semantic_seed=0, pool_mode="fixed_8")
+    assert any("could not find a distinct name" in w for w in rep_dup.warnings)

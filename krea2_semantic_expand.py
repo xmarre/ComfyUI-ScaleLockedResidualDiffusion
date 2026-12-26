@@ -2005,8 +2005,11 @@ def resolve_and_tokenize(
         slot = order[0]
         if beyond_first_block:
             seed = single_draw_seed(cfg.draw_seed, cfg.semantic_seed)
-            anchor = (pool(m.phrase, 0, slot)[0][:slot] if slot else []) + [e for _, e in taken]
-            entries, hit = cached(m.phrase, 0, seed, 1, lambda _: draw(m.phrase, slot, seed, anchor),
+            # Build the anchor pool lazily inside make so a single-entry cache hit never regenerates an evicted pool.
+            def make_anchored(_, _phrase=m.phrase, _slot=slot, _seed=seed, _taken=tuple(taken)):
+                anchor = (pool(_phrase, 0, _slot)[0][:_slot] if _slot else []) + [e for _, e in _taken]
+                return draw(_phrase, _slot, _seed, anchor)
+            entries, hit = cached(m.phrase, 0, seed, 1, make_anchored,
                                   single={"slot": slot, "used": names})
             pick = entries[0]
         else:
@@ -2016,6 +2019,10 @@ def resolve_and_tokenize(
                 pick, hit = entries[slot], hit and found
                 if not names or not (pick["unfinished"] or _norm_words(str(pick["answer"])) in known):
                     break
+            else:
+                if names and not pick["unfinished"] and _norm_words(str(pick["answer"])) in known:
+                    warnings.append(f"marker {m.index} ({m.phrase!r}) could not find a distinct name across "
+                                    f"{len(order)} pool entries; repeated {pick['answer']!r}")
         taken.append((slot, pick))
         if pick["unfinished"]:
             chosen.append(None)
