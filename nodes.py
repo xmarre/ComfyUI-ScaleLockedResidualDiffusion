@@ -11,7 +11,7 @@ import torch
 import comfy.samplers
 import comfy.model_base
 
-from .slrd_core import build_nested_noise, clone_latent, full_lock_prefix_length, init_scale_lock_state, latent_target_hw_from_megapixels, intermediate_stage_hw, parse_stage_megapixels, plan_stage_megapixels, resize_4d_tensor, resize_mask
+from .slrd_core import build_nested_noise, clone_latent, full_lock_prefix_length, init_scale_lock_state, latent_target_hw_from_megapixels, intermediate_stage_hw, parse_stage_megapixels, plan_stage_aware_planner_hw, plan_stage_megapixels, resize_4d_tensor, resize_mask
 from .resolution import DISPLAY_NAME as RESOLUTION_DISPLAY_NAME, MAX_MEGAPIXELS, NODE_ID as RESOLUTION_NODE_ID, ResolutionSelectorUncapped
 from .diagnostic_load import SLRDLoadKrea2HandoffDiagnostics
 from .krea2_flow import patch_lattice_metrics, remove_patch_lattice
@@ -760,6 +760,14 @@ class Krea2TurboFlowAlignedRegenerate:
                                "first_stage_blend 1 and first_stage_steps > 0. It changes only the first stage's "
                                "noise level and grid: the composition lock, the planner, and the bound on later "
                                "adaptive restart sigmas (the release sigma) are unchanged."}),
+                "stage_aware_planner": (["off", "min_area_drop_stage"], {"default": "off",
+                    "tooltip": "Optional. off (default): exact existing planner sizing. min_area_drop_stage: "
+                               "within stage_aware_max_area_increase, pick the smallest 16-pixel-aligned planner "
+                               "increase (decimal MP, honoring max_stage_upscale) that eliminates at least one "
+                               "refinement stage. Declines cleanly when explicit stage controls conflict."}),
+                "stage_aware_max_area_increase": ("FLOAT", {"default": 0.20, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Maximum fractional planner pixel-area increase allowed by stage_aware_planner "
+                               "(0.20 = up to +20%). Inactive when stage_aware_planner is off."}),
             },
         }
 
@@ -824,6 +832,8 @@ class Krea2TurboFlowAlignedRegenerate:
         first_stage_steps=0,
         first_stage_upscale="interpolate",
         first_stage_start_sigma=0.0,
+        stage_aware_planner="off",
+        stage_aware_max_area_increase=0.20,
     ):
         if type(nag_enabled) is not bool:
             raise ValueError("nag_enabled must be a boolean")
@@ -934,6 +944,14 @@ class Krea2TurboFlowAlignedRegenerate:
             raise ValueError("first_stage_start_sigma must be 0 (inherit) or lie in (0, 1)")
         if restart_noise not in ("coupled", "independent"):
             raise ValueError(f"restart_noise must be coupled or independent, not {restart_noise!r}")
+        if stage_aware_planner not in ("off", "min_area_drop_stage"):
+            raise ValueError(f"stage_aware_planner must be off or min_area_drop_stage, not {stage_aware_planner!r}")
+        if (isinstance(stage_aware_max_area_increase, bool)
+                or not isinstance(stage_aware_max_area_increase, (int, float))
+                or not math.isfinite(stage_aware_max_area_increase)
+                or not 0.0 <= float(stage_aware_max_area_increase) <= 1.0):
+            raise ValueError("stage_aware_max_area_increase must be finite and within [0, 1]")
+        stage_aware_max_area_increase = float(stage_aware_max_area_increase)
         inherit_highres = highres_sampler_name == "same_as_planner"
         effective_highres = sampler_name if inherit_highres else highres_sampler_name
         inherit_final = final_sampler_name == "same_as_highres"
@@ -1003,6 +1021,37 @@ class Krea2TurboFlowAlignedRegenerate:
             and regeneration_mode in ("trajectory_auto", "trajectory_auto_native")
             and not explicit_stages
         )
+        effective_planner_megapixels = planner_megapixels
+        if stage_aware_planner == "min_area_drop_stage":
+            has_inter_controls = (
+                first_stage_steps > 0
+                or restart_stage_steps > 0
+                or first_stage_source != "trajectory"
+                or first_stage_start_sigma > 0.0
+            )
+            if regeneration_mode not in ("trajectory", "trajectory_auto", "trajectory_auto_native"):
+                logger.info("Krea 2 stage-aware planner inactive in regeneration_mode=%s", regeneration_mode)
+            elif explicit_stages:
+                logger.info("Krea 2 stage-aware planner inactive: explicit stage_megapixels takes precedence")
+            elif auto_two_passes:
+                logger.info("Krea 2 stage-aware planner inactive: auto_two_passes takes precedence")
+            else:
+                plan = plan_stage_aware_planner_hw(
+                    latent, (low_h, low_w), (target_h, target_w),
+                    max_stage_upscale, stage_aware_max_area_increase,
+                    allow_single_stage=not has_inter_controls,
+                )
+                if plan.applied:
+                    low_h, low_w = plan.selected_hw
+                    effective_planner_megapixels = plan.selected_megapixels
+                logger.info(
+                    "Krea 2 stage-aware planner (%s): %dx%d (%.3f MP, %d stg) -> %dx%d (%.3f MP, %d stg, "
+                    "+%.1f%% area, group_unif=%.3f, reason=%s)",
+                    "applied" if plan.applied else "unchanged",
+                    plan.original_hw[1] * 8, plan.original_hw[0] * 8, plan.original_megapixels, plan.original_stages,
+                    plan.selected_hw[1] * 8, plan.selected_hw[0] * 8, plan.selected_megapixels, plan.selected_stages,
+                    plan.area_increase_fraction * 100.0, plan.group_uniformity, plan.reason,
+                )
         if stage_planning == "auto_two_passes" and explicit_stages:
             logger.info("Krea 2 auto stage planning is inactive: explicit stage_megapixels takes precedence")
         elif stage_planning == "auto_two_passes" and not auto_two_passes:
@@ -1165,7 +1214,7 @@ class Krea2TurboFlowAlignedRegenerate:
                 sampler_name=sampler_name,
                 scheduler=scheduler,
                 denoise=1.0,
-                target_megapixels=planner_megapixels,
+                target_megapixels=effective_planner_megapixels,
                 nested_noise_strength=1.0,
                 add_noise=True,
                 pin_anchors=True,
@@ -1208,7 +1257,7 @@ class Krea2TurboFlowAlignedRegenerate:
                                                      "intermediate": effective_highres if stage_hw else None,
                                                      "final": effective_final},
                                         "regeneration_mode": regeneration_mode, "stage_hw": list(stage_hw),
-                                        "planner_megapixels": float(planner_megapixels)})
+                                        "planner_megapixels": float(effective_planner_megapixels)})
         output, denoised_output = result.output, result.denoised_output
         if patch_lattice_correction == "final_latent":
             shared = denoised_output is output

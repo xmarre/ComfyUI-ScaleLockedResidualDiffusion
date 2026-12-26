@@ -27,7 +27,7 @@ on:
       - "resolution.py"
       - "tests/test_krea2_flow.py"
       - "tests/test_krea2_composition_lock.py"
-      - "tests/test_krea2_controls.py"
+      - "tests/test_krea2_controls.py test_stage_aware_planner.py"
       - "tests/smoke_krea2_native.py"
       - "krea2_nag.py"
       - "krea2_spark_attention.py"
