@@ -342,7 +342,9 @@
       "asag": [
         "14",
         0
-      ]
+      ],
+      "stage_aware_planner": "off",
+      "stage_aware_max_area_increase": 0.2
     }
   },
   "16": {

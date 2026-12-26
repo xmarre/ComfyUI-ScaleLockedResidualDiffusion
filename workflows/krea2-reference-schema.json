@@ -79,7 +79,9 @@
       "first_stage_blend",
       "first_stage_steps",
       "first_stage_upscale",
-      "first_stage_start_sigma"
+      "first_stage_start_sigma",
+      "stage_aware_planner",
+      "stage_aware_max_area_increase"
     ],
     "outputs": [
       [

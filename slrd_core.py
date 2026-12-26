@@ -1028,3 +1028,177 @@ def scale_lock_manifold_mask_for(guider, like: torch.Tensor) -> Optional[torch.T
 
 
 
+
+
+@dataclass(frozen=True)
+class StageAwarePlan:
+    applied: bool
+    reason: str
+    original_hw: tuple[int, int]
+    selected_hw: tuple[int, int]
+    original_megapixels: float
+    selected_megapixels: float
+    area_increase_fraction: float
+    original_stages: int
+    selected_stages: int
+    original_stage_hw: tuple[tuple[int, int], ...]
+    selected_stage_hw: tuple[tuple[int, int], ...]
+    group_uniformity: float
+
+
+def patch_group_uniformity(src_hw: tuple[int, int], dst_hw: tuple[int, int]) -> float:
+    """Fraction of destination 16-pixel patches belonging to the modal coarse-to-fine group size."""
+    sh, sw = int(src_hw[0]), int(src_hw[1])
+    dh, dw = int(dst_hw[0]), int(dst_hw[1])
+    if sh < 2 or sw < 2 or dh < sh or dw < sw or (sh % 2) or (sw % 2) or (dh % 2) or (dw % 2):
+        return 0.0
+    sph, spw, dph, dpw = sh // 2, sw // 2, dh // 2, dw // 2
+    by = [(i * dph + sph - 1) // sph for i in range(sph + 1)]
+    bx = [(j * dpw + spw - 1) // spw for j in range(spw + 1)]
+    cy = [by[i + 1] - by[i] for i in range(sph)]
+    cx = [bx[j + 1] - bx[j] for j in range(spw)]
+    counts: dict[int, int] = {}
+    for oy in range(dph):
+        gy = cy[(oy * sph) // dph]
+        for ox in range(dpw):
+            g = gy * cx[(ox * spw) // dpw]
+            counts[g] = counts.get(g, 0) + 1
+    total = dph * dpw
+    return max(counts.values()) / float(total) if total else 0.0
+
+
+def _build_auto_stages(
+    latent_bchw: torch.Tensor,
+    planner_hw: tuple[int, int],
+    target_hw: tuple[int, int],
+    max_stage_upscale: float,
+) -> tuple[tuple[int, int], ...]:
+    """Exact mirror of nodes.py automatic stage-grid construction on the 16-pixel grid."""
+    planner_area = planner_hw[0] * planner_hw[1] * 64.0
+    target_area = target_hw[0] * target_hw[1] * 64.0
+    stage_mp = plan_stage_megapixels(planner_area, target_area, max_stage_upscale)
+    stages: list[tuple[int, int]] = []
+    previous = planner_hw
+    for mp in stage_mp:
+        hw = latent_target_hw_from_megapixels(latent_bchw, mp)
+        if hw == previous:
+            continue
+        if hw[0] < previous[0] or hw[1] < previous[1]:
+            return ()
+        stages.append(hw)
+        previous = hw
+    if stages and (target_hw[0] < previous[0] or target_hw[1] < previous[1] or target_hw == previous):
+        stages.pop()
+    return tuple(stages)
+
+
+def plan_stage_aware_planner_hw(
+    latent_bchw: torch.Tensor,
+    planner_hw: tuple[int, int],
+    target_hw: tuple[int, int],
+    max_stage_upscale: float,
+    max_area_increase: float = 0.20,
+    *,
+    allow_single_stage: bool = True,
+    max_aspect_drift: float = 0.025,
+) -> StageAwarePlan:
+    """Select the smallest aligned planner increase within ``max_area_increase`` that eliminates >=1 stage."""
+    low_h, low_w = int(planner_hw[0]), int(planner_hw[1])
+    target_h, target_w = int(target_hw[0]), int(target_hw[1])
+    base_stages_hw = _build_auto_stages(latent_bchw, (low_h, low_w), (target_h, target_w), max_stage_upscale)
+    base_n = 1 + len(base_stages_hw)
+    base_area = low_h * low_w
+    base_mp = (base_area * 64.0) / 1_000_000.0
+    base_next = base_stages_hw[0] if base_stages_hw else (target_h, target_w)
+    base_unif = patch_group_uniformity((low_h, low_w), base_next)
+
+    def unchanged(reason: str) -> StageAwarePlan:
+        return StageAwarePlan(
+            applied=False,
+            reason=reason,
+            original_hw=(low_h, low_w),
+            selected_hw=(low_h, low_w),
+            original_megapixels=base_mp,
+            selected_megapixels=base_mp,
+            area_increase_fraction=0.0,
+            original_stages=base_n,
+            selected_stages=base_n,
+            original_stage_hw=base_stages_hw,
+            selected_stage_hw=base_stages_hw,
+            group_uniformity=base_unif,
+        )
+
+    max_stage_upscale = float(max_stage_upscale)
+    max_area_increase = float(max_area_increase)
+    if max_stage_upscale <= 1.0 or not math.isfinite(max_stage_upscale):
+        return unchanged("stage_splitting_disabled")
+    if base_n <= 1:
+        return unchanged("already_single_stage")
+    if max_area_increase <= 0.0 or not math.isfinite(max_area_increase):
+        return unchanged("area_increase_limit_zero")
+
+    target_area = target_h * target_w
+    max_area = base_area * (1.0 + max_area_increase)
+    target_aspect = target_w / float(target_h)
+    best_key = None
+    best_plan: StageAwarePlan | None = None
+    blocked_single = False
+
+    h_upper = min(target_h, int(math.sqrt(max_area / max(target_aspect, 1e-8))) + 4)
+    if h_upper % 2:
+        h_upper += 1
+    seen: set[tuple[int, int]] = set()
+    for ch in range(low_h, min(target_h, h_upper) + 1, 2):
+        if ch < 2:
+            continue
+        w_center = _round_to_multiple(int(round(ch * target_aspect)), 2)
+        for cw in (w_center - 2, w_center, w_center + 2):
+            if (ch, cw) in seen or cw < low_w or cw > target_w or cw < 2 or (ch, cw) == (target_h, target_w):
+                continue
+            seen.add((ch, cw))
+            c_area = ch * cw
+            if c_area <= base_area or c_area > max_area + 1e-9:
+                continue
+            drift = abs((cw / float(ch)) / target_aspect - 1.0)
+            if drift > max_aspect_drift:
+                continue
+            c_mp = (c_area * 64.0) / 1_000_000.0
+            if latent_target_hw_from_megapixels(latent_bchw, c_mp) != (ch, cw):
+                continue
+            c_stages_hw = _build_auto_stages(latent_bchw, (ch, cw), (target_h, target_w), max_stage_upscale)
+            c_n = 1 + len(c_stages_hw)
+            if c_n >= base_n:
+                continue
+            if (target_area / float(c_area)) > (max_stage_upscale ** c_n) + 1e-9:
+                continue
+            # Grid rounding can put an individual transition above the cap
+            # even when the geometric mean fits.
+            path = ((ch, cw), *c_stages_hw, (target_h, target_w))
+            if any(math.prod(dst) > math.prod(src) * max_stage_upscale + 1e-9
+                   for src, dst in zip(path, path[1:])):
+                continue
+            if c_n == 1 and not allow_single_stage:
+                blocked_single = True
+                continue
+            c_next = c_stages_hw[0] if c_stages_hw else (target_h, target_w)
+            unif = patch_group_uniformity((ch, cw), c_next)
+            rank = (c_n, c_area, -unif, abs(math.log((cw / float(ch)) / target_aspect)), ch, cw)
+            if best_key is None or rank < best_key:
+                best_key = rank
+                best_plan = StageAwarePlan(
+                    applied=True,
+                    reason="dropped_stage",
+                    original_hw=(low_h, low_w),
+                    selected_hw=(ch, cw),
+                    original_megapixels=base_mp,
+                    selected_megapixels=c_mp,
+                    area_increase_fraction=(c_area / float(base_area)) - 1.0,
+                    original_stages=base_n,
+                    selected_stages=c_n,
+                    original_stage_hw=base_stages_hw,
+                    selected_stage_hw=c_stages_hw,
+                    group_uniformity=unif,
+                )
+    if best_plan is not None:
+        return best_plan
+    return unchanged("blocked_by_explicit_stage_controls" if blocked_single else "no_candidate_within_limit")

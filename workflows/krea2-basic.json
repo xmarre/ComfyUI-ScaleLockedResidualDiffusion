@@ -341,7 +341,9 @@
         1,
         0,
         "interpolate",
-        0
+        0,
+        "off",
+        0.2
       ],
       "title": "Scale-Locked sampler"
     },

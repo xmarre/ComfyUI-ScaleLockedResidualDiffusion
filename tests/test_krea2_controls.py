@@ -64,6 +64,7 @@ def _node(planned=()):
     )
 
     # Use the actual geometry helpers, including the aspect-ratio rounding.
+    import slrd_core as _slrd_core
     core_source = ast.parse((ROOT / "slrd_core.py").read_text())
     geometry = {"math": math, "torch": torch}
     core_helpers = [n for n in core_source.body if isinstance(n, ast.FunctionDef)
@@ -100,6 +101,7 @@ def _node(planned=()):
             [float(x) for x in text.split(",") if x.strip()] if text else []
         ),
         "plan_stage_megapixels": lambda *args: (planning.append(args), list(planned))[1],
+        "plan_stage_aware_planner_hw": _slrd_core.plan_stage_aware_planner_hw,
         "full_lock_prefix_length": prefix,
         "calculate_sigmas": calculate_sigmas,
         "effective_er_sde_sigmas": lambda sigmas, model: sigmas,
@@ -210,6 +212,8 @@ def test_existing_widget_slots_and_explicit_defaults():
         "first_stage_steps",
         "first_stage_upscale",
         "first_stage_start_sigma",
+        "stage_aware_planner",
+        "stage_aware_max_area_increase",
     ]
     assert schema["optional"]["asag"][0] == "KREA2_ASAG"
     assert schema["optional"]["first_stage_source"][1]["default"] == "trajectory"

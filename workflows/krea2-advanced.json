@@ -818,7 +818,9 @@
         1,
         4,
         "configured",
-        0
+        0,
+        "off",
+        0.2
       ],
       "title": "Scale-Locked sampler"
     },
