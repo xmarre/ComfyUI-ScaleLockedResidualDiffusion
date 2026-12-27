@@ -41,15 +41,34 @@ She performs [[yoga action]]. Her instructor says: [[dialogue encouraging her]]
 Continuum recognizes a time range on a line of its own. Inline time ranges remain in the
 string and may follow Continuum's fixed-prompt path. The resolver never moves a header.
 Keep speaker names, reference tags and time ranges outside markers. Use `\[[literal\]]`
-for literal double brackets. Single-bracket action labels such as `[YOGA ACTION]` are also
-recognized. Single brackets are ambiguous with production cues, so use double brackets
-for categories and new scripts.
+for literal double brackets and `\[literal\]` for literal single brackets.
+
+Single-bracket instructions are recognized structurally rather than by a keyword list:
+any single-line `[phrase]` containing letters is expanded unless it matches structural
+syntax. The resolver preserves:
+
+- Timeline intervals and timestamps (`[0-7s]`, `[0.0-7.0 sec]`, `[0:07.5 to 0:14]`, `[00:05]`).
+- Line-start timeline or chunk headers (`[0-5s ...]`, `[Chunk 1 - Intro]`).
+- Bare numbered structural headers (`[Shot 1]`, `[Chunk 1]`, `[Clip 2]`, `[Cut 2]`,
+  `[Scene 1]`, `[Part 1]`, `[Take 2]`, `[Cam 1]`).
+- Bare numbered reference or speaker tags (`[S1]`, `[Speaker 1]`, `[Picture 1]`, `[Image 1]`,
+  `[Ref 1]`, `[Reference 1]`, `[Video 1]`, `[Audio 1]`, `[Subject 1]`, `[Voice 1]`, `[Char 1]`).
+- Positional H3 dialogue language tags immediately after `<d>` when spoken or placeholder
+  content follows before `</d>` (e.g. `<d>[English] ...</d>`).
+- Escaped brackets (`\[[`, `\]]`, `\[...\]`), empty brackets, non-lexical brackets
+  (`[1]`, `[---]`), nested single-bracket groups, and markdown links (`[label](https://...)`).
+
+Unnumbered labels (such as `[Wide Shot]` or `[TROPICAL PLANTS]`) are treated as expansion
+instructions so arbitrary user phrases are never silently dropped. Recognition is separate
+from intent classification: use double brackets when you want explicit visual separation
+between prose instructions and structural tags.
 
 - Ordinary categories retain the phrase and add a name. They use the existing selection
   modes and optional membership check. Repeated categories enable duplicate retries.
 - English wording such as dialogue, reply, response, yoga pose, camera movement, gesture
-  or reaction selects a replacement. A preceding speech verb can also signal dialogue.
-  Detection is heuristic. The report lists the inferred types in source order.
+  or reaction selects a replacement. A preceding speech verb or `<d>[Language]` tag can
+  also signal dialogue. Detection is heuristic. The report lists the inferred types in
+  source order.
 - Script requests use a local window of up to 320 characters before and 160 after the
   marker. They request a short insertion, stopping on a line boundary or end token with
   a 32-step limit. Dialogue receives quotation marks unless the prompt already supplies them
@@ -73,17 +92,18 @@ for categories and new scripts.
   re-serialized as valid JSON so quoted dialogue cannot break list parsing. Each array
   element resolves independently; use `---`-separated lists or timelines when repeated
   markers should share dialogue or pose history across chunks. Unmarked JSON arrays pass
-  through unchanged. Single-bracket normalization skips `[[...]]` spans and escaped double
-  brackets (`\[[`, `\]]`).
+  through unchanged. Single-bracket scanning skips `[[...]]` spans and escaped brackets
+  (`\[[`, `\]]`, `\[...\]`).
 
 ## Inspection
 
 Connect a core **Preview Any** to each output. The first shows the exact sequence string
 supplied to Continuum. The second shows the status, seed, hashes, marker types, choices
-in source order, and cache diagnostics (`script_cache_version`, `script_cache_key`,
-`script_cache_hit`, `cache_hits`). The status distinguishes `disabled`, `no_markers` and `expanded`.
-Malformed double brackets, blocked resolution and exhausted candidate generation raise
-node errors before sampling. A failed queue can leave a previous preview visible.
+in source order, per-span `brackets` diagnostics (`raw`, `start`, `end`, `decision`,
+`reason` for every detected bracket span, including `no_markers` runs), and cache diagnostics
+(`script_cache_version`, `script_cache_key`, `script_cache_hit`, `cache_hits`). The status
+distinguishes `disabled`, `no_markers` and `expanded`. Malformed double brackets, blocked
+resolution and exhausted candidate generation raise node errors before sampling. A failed queue can leave a previous preview visible.
 Impact's populated text is upstream of the resolver. Continuum can split, overlap or
 rewrite the sequence for each physical chunk, so the first preview is not a per-chunk
 tokenizer trace. A string transform also prevents direct managed-prompt sidecar verification;

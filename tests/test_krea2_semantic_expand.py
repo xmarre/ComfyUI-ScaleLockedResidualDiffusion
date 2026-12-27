@@ -2003,3 +2003,114 @@ def test_video_h3_dialogue_tag_intent_and_quoting(monkeypatch):
     assert video.clean_answer("dialogue", "Seal the gates!", "(S1) <d>[English] ", "</d>") == "Seal the gates!"
     assert video.clean_answer("dialogue", "Seal the gates!", "Maekar shouts: ", "") == '"Seal the gates!"'
     assert video.intent("friend's name", "(S1) <d>[English] Hello, ") == "category"
+
+
+def test_video_arbitrary_single_brackets_and_diagnostics(monkeypatch):
+    video = nodes.semantic_prompt
+    node = nodes.Krea2SemanticPrompt()
+    cfg = exp.ExpandConfig(enabled=True, semantic_seed=665331993599357, pool_mode="direct")
+
+    # Arbitrary unseen single-bracket instructions are recognized even after removing the first marker.
+    with_first = (
+        "[0-7s] [Shot 1] [YOGA ACTION] beside [TROPICAL PLANTS], "
+        "giving [SUBTLE SMILE] and [a slow careful deliberate cautious hesitant trembling motion]."
+    )
+    without_first = (
+        "[0-7s] [Shot 1] Beside [TROPICAL PLANTS], "
+        "giving [SUBTLE SMILE] and [a slow careful deliberate cautious hesitant trembling motion]."
+    )
+    _, parsed_with, diag_with = video.scan_brackets(with_first)
+    _, parsed_without, diag_without = video.scan_brackets(without_first)
+    assert [m.phrase for m in parsed_with.markers] == [
+        "YOGA ACTION",
+        "TROPICAL PLANTS",
+        "SUBTLE SMILE",
+        "a slow careful deliberate cautious hesitant trembling motion",
+    ]
+    assert [m.phrase for m in parsed_without.markers] == [
+        "TROPICAL PLANTS",
+        "SUBTLE SMILE",
+        "a slow careful deliberate cautious hesitant trembling motion",
+    ]
+    # Lazy loading uses the exact same recognition path as resolve().
+    assert node.check_lazy_status(with_first, True) == ["resolver_clip"]
+    assert node.check_lazy_status(without_first, True) == ["resolver_clip"]
+    assert [(b["raw"], b["decision"], b["reason"]) for b in diag_without] == [
+        ("[0-7s]", "preserved", "timeline_interval"),
+        ("[Shot 1]", "preserved", "indexed_header"),
+        ("[TROPICAL PLANTS]", "recognized", "single_bracket"),
+        ("[SUBTLE SMILE]", "recognized", "single_bracket"),
+        ("[a slow careful deliberate cautious hesitant trembling motion]", "recognized", "single_bracket"),
+    ]
+
+    # Mixed structural H3 syntax (timeline, headers, speaker/ref tags, <d>[Language], escapes, non-lexical, markdown, nested).
+    structural_prompt = (
+        "[0-5s PRIVATE HEADER]\n"
+        "[0:07.5 to 0:14] [Chunk 1] [Clip 2] [Shot 1] [Cut 2] [Scene 1] [Part 1] [Take 2] [Cam 1]\n"
+        "[S1] [Speaker 2] [Picture 1] [Ref 2] [Video 1] [Audio 1] [Subject 1] [00:05] [12s] [1] [---] [   ]\n"
+        r"\[KEEP LITERAL\] \[[DOUBLE LITERAL\]] [outer [inner]] [docs](https://example.com)" + "\n"
+        "(S1) <d>[English] Move! Seal the gates!</d>\n"
+        "(S2) <d>[Mandarin Chinese] [unanticipated spoken line]</d>\n"
+        "(S3) <d>[whispered farewell]</d>\n"
+        "[2 people talking to each other] [3-part choreography] [Wide Shot]"
+    )
+    _, struct_parsed, struct_diag = video.scan_brackets(structural_prompt)
+    assert [m.phrase for m in struct_parsed.markers] == [
+        "unanticipated spoken line",
+        "whispered farewell",
+        "2 people talking to each other",
+        "3-part choreography",
+        "Wide Shot",
+    ]
+    assert node.check_lazy_status(structural_prompt, True) == ["resolver_clip"]
+    by_raw = {b["raw"]: (b["decision"], b["reason"]) for b in struct_diag}
+    assert by_raw["[0-5s PRIVATE HEADER]"] == ("preserved", "timeline_header")
+    assert by_raw["[0:07.5 to 0:14]"] == ("preserved", "timeline_interval")
+    assert by_raw["[Chunk 1]"] == ("preserved", "indexed_header")
+    assert by_raw["[Shot 1]"] == ("preserved", "indexed_header")
+    assert by_raw["[S1]"] == ("preserved", "reference_or_speaker_tag")
+    assert by_raw["[Picture 1]"] == ("preserved", "reference_or_speaker_tag")
+    assert by_raw["[00:05]"] == ("preserved", "timestamp")
+    assert by_raw["[1]"] == ("preserved", "non_lexical")
+    assert by_raw["[   ]"] == ("preserved", "empty_bracket")
+    assert by_raw[r"\[KEEP LITERAL\]"] == ("preserved", "escaped_bracket")
+    assert by_raw["[outer [inner]]"] == ("preserved", "nested_single_bracket")
+    assert "[outer [inner]]" in struct_parsed.clean_text
+    assert by_raw["[docs]"] == ("preserved", "markdown_link")
+    assert by_raw["[English]"] == ("preserved", "language_tag")
+    assert by_raw["[Mandarin Chinese]"] == ("preserved", "language_tag")
+    assert by_raw["[unanticipated spoken line]"] == ("recognized", "single_bracket")
+    assert by_raw["[whispered farewell]"] == ("recognized", "single_bracket")
+
+    # Structural-only prompt reports no_markers WITH per-span preservation reasons.
+    structural_only = "[0-7s] [Shot 1] (S1) <d>[English] Move! Seal the gates!</d>"
+    assert node.check_lazy_status(structural_only, True) == []
+    out_only, rep_only = video.resolve(None, structural_only, cfg)
+    assert out_only == structural_only
+    rep = json.loads(rep_only)
+    assert rep["status"] == "no_markers"
+    assert [(b["raw"], b["decision"], b["reason"]) for b in rep["brackets"]] == [
+        ("[0-7s]", "preserved", "timeline_interval"),
+        ("[Shot 1]", "preserved", "indexed_header"),
+        ("[English]", "preserved", "language_tag"),
+    ]
+
+    # End-to-end resolution on <d>[English] [single-bracket] </d> uses dialogue intent without extra quotes.
+    clip, _ = _script_clip(monkeypatch, ["Seal the gates now!"])
+    out_d, rep_d = video.resolve(clip, "(S1) <d>[English] [a shouted order]</d>", cfg)
+    assert out_d == "(S1) <d>[English] Seal the gates now!</d>"
+    assert json.loads(rep_d)["kinds"] == ["dialogue"]
+
+    # JSON-list diagnostics preserve item_index across all elements.
+    raw_list = json.dumps(["[0-5s] [first cue]", "[Shot 1] [second cue]"])
+    _, list_parsed, list_diag = video.scan_brackets(raw_list)
+    assert [m.phrase for m in list_parsed.markers] == ["first cue", "second cue"]
+    assert [(b["item_index"], b["raw"], b["decision"]) for b in list_diag] == [
+        (0, "[0-5s]", "preserved"),
+        (0, "[first cue]", "recognized"),
+        (1, "[Shot 1]", "preserved"),
+        (1, "[second cue]", "recognized"),
+    ]
+    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", lambda *_: _answers("Palm"))
+    _, rep_list = video.resolve(_FakeClip(), raw_list, cfg)
+    assert [b["item_index"] for b in json.loads(rep_list)["brackets"]] == [0, 0, 1, 1]

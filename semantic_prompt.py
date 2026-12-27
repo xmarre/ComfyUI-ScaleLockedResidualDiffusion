@@ -82,11 +82,31 @@ exp._CLEAR_HOOKS.append(_DEFAULT_SCRIPT_CACHE.clear)
 _LAST_SCRIPT_META = threading.local()
 
 
-# Reserve single brackets for timeline headers and production tags. Accept
-# familiar action placeholders only when the entire label is an instruction.
-_SHORT = re.compile(
-    r"(?<![\\\[])\[((?:[\w'-]+ +){0,6}(?:action|gesture|reaction|dialogue|response|camera movement)"
-    r"(?: (?:of|for|to|in) [^\[\]\n]+)?)\](?!\])", re.I)
+# Single-bracket recognition uses structural exclusion rather than a keyword
+# allowlist: legitimate H3 headers, indexed tags, positional <d>[Language] tags,
+# escapes and non-lexical brackets stay untouched; every other single-line
+# bracketed phrase containing letters is recognized as an expansion marker.
+_TIME_TOKEN = r"\d+(?::\d{2}){0,2}(?:\.\d+)?(?:\s*(?:s|sec|secs|second|seconds))?"
+_TIME_INTERVAL = re.compile(rf"{_TIME_TOKEN}\s*(?:[-–—]|\bto\b)\s*{_TIME_TOKEN}", re.I)
+_TIMESTAMP = re.compile(
+    r"(?:\d+(?::\d{2}){1,2}(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds))",
+    re.I,
+)
+_TIMELINE_LINE_HEADER = re.compile(
+    rf"(?:(?:chunk|clip)\s+\d+(?:\b|$)|{_TIME_TOKEN}\s*(?:[-–—]|\bto\b)\s*\d+)",
+    re.I,
+)
+_INDEXED_HEADER = re.compile(r"(?:chunk|clip|shot|cut|scene|part|take|cam|camera)\s*#?\d+", re.I)
+_REF_OR_SPEAKER_TAG = re.compile(
+    r"(?:s|speaker|picture|pic|image|img|ref|reference|video|vid|audio|subject|sub|voice|char|character)\s*#?\d+",
+    re.I,
+)
+_OPEN_D_TAG = re.compile(r"<d(?:\s+[^>]*)?>\s*$", re.I)
+_CLOSE_D_TAG = re.compile(r"</d>", re.I)
+_MARKDOWN_LINK_TARGET = re.compile(
+    r"\((?:https?://|mailto:|#|/|\.{1,2}/|[^\s()]+\.(?:md|html?|png|jpe?g|webp|mp4)\b)",
+    re.I,
+)
 
 
 def _json_string_list(text):
@@ -102,40 +122,67 @@ def _json_string_list(text):
     return value
 
 
-def _normalize_short_markers(text):
-    """Promote supported single-bracket instructions only outside ``[[...]]`` and ``\\[[``/``\\]]``."""
+def _classify_single_bracket(inner, before, after):
+    """Classify a single-line ``[inner]`` span as ``(decision, reason)`` using structural rules."""
+    stripped = inner.strip()
+    if not stripped:
+        return "preserved", "empty_bracket"
+    if _MARKDOWN_LINK_TARGET.match(after):
+        return "preserved", "markdown_link"
+    if _TIME_INTERVAL.fullmatch(stripped):
+        return "preserved", "timeline_interval"
+    if _TIMESTAMP.fullmatch(stripped):
+        return "preserved", "timestamp"
+    line_before = before.rsplit("\n", 1)[-1]
+    if not line_before.strip() and _TIMELINE_LINE_HEADER.match(stripped):
+        return "preserved", "timeline_header"
+    if _INDEXED_HEADER.fullmatch(stripped):
+        return "preserved", "indexed_header"
+    if _REF_OR_SPEAKER_TAG.fullmatch(stripped):
+        return "preserved", "reference_or_speaker_tag"
+    if _OPEN_D_TAG.search(before):
+        close_d = _CLOSE_D_TAG.search(after)
+        tail = after[:close_d.start()] if close_d is not None else after.split("\n", 1)[0]
+        if tail.strip():
+            return "preserved", "language_tag"
+    if not any(ch.isalpha() for ch in stripped):
+        return "preserved", "non_lexical"
+    return "recognized", "single_bracket"
+
+
+def _scan_single_brackets(text):
+    """Scan one prompt string, promoting semantic single brackets and recording every bracket span."""
     if "[" not in text:
-        return text
+        try:
+            parsed = exp.parse_markers(text, on_malformed="error")
+        except ValueError as exc:
+            raise ValueError(f"Semantic marker parse failed: {str(exc).split(';')[0]}. Use [[phrase]].") from exc
+        return text, parsed, []
+
     out = []
+    brackets = []
     i = 0
     n = len(text)
-    plain_start = 0
-
-    def flush(end):
-        nonlocal plain_start
-        if end > plain_start:
-            out.append(_SHORT.sub(r"[[\1]]", text[plain_start:end]))
-            plain_start = end
-
     while i < n:
         if text.startswith(exp.ESC_OPEN, i):
-            flush(i)
             out.append(exp.ESC_OPEN)
+            brackets.append({"raw": exp.ESC_OPEN, "start": i, "end": i + len(exp.ESC_OPEN),
+                             "decision": "preserved", "reason": "escaped_double_bracket"})
             i += len(exp.ESC_OPEN)
-            plain_start = i
             continue
         if text.startswith(exp.ESC_CLOSE, i):
-            flush(i)
             out.append(exp.ESC_CLOSE)
+            brackets.append({"raw": exp.ESC_CLOSE, "start": i, "end": i + len(exp.ESC_CLOSE),
+                             "decision": "preserved", "reason": "escaped_double_bracket"})
             i += len(exp.ESC_CLOSE)
-            plain_start = i
             continue
         if text.startswith(exp.OPEN_MARK, i):
-            flush(i)
             depth = 1
             j = i + 2
+            has_inner_open = False
             while j < n and depth > 0:
                 if text.startswith(exp.OPEN_MARK, j):
+                    has_inner_open = True
                     depth += 1
                     j += 2
                 elif text.startswith(exp.CLOSE_MARK, j):
@@ -143,13 +190,92 @@ def _normalize_short_markers(text):
                     j += 2
                 else:
                     j += 1
-            out.append(text[i:j])
-            i = j
-            plain_start = j
+            region_end = j if depth == 0 else n
+            raw = text[i:region_end]
+            if depth == 0 and not has_inner_open and raw[2:-2].strip():
+                brackets.append({"raw": raw, "start": i, "end": region_end,
+                                 "decision": "recognized", "reason": "double_bracket"})
+            else:
+                reason = "malformed_double_bracket"
+                brackets.append({"raw": raw, "start": i, "end": region_end,
+                                 "decision": "preserved", "reason": reason})
+            out.append(raw)
+            i = region_end
             continue
+        if text.startswith(r"\[", i):
+            j = i + 2
+            end_esc = -1
+            while j < n and text[j] != "\n":
+                if text.startswith(r"\]", j):
+                    end_esc = j + 2
+                    break
+                j += 1
+            if end_esc != -1:
+                raw = text[i:end_esc]
+                out.append(raw)
+                brackets.append({"raw": raw, "start": i, "end": end_esc,
+                                 "decision": "preserved", "reason": "escaped_bracket"})
+                i = end_esc
+            else:
+                out.append(r"\[")
+                brackets.append({"raw": r"\[", "start": i, "end": i + 2,
+                                 "decision": "preserved", "reason": "escaped_bracket"})
+                i += 2
+            continue
+        if text[i] == "[":
+            close_pos = text.find("]", i + 1)
+            nl_pos = text.find("\n", i + 1)
+            next_open = text.find("[", i + 1)
+            if close_pos == -1 or (nl_pos != -1 and nl_pos < close_pos):
+                out.append("[")
+                brackets.append({"raw": "[", "start": i, "end": i + 1,
+                                 "decision": "preserved", "reason": "unclosed_bracket"})
+                i += 1
+                continue
+            if next_open != -1 and next_open < close_pos:
+                depth = 1
+                j = i + 1
+                stop_for_double = False
+                while j < n and text[j] != "\n" and depth > 0:
+                    if text.startswith(exp.OPEN_MARK, j) or text.startswith(exp.ESC_OPEN, j):
+                        stop_for_double = True
+                        break
+                    if text[j] == "[":
+                        depth += 1
+                    elif text[j] == "]":
+                        depth -= 1
+                    j += 1
+                if not stop_for_double and depth == 0:
+                    raw = text[i:j]
+                    out.append(re.sub(r"(?<!\\)\]\]", r"\\]]", raw))
+                    brackets.append({"raw": raw, "start": i, "end": j,
+                                     "decision": "preserved", "reason": "nested_single_bracket"})
+                    i = j
+                    continue
+                out.append("[")
+                brackets.append({"raw": "[", "start": i, "end": i + 1,
+                                 "decision": "preserved", "reason": "nested_single_bracket"})
+                i += 1
+                continue
+            inner = text[i + 1:close_pos]
+            raw = text[i:close_pos + 1]
+            decision, reason = _classify_single_bracket(inner, text[:i], text[close_pos + 1:])
+            brackets.append({"raw": raw, "start": i, "end": close_pos + 1,
+                             "decision": decision, "reason": reason})
+            if decision == "recognized":
+                out.append(f"{exp.OPEN_MARK}{inner}{exp.CLOSE_MARK}")
+            else:
+                out.append(raw)
+            i = close_pos + 1
+            continue
+        out.append(text[i])
         i += 1
-    flush(n)
-    return "".join(out)
+    source = "".join(out)
+    try:
+        parsed = exp.parse_markers(source, on_malformed="error")
+    except ValueError as exc:
+        raise ValueError(f"Semantic marker parse failed: {str(exc).split(';')[0]}. Use [[phrase]].") from exc
+    return source, parsed, brackets
 
 
 def _raw_marker_spans(source):
@@ -180,23 +306,24 @@ def _raw_marker_spans(source):
 
 
 def _prepare_single(text):
-    source = _normalize_short_markers(text)
-    try:
-        return source, exp.parse_markers(source, on_malformed="error")
-    except ValueError as exc:
-        raise ValueError(f"Semantic marker parse failed: {str(exc).split(';')[0]}. Use [[phrase]].") from exc
+    source, parsed, _ = _scan_single_brackets(text)
+    return source, parsed
 
 
-def prepare(text):
+def scan_brackets(text):
+    """Single source of truth for marker recognition and bracket diagnostics."""
     items = _json_string_list(text)
     if items is not None:
         markers = []
         clean_parts = []
         warnings = []
-        for item in items:
-            _, parsed = _prepare_single(item)
+        all_brackets = []
+        for idx, item in enumerate(items):
+            _, parsed, item_brackets = _scan_single_brackets(item)
             clean_parts.append(parsed.clean_text)
             warnings.extend(parsed.warnings)
+            for b in item_brackets:
+                all_brackets.append({"item_index": idx, **b})
             for m in parsed.markers:
                 markers.append(replace(m, index=len(markers)))
         combined = exp.MarkerParseResult(
@@ -205,8 +332,13 @@ def prepare(text):
             warnings=tuple(warnings),
             boundary_map=(),
         )
-        return text, combined
-    return _prepare_single(text)
+        return text, combined, all_brackets
+    return _scan_single_brackets(text)
+
+
+def prepare(text):
+    source, parsed, _ = scan_brackets(text)
+    return source, parsed
 
 
 def receipt(text, result, status, cfg, details):
@@ -215,22 +347,25 @@ def receipt(text, result, status, cfg, details):
 
     meta = dict(status=status, semantic_seed=cfg.semantic_seed, pool_mode=cfg.pool_mode,
                 input_sha256=digest(text), output_sha256=digest(result), **details)
-    logging.info("Semantic Prompt status=%s seed=%s input=%s output=%s", status,
-                 cfg.semantic_seed, meta["input_sha256"], meta["output_sha256"])
+    preserved = sum(1 for b in meta.get("brackets", ()) if b.get("decision") == "preserved")
+    logging.info("Semantic Prompt status=%s seed=%s input=%s output=%s preserved_brackets=%d", status,
+                 cfg.semantic_seed, meta["input_sha256"], meta["output_sha256"], preserved)
     return result, json.dumps(meta, indent=2, ensure_ascii=False)
 
 
 def _resolve_single(clip, text, cfg):
-    source, parsed = _prepare_single(text)
+    source, parsed, brackets = _scan_single_brackets(text)
     if not parsed.markers:
-        return parsed.clean_text, "no_markers", dict(enabled=True, bypassed_reason="no_markers")
+        return parsed.clean_text, "no_markers", dict(
+            enabled=True, bypassed_reason="no_markers", brackets=brackets
+        )
     if getattr(getattr(clip, "tokenizer", None), "clip", None) != exp.TOKENIZER_KEY:
         raise ValueError("Semantic prompt requires a Krea 2 Qwen3-VL-4B resolver CLIP.")
     scene = parsed.clean_text
     kinds = [intent(m.phrase, scene[:m.start]) for m in parsed.markers]
     categories = [m for m, k in zip(parsed.markers, kinds) if k == "category"]
     jobs = [(m, k) for m, k in zip(parsed.markers, kinds) if k != "category"]
-    details = dict(enabled=True, markers=len(kinds), cache_hits=0, summary=[], kinds=kinds)
+    details = dict(enabled=True, markers=len(kinds), cache_hits=0, summary=[], kinds=kinds, brackets=brackets)
     summary_items = []
     changes = []
     if categories:
@@ -294,6 +429,7 @@ def resolve(clip, text, cfg):
         item_details = []
         all_kinds = []
         all_summary = []
+        all_brackets = []
         total_markers = 0
         total_hits = 0
         any_expanded = False
@@ -307,6 +443,8 @@ def resolve(clip, text, cfg):
             total_hits += int(det_i.get("cache_hits", 0))
             all_kinds.extend(det_i.get("kinds", ()))
             all_summary.extend(det_i.get("summary", ()))
+            for b in det_i.get("brackets", ()):
+                all_brackets.append({"item_index": idx, **b})
             item_details.append(dict(index=idx, status=status_i, **det_i))
         result = json.dumps(resolved_items, ensure_ascii=False) if any_changed else text
         status = "expanded" if any_expanded else "no_markers"
@@ -318,6 +456,7 @@ def resolve(clip, text, cfg):
             cache_hits=total_hits,
             kinds=all_kinds,
             summary=all_summary,
+            brackets=all_brackets,
             **({} if any_expanded else {"bypassed_reason": "no_markers"}),
         )
         return receipt(text, result, status, cfg, details)
