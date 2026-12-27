@@ -25,6 +25,8 @@ spec = importlib.util.spec_from_file_location("dora_fixtures", Path(sys.path[0])
 fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 dora_modules = fixtures.dora_modules
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_krea2_semantic_expand import fake_language_model  # noqa: E402,F401  (autouse)
 
 
 @pytest.mark.parametrize("marker", ["[[yoga action]]", "[YOGA ACTION]"])
@@ -242,7 +244,6 @@ def test_executor_af_cache_and_multiprompt_matrix(monkeypatch, cache_name):
             calls.append((phrase, slot, ds, digest))
             return {"text": text, "raw_text": text, "ids": exp._raw_encode_ids(self.tok, text), "seconds": 0.0, "passes": 1}
 
-    monkeypatch.setattr(exp, "_probe_model_dtypes", lambda _: ("bf16", "fp8"))
     monkeypatch.setattr(exp, "ComfyQwen3VLBackend", Backend)
     for name, cls in dict(MatrixLoader=Loader, MatrixSource=Source, MatrixList=ListSource, MatrixSink=Sink,
                           PreviewAny=PreviewAny, Krea2SemanticPrompt=t.nodes.Krea2SemanticPrompt).items():

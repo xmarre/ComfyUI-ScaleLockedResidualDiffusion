@@ -148,6 +148,30 @@ def _ids(text):
     return exp._raw_encode_ids(_tokenizer().qwen3vl_4b.tokenizer, text)
 
 
+class _FakeResolver(nodes.semantic_prompt.semantic_lm.Resolver):
+    """The resolver of a ``_FakeClip``: the real Krea 2 tokenizer, and ``exp.ComfyQwen3VLBackend`` as its engine."""
+    check = nodes.semantic_prompt.semantic_lm.ModelCheck(0.0, "")
+
+    def __init__(self, clip):
+        lm = nodes.semantic_prompt.semantic_lm
+        self.clip, self.tok = clip, clip.tokenizer.qwen3vl_4b.tokenizer
+        self.chat, self.device, self.precision = lm.chat_format_of(self.tok), clip.patcher.load_device, ("bf16", "fp8")
+        self.control_ids = frozenset(self.tok.added_tokens_decoder)
+
+    def backend(self, text=""):
+        return exp.ComfyQwen3VLBackend(self.clip, self.tok)
+
+    def describe(self, text=""):
+        return {"model": "fake"}
+
+
+@pytest.fixture(autouse=True)
+def fake_language_model(monkeypatch):
+    lm = nodes.semantic_prompt.semantic_lm
+    real = lm.open_resolver
+    monkeypatch.setattr(lm, "open_resolver", lambda clip: _FakeResolver(clip) if isinstance(clip, _FakeClip) else real(clip))
+
+
 def _answers(pick, seconds=0.01):
     """Stub backend whose answer text is ``pick(phrase, slot, draw_seed)`` or a fixed string."""
     def answer(ph, sl, ds, cfg):
@@ -1750,7 +1774,7 @@ def test_prompt_lazy_and_literal_paths():
     assert node.check_lazy_status(r"\[[literal\]]", True) == []
     assert node.expand(r"\[[literal\]]", True, 91, "direct")[0] == "[[literal]]"
     assert node.check_lazy_status(text, True) == ["resolver_clip"]
-    with pytest.raises(ValueError, match="Qwen3-VL-4B"):
+    with pytest.raises(ValueError, match="not a loaded ComfyUI CLIP"):
         node.expand(text, True, 91, "direct", resolver_clip=object())
 
 
@@ -1785,7 +1809,7 @@ def test_video_marker_transport(monkeypatch):
     literal = "[0-5s]\n[Shot 1] <Picture 1>"
     assert node.expand(literal, True, 2, "direct")[0] == literal
     assert node.check_lazy_status("[YOGA ACTION]", True) == ["resolver_clip"]
-    with pytest.raises(ValueError, match="blocked"):
+    with pytest.raises(ValueError, match="control tokens"):
         node.expand("<|image_pad|> [[animals]]", True, 42, "direct", resolver_clip=_FakeClip())
 
 

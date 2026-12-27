@@ -1095,7 +1095,7 @@ def _bytes_to_unicode() -> dict[int, str]:
 
 
 _BYTE_DECODER = {c: b for b, c in _bytes_to_unicode().items()}
-_VOCAB_MASK_CACHE: OrderedDict[tuple[int, int, int, int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor, set[int], set[int]]] = OrderedDict()
+_VOCAB_MASK_CACHE: OrderedDict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor, set[int], set[int]]] = OrderedDict()
 _VOCAB_FINALIZERS: dict[int, weakref.finalize] = {}
 _VOCAB_LOCK = threading.RLock()
 
@@ -1167,21 +1167,26 @@ def _cached_vocab_masks(
     vocab_size: int,
     device: torch.device,
     tokenizer=None,
+    *,
+    inner=None,
+    end_ids: Sequence[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, set[int], set[int]]:
-    inner = getattr(tokenizer, TOKENIZER_KEY, None) if tokenizer is not None else None
+    """``inner`` and ``end_ids`` replace the Krea 2 tokenizer wrapper and its end tokens for other models."""
+    if inner is None and tokenizer is not None:
+        inner = getattr(tokenizer, TOKENIZER_KEY, None)
     inv = getattr(inner, "inv_vocab", None)
     if isinstance(inv, Mapping) and inv:
         known = min(max(int(k) for k in inv.keys()) + 1, vocab_size)
     else:
         known = min(len(hf_tok) if hasattr(hf_tok, "__len__") else vocab_size, vocab_size)
-    cache_key = (id(hf_tok), id(inv) if inv is not None else 0, known, vocab_size, str(device))
+    end_ids = sorted({_raw_encode_ids(hf_tok, e)[0] for e in ENDS} if end_ids is None else set(end_ids))
+    cache_key = (id(hf_tok), id(inv) if inv is not None else 0, known, vocab_size, str(device), tuple(end_ids))
     with _VOCAB_LOCK:
         hit = _VOCAB_MASK_CACHE.get(cache_key)
         if hit is not None:
             _VOCAB_MASK_CACHE.move_to_end(cache_key)
             return hit
 
-    end_ids = sorted({_raw_encode_ids(hf_tok, e)[0] for e in ENDS})
     ends = torch.tensor(end_ids, device=device, dtype=torch.long)
     use = torch.ones(vocab_size, dtype=torch.bool, device=device)
     use[known:] = False
@@ -1191,10 +1196,12 @@ def _cached_vocab_masks(
     added = added_raw if isinstance(added_raw, Mapping) else {}
     cut = [False] * vocab_size
     if isinstance(inv, Mapping) and inv:
+        # Byte-level vocabularies write a line break as U+010A. In the others that is a letter.
+        byte_level = any(s == "\u0120the" for s in inv.values())
         for tid, tok_str in inv.items():
             idx = int(tid)
             if 0 <= idx < known and isinstance(tok_str, str):
-                if (idx in added and "\n" in tok_str) or ("\u010a" in tok_str):
+                if "\u010a" in tok_str if byte_level and idx not in added else "\n" in tok_str or tok_str == "<0x0A>":
                     cut[idx] = True
     elif hasattr(hf_tok, "convert_ids_to_tokens"):
         for idx, tok_str in enumerate(hf_tok.convert_ids_to_tokens(list(range(known)))):
@@ -1358,7 +1365,7 @@ def _has_scheduled_hooks(clip) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# ComfyUI Qwen3-VL-4B autoregressive backend (reuses loaded model in place)
+# Autoregressive backend for ComfyUI's Llama2_ decoders (reuses the loaded model in place)
 # ---------------------------------------------------------------------------
 
 def _empty_tuple_kv(llama_model, device: torch.device, dtype: torch.dtype) -> list[tuple[torch.Tensor, torch.Tensor, int]]:
@@ -1408,7 +1415,11 @@ def _probe_model_dtypes(clip) -> tuple[str, str] | None:
 
 
 class ComfyQwen3VLBackend:
-    """Thin adapter around ComfyUI's loaded ``Krea2Qwen3VLClipModel.transformer``."""
+    """Thin adapter around ComfyUI's loaded ``Krea2Qwen3VLClipModel.transformer``.
+
+    Only the constructor and :meth:`member_prompt` are specific to Krea 2. ``semantic_lm`` derives the backends for
+    other language models from this class.
+    """
 
     def __init__(self, clip, hf_tok):
         te = clip.cond_stage_model
@@ -1432,6 +1443,9 @@ class ComfyQwen3VLBackend:
         self.te_precision = str(getattr(self.llama.embed_tokens.weight, "dtype", self.dtype))
         self._yes_no_ids: tuple[torch.Tensor, torch.Tensor] | None = None
 
+    def member_prompt(self, subject: str, answer: str) -> str:
+        return MEMBER_CHECK_TEMPLATE.format(subject=subject, answer=answer)
+
     def _get_yes_no_tensors(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self._yes_no_ids is None:
             yes_ids = sorted({tid for s in ("Yes", "yes", " Yes", " yes") for tid in _raw_encode_ids(self.hf_tok, s)[:1]})
@@ -1451,7 +1465,7 @@ class ComfyQwen3VLBackend:
         # Tokenize the complete prompt in one call so BPE merges the space before ``answer``.
         q_ids = _raw_encode_ids(
             self.hf_tok,
-            MEMBER_CHECK_TEMPLATE.format(subject=_escape_roundtrip(phrase), answer=answer),
+            self.member_prompt(_escape_roundtrip(phrase), answer),
         )
         if self.device.type == "cuda":
             t0 = torch.cuda.Event(enable_timing=True)
@@ -1611,9 +1625,9 @@ class ComfyQwen3VLBackend:
         return parsed
 
     def _rows_prefill(self, prefix_kv: Sequence[tuple[torch.Tensor, torch.Tensor, int]], rows: Sequence[Sequence[int]],
-                      steps: int) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
+                      steps: int) -> tuple[torch.Tensor, Callable[..., torch.Tensor]]:
         """Hidden state at the last token of every row behind the shared prefix, and a function that feeds one more
-        token to each row.
+        token to each row. The function also receives which rows are complete.
 
         Rows are padded on the left to a multiple of ``ROW_LENGTH_STEP``. Padded positions are masked, and every
         token keeps the position that it has in a row of its own.
@@ -1624,10 +1638,11 @@ class ComfyQwen3VLBackend:
         total = past + length + steps
         pads = torch.tensor([length - len(r) for r in rows], device=self.device)
         ids = torch.tensor([[0] * (length - len(r)) + list(r) for r in rows], device=self.device, dtype=torch.long)
-        cos, sin, neg_sin = self.llama.compute_freqs_cis(torch.arange(total, device=self.device).unsqueeze(0), self.device)
+        table = self.llama.compute_freqs_cis(torch.arange(total, device=self.device).unsqueeze(0), self.device)
 
-        def freqs(at: torch.Tensor):
-            return tuple(t[0, 0][at].unsqueeze(1) for t in (cos, sin, neg_sin))
+        def freqs(at: torch.Tensor, part=table):
+            # Models with several rotary bases return one entry for each base.
+            return tuple(t[0, 0][at].unsqueeze(1) if torch.is_tensor(t) else freqs(at, t) for t in part)
 
         cfg = self.llama.config
         shape = (count, cfg.num_key_value_heads, total, cfg.head_dim)
@@ -1660,7 +1675,7 @@ class ComfyQwen3VLBackend:
         last = run(ids, past, past + (own - pads[:, None]).clamp_min(0), closed)
         fed = 0
 
-        def feed(tokens: torch.Tensor) -> torch.Tensor:
+        def feed(tokens: torch.Tensor, _done: Sequence[bool] = ()) -> torch.Tensor:
             nonlocal fed
             end = width + fed
             fed += 1
@@ -1704,7 +1719,7 @@ class ComfyQwen3VLBackend:
                     empty[r] = is_break
                 if all(done) or k + 1 == steps:
                     break
-                hidden = feed(picked)
+                hidden = feed(picked, done)
         # Every step above ends with a host read, so the wall time covers the device work.
         seconds = round((time.perf_counter() - wall0) / count, 4)
         return [{**_extract_single_line(self.hf_tok, *o, d, self._stop_set, self._break_set), "seconds": seconds, "passes": passes,
@@ -1715,7 +1730,7 @@ class ComfyQwen3VLBackend:
         """:meth:`member_score` for several ``(phrase, answer)`` pairs in one group."""
         wall0 = time.perf_counter()
         yes_t, no_t = self._get_yes_no_tensors()
-        rows = [_raw_encode_ids(self.hf_tok, MEMBER_CHECK_TEMPLATE.format(subject=_escape_roundtrip(p), answer=a)) for p, a in pairs]
+        rows = [_raw_encode_ids(self.hf_tok, self.member_prompt(_escape_roundtrip(p), a)) for p, a in pairs]
         with _device_ctx(self.device), _quantized_ctx(self.te, self.device):
             hidden, _ = self._rows_prefill((), rows, 0)
             logits = self.transformer.logits(hidden)[:, -1].float()
@@ -2008,14 +2023,20 @@ def resolve_and_tokenize(
     prefix_cache: PrefixKVCache | None = None,
     pool_cache: PoolCache | None = None,
     backend_factory: Callable[[Any, Any], Any] | None = None,
+    resolver: Any | None = None,
 ) -> tuple[dict[str, list[list[tuple[int, float]]]], str, ExpansionReport]:
     """Expand ``[[phrase]]`` markers and return directly spliced ComfyUI ``tokens`` + report.
 
     When ``cfg.enabled`` is ``False``, callers skip this function completely for zero overhead.
+
+    With a ``semantic_lm.Resolver``, any language model writes the names and only the text is expanded: the returned
+    tokens are empty and the report has no conditioning rows. Without one, ``clip`` must be the Krea 2 text encoder.
     """
     def plain(reason: str, clean: str, *, enabled: bool = True, warnings: Sequence[str] = (),
               boundary_map: tuple[int, ...] = (), tokens=None):
-        return clip.tokenize(clean) if tokens is None else tokens, clean, ExpansionReport(
+        if tokens is None:
+            tokens = clip.tokenize(clean) if resolver is None else {}
+        return tokens, clean, ExpansionReport(
             enabled=enabled, bypassed_reason=reason, original_prompt=text, expanded_text=clean,
             token_spliced=False, entries=(), warnings=tuple(warnings), cache_hits=0, total_candidate_seconds=0.0,
             boundary_map=boundary_map, pool_mode=cfg.pool_mode, semantic_seed=cfg.semantic_seed,
@@ -2043,21 +2064,28 @@ def resolve_and_tokenize(
         return bypass("multimodal_inputs_active", "multimodal image inputs are not supported")
     if _has_scheduled_hooks(clip):
         return bypass("scheduled_clip_hooks_active", "scheduled CLIP hooks produce time-varying encoder states")
-    hf_tok = _qwen_wrapper(clip.tokenizer)
-    if hf_tok is None:
-        return bypass("unsupported_tokenizer", "CLIP does not expose Krea 2 Qwen3-VL tokenizer")
+    if resolver is None:
+        hf_tok = _qwen_wrapper(clip.tokenizer)
+        if hf_tok is None:
+            return bypass("unsupported_tokenizer", "CLIP does not expose Krea 2 Qwen3-VL tokenizer")
 
-    prefix, suffix = effective_template(clip.tokenizer)
-    plain_tokens = clip.tokenize(parsed.clean_text)
-    if _single_batch_ids(plain_tokens) != _raw_encode_ids(hf_tok, prefix + _escape_roundtrip(parsed.clean_text) + suffix):
-        return bypass("unsupported_tokenization",
-                      "this prompt or CLIP uses its own chat template, embeddings, padding or token weights",
-                      tokens=plain_tokens)
+        prefix, suffix = effective_template(clip.tokenizer)
+        plain_tokens = clip.tokenize(parsed.clean_text)
+        if _single_batch_ids(plain_tokens) != _raw_encode_ids(hf_tok, prefix + _escape_roundtrip(parsed.clean_text) + suffix):
+            return bypass("unsupported_tokenization",
+                          "this prompt or CLIP uses its own chat template, embeddings, padding or token weights",
+                          tokens=plain_tokens)
+    else:
+        hf_tok, plain_tokens = resolver.tok, {}
+        prefix, suffix = resolver.name_frame()
 
     p_cache = _DEFAULT_PREFIX_CACHE if prefix_cache is None else prefix_cache
     c_cache = _DEFAULT_POOL_CACHE if pool_cache is None else pool_cache
     te_model = getattr(clip, "cond_stage_model", None)
-    probed = _probe_model_dtypes(clip) if backend_factory is None else None
+    if resolver is not None:
+        probed = resolver.precision
+    else:
+        probed = _probe_model_dtypes(clip) if backend_factory is None else None
     width = 1 if len(parsed.markers) <= SINGLE_ROW_MARKERS else ROW_WIDTH
     backend = None
     prefix_kv = None
@@ -2065,6 +2093,8 @@ def resolve_and_tokenize(
     start_str = prefix + cfg.wish
 
     def make_backend():
+        if resolver is not None:
+            return resolver.backend(parsed.clean_text)
         if backend_factory is None and hasattr(clip, "load_model"):
             clip.load_model(plain_tokens)
         return (backend_factory or ComfyQwen3VLBackend)(clip, hf_tok)
@@ -2092,7 +2122,8 @@ def resolve_and_tokenize(
                 for out in ("", " It is not x.")
             ]
             head_ids = longest_common_prefix(sample_texts, len(_raw_encode_ids(hf_tok, start_str)))
-            pk_key = prefix_cache_key(te_model, identity, head_ids, str(getattr(backend, "device", "")))
+            pk_key = prefix_cache_key(te_model, identity, head_ids,
+                                      str(getattr(backend, "cache_tag", getattr(backend, "device", ""))))
             prefix_kv = p_cache.get(pk_key) if identity.in_memory_cacheable else None
             if prefix_kv is None:
                 prefix_kv = backend.build_prefix(head_ids)
@@ -2175,7 +2206,7 @@ def resolve_and_tokenize(
         continued = int(got.get("continued", 0))
         if answer == UNFINISHED or not ids or (continued and _CLAUSE_RE.search(raw)):
             reason = "unfinished"
-        elif any(t >= SPECIAL_ID_MIN for t in ids) or not _usable_text(raw):
+        elif any(t >= SPECIAL_ID_MIN if resolver is None else t in resolver.control_ids for t in ids) or not _usable_text(raw):
             reason = "unsafe"
         else:
             reason = "" if _norm_words(answer) else "empty"
@@ -2444,16 +2475,21 @@ def resolve_and_tokenize(
     spliced_ids, expanded_text, insertions, phrase_spans, cand_spans = _splice_tokens_direct(
         hf_tok, prefix, suffix, parsed.clean_text, parsed.markers, chosen
     )
-    any_spliced = any(c is not None for c in chosen)
+    any_spliced = resolver is None and any(c is not None for c in chosen)
     final_tokens = {TOKENIZER_KEY: [[(int(tid), 1.0) for tid in spliced_ids]]} if any_spliced else plain_tokens
-    final_ids = [int(t[0]) for t in final_tokens[TOKENIZER_KEY][0]]
+    if resolver is None:
+        final_ids = [int(t[0]) for t in final_tokens[TOKENIZER_KEY][0]]
+        text_rows = [len(ids) - max(_template_end_of(ids), 0) for ids in (_single_batch_ids(plain_tokens), final_ids)]
+        rows_of = _row_finder(hf_tok, final_ids, prefix, expanded_text, tokenizer=clip.tokenizer)
+    else:
+        text_rows = [0, 0]
 
-    text_rows = [len(ids) - max(_template_end_of(ids), 0) for ids in (_single_batch_ids(plain_tokens), final_ids)]
+        def rows_of(_span):
+            return ()
     if text_rows[1] > REFERENCE_TEXT_ROWS:
         warnings.append(f"the prompt has {text_rows[1]} text rows with the added names and {text_rows[0]} without; Krea 2 "
                         f"was published for up to {REFERENCE_TEXT_ROWS}. Nothing is cut, but the picture may follow "
                         "parts of the prompt less well")
-    rows_of = _row_finder(hf_tok, final_ids, prefix, expanded_text, tokenizer=clip.tokenizer)
     report_entries = []
     for (m, slot, pick, hit), p_sp, c_sp in zip(picks, phrase_spans, cand_spans):
         fb = bool(pick["unfinished"])
@@ -2509,8 +2545,8 @@ def resolve_and_tokenize(
         encoder_passes=passes,
         text_rows=tuple(text_rows),
     )
-    logger.info("Krea 2 expansion (%s) markers=%d draws=%d encoder_passes=%d cache_hits=%d wall_seconds=%.3f",
+    logger.info("Semantic expansion (%s) markers=%d draws=%d encoder_passes=%d cache_hits=%d wall_seconds=%.3f",
                 cfg.pool_mode, len(markers), draws, passes, report.cache_hits, time.perf_counter() - started)
     for line in report.summary():
-        logger.info("Krea 2 semantic expand (%s, seed %d): %s", cfg.pool_mode, cfg.semantic_seed, line)
+        logger.info("Semantic expand (%s, seed %d): %s", cfg.pool_mode, cfg.semantic_seed, line)
     return final_tokens, expanded_text, report

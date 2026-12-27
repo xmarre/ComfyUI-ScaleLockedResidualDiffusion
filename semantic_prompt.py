@@ -10,6 +10,7 @@ import unicodedata
 import weakref
 
 from . import krea2_semantic_expand as exp
+from . import semantic_lm
 
 
 SCRIPT_CACHE_VERSION = "script-v4"
@@ -359,9 +360,9 @@ def _resolve_single(clip, text, cfg):
         return parsed.clean_text, "no_markers", dict(
             enabled=True, bypassed_reason="no_markers", brackets=brackets
         )
-    if getattr(getattr(clip, "tokenizer", None), "clip", None) != exp.TOKENIZER_KEY:
-        raise ValueError("Semantic prompt requires a Krea 2 Qwen3-VL-4B resolver CLIP.")
     scene = parsed.clean_text
+    resolver = semantic_lm.open_resolver(clip)
+    resolver.refuse_control_text(scene)
     kinds = [intent(m.phrase, scene[:m.start]) for m in parsed.markers]
     categories = [m for m, k in zip(parsed.markers, kinds) if k == "category"]
     jobs = [(m, k) for m, k in zip(parsed.markers, kinds) if k != "category"]
@@ -386,7 +387,8 @@ def _resolve_single(clip, text, cfg):
             name_source = "".join(parts)
         repeat = len({exp._norm_words(m.phrase) for m in categories}) != len(categories)
         _, _, report = exp.resolve_and_tokenize(clip, name_source,
-                                                replace(cfg, reject_duplicates=cfg.reject_duplicates or repeat))
+                                                replace(cfg, reject_duplicates=cfg.reject_duplicates or repeat),
+                                                resolver=resolver)
         if report.bypassed_reason:
             raise ValueError(f"Semantic resolution blocked: {report.bypassed_reason}")
         if len(report.entries) != len(categories) or any(e.falls_back for e in report.entries):
@@ -404,7 +406,7 @@ def _resolve_single(clip, text, cfg):
         details.update(cache_hits=report.cache_hits, resolver=report.to_dict())
     if jobs:
         _LAST_SCRIPT_META.info = None
-        entries, hit = generate(clip, scene, jobs, cfg)
+        entries, hit = generate(resolver, scene, jobs, cfg)
         details.update(script=entries, script_cache_hit=hit)
         meta_info = getattr(_LAST_SCRIPT_META, "info", None)
         if meta_info is not None:
@@ -413,6 +415,7 @@ def _resolve_single(clip, text, cfg):
         for (m, _), e in zip(jobs, entries, strict=True):
             changes.append((m.start, m.end, e["answer"]))
             summary_items.append((m.index, f'{m.phrase} → {e["answer"]}'))
+    details["resolver_model"] = resolver.describe(scene)
     details["summary"] = [line for _, line in sorted(summary_items)]
     expanded = scene
     for start, end, value in sorted(changes, reverse=True):
@@ -464,10 +467,8 @@ def resolve(clip, text, cfg):
     return receipt(text, expanded, status, cfg, details)
 
 
-_SYSTEM = ("<|im_start|>system\nYou write short, concrete video script inserts. Answer with only the missing "
-           "words, one line, in the scene language. No labels, brackets, timestamps or explanations."
-           "<|im_end|>\n<|im_start|>user\n")
-_END = "<|im_end|>\n<|im_start|>assistant\n"
+_SYSTEM = ("You write short, concrete video script inserts. Answer with only the missing "
+           "words, one line, in the scene language. No labels, brackets, timestamps or explanations.")
 _TASK = {
     "dialogue": "Write only the actual spoken words, one short sentence of 5 to 10 words. No speaker label.",
     "yoga": "Name one yoga pose in English only, e.g. Mountain Pose. Use a different pose each time. No Sanskrit.",
@@ -544,6 +545,7 @@ def clean_answer(kind, raw, left, right):
 
 
 def request(scene, marker, kind, history, rejected, focus=None):
+    """The user turn that asks for one insert."""
     left, right = scene[:marker.start], scene[marker.end:]
     if focus is not None:
         previous, movement = focus
@@ -558,19 +560,15 @@ def request(scene, marker, kind, history, rejected, focus=None):
         prior += "\nFrame the immediately preceding movement. Keep the same subject."
     if rejected:
         prior += "\nDo not repeat: " + " / ".join(rejected)
-    return (f"Scene: {context}\nFill ___ with {marker.phrase}. " + _TASK[kind] + prior + _END)
+    return (f"Scene: {context}\nFill ___ with {marker.phrase}. " + _TASK[kind] + prior)
 
 
-def generate(clip, scene, jobs, cfg):
+def generate(resolver, scene, jobs, cfg):
     """Batch independent requests. Keep dependencies local to a conversation or movement."""
-    tok = exp._qwen_wrapper(clip.tokenizer)
-    if tok is None or exp._has_scheduled_hooks(clip) or "<|" in scene:
-        raise ValueError("Semantic script generation requires a static Krea 2 resolver.")
-    precision = exp._probe_model_dtypes(clip)
-    if precision is None:
-        raise ValueError("Missing Qwen3-VL-4B language weights for script generation.")
-    identity = exp._model_identity(clip, _SYSTEM, _END, *precision)
-    device = str(clip.patcher.load_device)
+    tok, clip = resolver.tok, resolver.clip
+    head, tail = resolver.frame(_SYSTEM)
+    identity = resolver.identity(head, tail)
+    device = str(resolver.device)
     group = [(m.index, m.start, m.end, kind) for m, kind in jobs]
     slots = [exp.marker_slot(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size, m.index, len(jobs))
              for m, _ in jobs]
@@ -603,10 +601,9 @@ def generate(clip, scene, jobs, cfg):
         cached = cache.get(key)
         if cached is not None:
             return cached, True
-    clip.load_model(clip.tokenize(scene))
-    backend = exp.ComfyQwen3VLBackend(clip, tok)
-    prefix = exp._raw_encode_ids(tok, _SYSTEM)
-    pk = exp.prefix_cache_key(clip.cond_stage_model, identity, prefix, device)
+    backend = resolver.backend(scene)
+    prefix = exp._raw_encode_ids(tok, head)
+    pk = exp.prefix_cache_key(clip.cond_stage_model, identity, prefix, str(getattr(backend, "cache_tag", device)))
     kv = exp._DEFAULT_PREFIX_CACHE.get(pk) if identity.in_memory_cacheable else None
     if kv is None:
         kv = backend.build_prefix(prefix)
@@ -646,7 +643,7 @@ def generate(clip, scene, jobs, cfg):
                         motion = jobs[j][0], done[j]["answer"]
                     q = request(scene, m, kind, ready[i], rejected[i], motion)
                     sample = exp.single_draw_seed(exp.single_draw_seed(cfg.draw_seed, seed), m.index)
-                    rows.append((exp._raw_encode_ids(tok, q), m.phrase, slots[i],
+                    rows.append((exp._raw_encode_ids(tok, q + tail), m.phrase, slots[i],
                                  exp.retry_draw_seed(sample, attempt) if attempt else sample))
                 settings = replace(
                     cfg,

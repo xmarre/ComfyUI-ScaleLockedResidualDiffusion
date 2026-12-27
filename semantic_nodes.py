@@ -13,10 +13,13 @@ import hashlib
 import json
 import logging
 
+import torch
+
 from . import krea2_asag, krea2_nag
 from . import krea2_semantic as semantic
 from . import krea2_semantic_expand as _semantic_expand
 from . import semantic_prompt
+from . import semantic_lm
 from . import krea2_guidance_ops as ops
 
 logger = logging.getLogger(__name__)
@@ -992,7 +995,7 @@ class Krea2PromptWeighting:
 
 
 class Krea2SemanticPrompt:
-    """Resolve names with Krea's CLIP and leave downstream tokenization to the consumer."""
+    """Resolve markers with a language model and leave downstream tokenization to the consumer."""
 
     CATEGORY = "conditioning/scale_locked"
     RETURN_TYPES = ("STRING", "STRING")
@@ -1003,7 +1006,9 @@ class Krea2SemanticPrompt:
     def INPUT_TYPES(cls):
         return {"required": {
             "text": ("STRING", {"forceInput": True}),
-            "resolver_clip": ("CLIP", {"lazy": True, "tooltip": "Use CLIPLoader type krea2 with Qwen3-VL-4B."}),
+            "resolver_clip": ("CLIP", {"lazy": True, "tooltip":
+                "A CLIP whose text encoder is a complete autoregressive language model: token embeddings, all layers, final "
+                "norm and output projection. The type of the CLIP loader does not matter as long as it loads the model."}),
             "semantic_expand": ("BOOLEAN", {"default": True, "tooltip": "Off passes the input through verbatim."}),
             "semantic_seed": ("INT", {"default": 0, "min": 0, "max": _semantic_expand.MAX_WIDGET_SEED,
                                       "control_after_generate": True}),
@@ -1012,7 +1017,7 @@ class Krea2SemanticPrompt:
             "expand_reject_duplicates": ("BOOLEAN", {"default": False,
                 "tooltip": "Retry duplicate names in a category pool. Repeated categories enable this automatically."}),
             "expand_member_check": ("BOOLEAN", {"default": False,
-                "tooltip": "Check category membership with Qwen. Applies to category names only."}),
+                "tooltip": "Check category membership with the resolver. Applies to category names only."}),
         }}
 
     def check_lazy_status(self, text, semantic_expand, resolver_clip=None, **kwargs):
@@ -1029,15 +1034,48 @@ class Krea2SemanticPrompt:
         return semantic_prompt.resolve(resolver_clip, text, cfg)
 
 
+class SemanticResolverLoader:
+    """Load a language model whose text encoder file was saved without its output projection."""
+
+    CATEGORY = "loaders/scale_locked"
+    RETURN_TYPES = ("CLIP",)
+    RETURN_NAMES = ("resolver_clip",)
+    FUNCTION = "load"
+    DESCRIPTION = ("Adds lm_head.weight of another file to a text encoder, for models that do not share it with the input "
+                   "embedding. Use the projection of the same model or of the model it was derived from.")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        import folder_paths
+
+        files = folder_paths.get_filename_list("text_encoders")
+        return {"required": {
+            "clip_name": (files, {"tooltip": "Text encoder file with the embeddings and layers of the language model."}),
+            "projection_name": (files, {"tooltip": "File with lm_head.weight. Only this tensor and its quantization data are used."}),
+        }, "optional": {"device": (["default", "cpu"], {"advanced": True})}}
+
+    def load(self, clip_name, projection_name, device="default"):
+        import folder_paths
+
+        options = {}
+        if device == "cpu":
+            options["load_device"] = options["offload_device"] = torch.device("cpu")
+        paths = [folder_paths.get_full_path_or_raise("text_encoders", name) for name in (clip_name, projection_name)]
+        return (semantic_lm.load_with_projection(*paths, embedding_directory=folder_paths.get_folder_paths("embeddings"),
+                                                 model_options=options),)
+
+
 NODE_CLASS_MAPPINGS = {
     "Krea2SemanticPrompt": Krea2SemanticPrompt,
+    "SemanticResolverLoader": SemanticResolverLoader,
     "Krea2SemanticTextEncode": Krea2SemanticTextEncode,
     "Krea2TokenGuidance": Krea2TokenGuidance,
     "Krea2WeightedPromptEncode": Krea2WeightedPromptEncode,
     "Krea2PromptWeighting": Krea2PromptWeighting,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "Krea2SemanticPrompt": "Semantic Prompt (Krea 2 Resolver)",
+    "Krea2SemanticPrompt": "Semantic Prompt (Language Model Resolver)",
+    "SemanticResolverLoader": "Load Resolver CLIP (Output Projection)",
     "Krea2SemanticTextEncode": "Krea 2 Semantic Text Encode (Scale-Locked)",
     "Krea2TokenGuidance": "Krea 2 Token Guidance (Scale-Locked)",
     "Krea2WeightedPromptEncode": "Krea 2 Weighted Prompt Encode (Scale-Locked)",
