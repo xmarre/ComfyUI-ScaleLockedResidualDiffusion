@@ -508,6 +508,7 @@ def test_real_llama_kv_tail_equivalence_and_immutability():
     for p in llama.parameters():
         p.requires_grad_(False)
     torch.nn.init.normal_(llama.embed_tokens.weight, std=0.02)
+    torch.nn.init.ones_(llama.norm.weight)
     for layer in llama.layers:
         for name, param in layer.named_parameters():
             if "norm" in name:

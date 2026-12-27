@@ -83,6 +83,9 @@ MEMBER_QUESTION = ("Subject: {subject}. Proposed answer: {answer}. "
 CHECK_SYSTEM = "You repeat text."
 CHECK_ANSWER = "river, candle, window, garden, silver, mountain, button, paper"
 CHECK_MIN_LOG_PROB = -2.5
+# Logits of trained models spread by a few units. A projection without its quantization scale gives hundreds to thousands,
+# which still copies the list but removes all variation from the answers.
+CHECK_MAX_SPREAD = 50.0
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +288,10 @@ class SequentialBackend(BatchedBackend):
 
     engine = "sequential"
 
+    def __init__(self, resolver: "Resolver"):
+        super().__init__(resolver)
+        self._owners: list[Any] = []
+
     def build_prefix(self, head_ids):
         # Recurrent states cannot be rewound, so the prefix stays a list of tokens.
         return tuple(int(t) for t in head_ids)
@@ -298,12 +305,48 @@ class SequentialBackend(BatchedBackend):
         hidden, _, state = self.llama.forward(None, embeds=embeds, attention_mask=None, past_key_values=state, input_ids=x)
         return hidden[:, -1:], state
 
+    def _new_state(self, capacity):
+        """An empty KV state for one row, and the object that owns its memory or ``None``."""
+        state = self.transformer.init_kv_cache(1, capacity, self.device, self.dtype)
+        if not (hasattr(state, "load") and hasattr(state, "caches")):
+            return state, None
+        # Newer ComfyUI versions return a state without memory. ModelState allocates it as ``CLIP.generate`` does.
+        from comfy.model_state import ModelState
+
+        owner = ModelState()
+        return state.load(owner, self.device).caches, owner
+
+    def _release(self):
+        owners, self._owners = self._owners, []
+        for owner in owners:
+            owner.release()
+        from comfy import model_prefetch
+
+        cleanup = getattr(model_prefetch, "cleanup_prefetch_queues", None)
+        if cleanup is not None:
+            cleanup()
+
+    def generate_rows(self, prefix_kv, rows, cfg):
+        try:
+            return super().generate_rows(prefix_kv, rows, cfg)
+        finally:
+            self._release()
+
+    def member_score_rows(self, pairs):
+        try:
+            return super().member_score_rows(pairs)
+        finally:
+            self._release()
+
     def _rows_prefill(self, prefix_kv, rows, steps):
         hidden, states = [], []
         for row in rows:
             exp._check_interrupt()
             ids = [*prefix_kv, *row]
-            last, state = self._step(ids, self.transformer.init_kv_cache(1, len(ids) + steps, self.device, self.dtype))
+            state, owner = self._new_state(len(ids) + steps)
+            if owner is not None:
+                self._owners.append(owner)
+            last, state = self._step(ids, state)
             hidden.append(last)
             states.append(state)
 
@@ -330,6 +373,7 @@ class SequentialBackend(BatchedBackend):
 class ModelCheck:
     log_prob: float  # mean log probability of the copied list
     reasoning: str  # closed reasoning block that the model needs before an answer
+    spread: float = 0.0  # standard deviation of the logits
 
 
 class _CheckCache:
@@ -458,6 +502,11 @@ class Resolver:
                 f"list with a mean log probability of {found.log_prob:.1f}, and a working model stays near 0. The usual "
                 "cause is an output projection that does not belong to this model, or weights that the loading log reports "
                 "as missing.")
+        if not found.spread <= CHECK_MAX_SPREAD:
+            raise ResolverUnsupported(
+                f"Semantic prompt: the logits of {self.lm.model_class} are too large (standard deviation {found.spread:.0f}). "
+                "Its output projection is quantized and was loaded without its scale. Select this file as both inputs of "
+                "'Load Resolver CLIP (Output Projection)'.")
         return found
 
     @torch.inference_mode()
@@ -482,7 +531,7 @@ class Resolver:
         if backend.engine == "sequential":
             logger.warning("Semantic resolver %s: this decoder does not support the batched engine. Markers are resolved one "
                            "after another, which takes longer.", self.lm.model_class)
-        return ModelCheck(log_prob, reasoning)
+        return ModelCheck(log_prob, reasoning, float(logits.std()))
 
     def describe(self, text: str = "") -> dict[str, Any]:
         head = getattr(self.lm.core.config, "lm_head", False)

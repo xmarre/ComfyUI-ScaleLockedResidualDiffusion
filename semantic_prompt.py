@@ -369,6 +369,12 @@ def _resolve_single(clip, text, cfg):
     details = dict(enabled=True, markers=len(kinds), cache_hits=0, summary=[], kinds=kinds, brackets=brackets)
     summary_items = []
     changes = []
+    problems = []
+
+    def warn(message):
+        problems.append(message)
+        logging.warning("Semantic Prompt: %s", message)
+
     if categories:
         # Keep the original marker grammar for the name resolver. Hide only script delimiters.
         name_source = source
@@ -391,14 +397,23 @@ def _resolve_single(clip, text, cfg):
                                                 resolver=resolver)
         if report.bypassed_reason:
             raise ValueError(f"Semantic resolution blocked: {report.bypassed_reason}")
-        if len(report.entries) != len(categories) or any(e.falls_back for e in report.entries):
+        # A phrase for which the model has no name stays as written. Other failures stop the run.
+        nameless = [e.falls_back and any(x["result"] == "no_answer" for x in e.attempt_log) for e in report.entries]
+        if len(report.entries) != len(categories) or any(
+                e.falls_back and not skip for e, skip in zip(report.entries, nameless)):
             raise ValueError("Semantic candidate generation failed after recovery. No prompt sent.")
         used = {}
-        for m, e in zip(categories, report.entries):
+        for m, e, skip in zip(categories, report.entries, nameless):
+            if skip:
+                warn(f"marker {m.index} ('{m.phrase}'): the resolver has no name for it; the phrase stays as written")
+                summary_items.append((m.index, f"{m.phrase} → (unchanged)"))
+                continue
             names = used.setdefault(exp._norm_words(m.phrase), set())
             key = exp._norm_words(e.answer)
-            if key in names or not key or re.search(r'[\[\]<>\r\n]', e.answer):
-                raise ValueError(f"Semantic candidate failed distinctness or syntax checks at marker {m.index}.")
+            if not key or re.search(r'[\[\]<>\r\n]', e.answer):
+                raise ValueError(f"Semantic candidate failed syntax checks at marker {m.index}.")
+            if key in names:
+                warn(f"marker {m.index} ('{m.phrase}'): no other name after all retries; '{e.answer}' repeats")
             names.add(key)
             tail = "" if scene[m.end:m.end + 1] in exp.STOP_PUNCT else ","
             changes.append((m.end, m.end, ", " + e.answer + tail))
@@ -413,9 +428,12 @@ def _resolve_single(clip, text, cfg):
             details.update(script_cache_version=meta_info[0], script_cache_key=meta_info[1])
         details["cache_hits"] += len(jobs) if hit else 0
         for (m, _), e in zip(jobs, entries, strict=True):
+            if e.get("repeated"):
+                warn(f"marker {m.index} ('{m.phrase}'): no other insert after all retries; '{e['answer']}' repeats")
             changes.append((m.start, m.end, e["answer"]))
             summary_items.append((m.index, f'{m.phrase} → {e["answer"]}'))
     details["resolver_model"] = resolver.describe(scene)
+    details["warnings"] = problems
     details["summary"] = [line for _, line in sorted(summary_items)]
     expanded = scene
     for start, end, value in sorted(changes, reverse=True):
@@ -482,15 +500,15 @@ _DIALOGUE_TAG = re.compile(r"<d>(?:\s*\[[^\[\]\n]+\])?\s*$", re.I)
 
 def intent(phrase, left):
     p = phrase.casefold()
-    if re.search(r"\b(dialogue|spoken line|reply|response|what .+ says)\b", p):
+    if re.search(r"\b(dialogues?|spoken lines?|reply|replies|responses?|what .+ says)\b", p):
         return "dialogue"
     if _DIALOGUE_TAG.search(left.rstrip('"\u201c')):
         return "dialogue"
     if re.search(r"\byoga (action|move|movement|pose|posture)s?\b", p):
         return "yoga"
-    if re.search(r"\bcamera (movement|move|motion|pan)\b", p):
+    if re.search(r"\bcamera (movement|move|motion|pan)s?\b", p):
         return "camera"
-    if re.search(r"\b(action(?! (?:figure|camera|movie|film|hero))|gesture|reaction|expression|movement|body language|description)\b", p):
+    if re.search(r"\b(actions?(?! (?:figure|camera|movie|film|hero))|gestures?|reactions?|expressions?|movements?|poses|postures|body language|descriptions?)\b", p):
         return "action"
     if re.search(r"\b(says|asks|replies|whispers|shouts)[:,]?\s*[\"“]?$", left, re.I):
         return "dialogue"
@@ -517,7 +535,7 @@ def clean_answer(kind, raw, left, right):
     lead = re.split(r"[.?!\n\]]", left)[-1].strip()
     if lead and value.casefold().startswith(lead.casefold() + " "):
         value = value[len(lead):].strip()
-    value = value.strip("*").strip('"“”').strip()  # "*": Markdown emphasis
+    value = value.replace("*", "").strip().strip('"“”').strip()  # "*": Markdown emphasis
     if (not value or raw == exp.UNFINISHED or re.search(r'[\r\n<>\[\]{}|\ufffd]', value)
             or not any(c.isalpha() for c in value) or value.endswith((':', ','))):
         return None
@@ -627,6 +645,7 @@ def generate(resolver, scene, jobs, cfg):
         ready = {i: [done[j]["answer"] for j in chain if j < i]
                  for chain in chains.values() for i in chain if levels[i] == wave}
         rejected = {i: [] for i in ready}
+        repeats = {}
         for attempt in range(3):
             pending = [i for i in ready if i not in done]
             if not pending:
@@ -659,10 +678,17 @@ def generate(resolver, scene, jobs, cfg):
                     if not value or _meaning(kind, value) in {_meaning(kind, s) for s in ready[i] + [m.phrase]}:
                         if value:
                             rejected[i].append(value)
+                            if _meaning(kind, value) != _meaning(kind, m.phrase):
+                                repeats[i] = value
                         elif kind == "yoga" and re.fullmatch(r"[\w -]{1,60}", item["text"]):
                             rejected[i].append(item["text"])
                         continue
                     done[i] = dict(index=m.index, kind=kind, phrase=m.phrase, answer=value, attempts=attempt + 1)
+        for i, value in repeats.items():
+            # A valid insert that repeats an earlier one is better than a stopped run.
+            if i not in done:
+                m, kind = jobs[i]
+                done[i] = dict(index=m.index, kind=kind, phrase=m.phrase, answer=value, attempts=3, repeated=True)
         if any(i not in done for i in ready):
             raise ValueError(f"Semantic candidate generation failed for markers "
                              f"{[jobs[i][0].index for i in ready if i not in done]} after three attempts.")

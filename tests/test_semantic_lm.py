@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import types
 
@@ -114,6 +115,18 @@ def test_the_self_check_refuses_weights_that_are_no_language_model(monkeypatch):
     monkeypatch.setattr(lm.Resolver, "_run_check", lambda self: pytest.fail("checked again"))
     with pytest.raises(lm.ResolverUnsupported, match="does not work as a language model"):
         video.resolve(clip, "Trees: [[tropical plants]].", _cfg())
+
+
+def test_the_self_check_refuses_a_projection_without_its_scale(monkeypatch):
+    clip = _Clip(llama.Qwen3_8B)
+    ids = exp._raw_encode_ids(_qwen().qwen3_8b.tokenizer, lm.CHECK_ANSWER)
+    copied = torch.nn.functional.one_hot(torch.tensor(ids), QWEN_VOCAB).float()[:, None] * 50
+    monkeypatch.setattr(clip.transformer, "logits", lambda x: copied, raising=False)
+    assert 0 < lm.open_resolver(clip).check.spread < 1
+    exp.clear_caches()
+    copied = copied * 1000
+    with pytest.raises(lm.ResolverUnsupported, match="without its scale"):
+        lm.open_resolver(clip).check
 
 
 @pytest.mark.parametrize("starts_reasoning", [False, True])
@@ -229,6 +242,7 @@ def _hybrid(config_dict, dtype, device, operations):
     torch.nn.Module.__init__(model)
     config = qwen35._make_config("qwen35_2b", dict(SMALL, num_hidden_layers=4, vocab_size=QWEN_VOCAB))
     model.model, model.dtype = qwen35.Qwen35Transformer(config, device=device, dtype=dtype, ops=operations), dtype
+    model.mtp = model.dflash = None  # newer ComfyUI versions look for draft layers
     return model
 
 
@@ -257,8 +271,12 @@ def test_other_layer_states_follow_the_models_own_generation(working, model_clas
         hidden = feed(token)
     ids = torch.tensor([prompt])
     embeds = clip.transformer.model.embed_tokens(ids).float()
+    extra = {}
+    if "model_state" in inspect.signature(llama.BaseGenerate.generate).parameters:
+        from comfy.model_state import ModelState
+        extra["model_state"] = ModelState()
     theirs = clip.transformer.generate(embeds, do_sample=False, max_length=6, repetition_penalty=1.0, stop_tokens=[],
-                                       execution_dtype=torch.float32, initial_input_ids=ids)
+                                       execution_dtype=torch.float32, initial_input_ids=ids, **extra)
     assert ours == theirs
 
 
@@ -301,8 +319,58 @@ def test_an_answer_that_repeats_the_phrase_gets_a_more_specific_request(working,
 
 
 def test_markdown_emphasis_around_an_insert_is_removed():
-    assert video.clean_answer("yoga", "**Mountain Pose**", "She does ", ".") == "Mountain Pose"
+    assert video.clean_answer("yoga", "**Mountain Pose**.", "She does ", ".") == "Mountain Pose"
     assert video.clean_answer("dialogue", '**"Keep breathing."**', "She says: ", "") == '"Keep breathing."'
+
+
+# -- models that run out of answers ---------------------------------------------------
+
+def _stub(monkeypatch, answer):
+    clip = _Clip(llama.Qwen3_8B)
+    resolver = lm.open_resolver(clip)
+
+    def one(ids, phrase):
+        name = answer(phrase)
+        return {"text": name, "raw_text": name, "ids": exp._raw_encode_ids(resolver.tok, name)}
+
+    stub = types.SimpleNamespace(build_prefix=lambda ids: (), cache_tag="stub", hf_tok=resolver.tok,
+                                 generate=lambda kv, ids, phrase, slot, seed, cfg: one(ids, phrase),
+                                 generate_rows=lambda kv, rows, cfg: [one(r[0], r[1]) for r in rows])
+    monkeypatch.setattr(lm.Resolver, "backend", lambda self, text="": stub)
+    return clip
+
+
+@pytest.mark.parametrize("phrase, kind", [
+    ("Various actions and poses", "action"), ("Various actions / poses", "action"), ("facial expressions", "action"),
+    ("camera movements", "camera"), ("yoga poses", "yoga"), ("short replies", "dialogue"),
+    ("action figures", "category"), ("a dance pose", "category")])
+def test_plural_instructions_ask_for_an_insert(phrase, kind):
+    assert video.intent(phrase, "She does ") == kind
+
+
+def test_repeated_action_markers_continue_when_the_model_runs_out(working, monkeypatch):
+    answers = iter(["turns toward the window", "sits down slowly"])
+    clip = _stub(monkeypatch, lambda phrase: next(answers, "sits down slowly"))
+    text = "She does [Various actions and poses], [Various actions / poses], then [Various actions / poses]."
+    out, report = video.resolve(clip, text, _cfg(semantic_seed=110635181108533))
+    assert out == "She does turns toward the window, sits down slowly, then sits down slowly."
+    assert len(json.loads(report)["warnings"]) == 1
+
+
+@pytest.mark.parametrize("count", [2, 6])
+@pytest.mark.parametrize("answer", ["None of the above.", "None of the above", "N/A"])
+def test_a_missing_name_leaves_the_phrase_and_never_stops_the_run(working, monkeypatch, count, answer):
+    clip = _stub(monkeypatch, lambda phrase: answer)
+    out, report = video.resolve(clip, "; ".join(["[[a fruit tree]]"] * count) + ".", _cfg())
+    assert out == "; ".join(["a fruit tree"] * count) + "."
+    assert len(json.loads(report)["warnings"]) == count
+
+
+@pytest.mark.parametrize("count", [2, 6])
+def test_an_exhausted_category_repeats_its_name(working, monkeypatch, count):
+    clip = _stub(monkeypatch, lambda phrase: "Mango")
+    out, report = video.resolve(clip, "; ".join(["[[a fruit tree]]"] * count) + ".", _cfg())
+    assert out.count("Mango") == count and len(json.loads(report)["warnings"]) == count - 1
 
 
 # -- model changes ---------------------------------------------------------------

@@ -61,6 +61,9 @@ Use the projection of the same model, or of the model that a fine-tuned version 
 fine-tuning did not change it. The result is one native ComfyUI model. Offloading, quantized layers and LoRAs
 work as for other CLIPs. An unquantized projection of Qwen3-8B adds about 1.2 GB.
 
+Some complete files store a quantized `lm_head` with a separate scale. If ComfyUI does not apply the scale, the
+resolver refuses the model. Select such a file as both inputs of the loader.
+
 ### Self-check
 
 A wrong projection, a wrongly tied one or a foreign tokenizer can load without an error. Before the first
@@ -124,8 +127,8 @@ between prose instructions and structural tags.
 
 - Ordinary categories retain the phrase and add a name. They use the existing selection
   modes and optional membership check. Repeated categories enable duplicate retries.
-- English wording such as dialogue, reply, response, yoga pose, camera movement, gesture
-  or reaction selects a replacement. A preceding speech verb or `<d>[Language]` tag can
+- English wording such as dialogue, reply, response, yoga pose, camera movement, gesture,
+  reaction, or plural actions and poses selects a replacement. A preceding speech verb or `<d>[Language]` tag can
   also signal dialogue. Detection is heuristic. The report lists the inferred types in
   source order.
 - Script requests use a local window of up to 320 characters before and 160 after the
@@ -145,7 +148,9 @@ between prose instructions and structural tags.
   `pool_size`, `draw_seed`, `pool_mode`, task templates and sampling settings.
   A changed seed can produce the same answer.
 - The resolver checks repeats within a chain and rejects Sanskrit pose labels to reduce
-  English/Sanskrit duplicates. It retries unusable script answers up to twice. It cannot
+  English/Sanskrit duplicates. It retries unusable script answers up to twice. If the model finds
+  nothing new, the last valid answer repeats, with a warning. An answer such as "None of the above"
+  never enters the prompt: the category phrase then stays without a name, with a warning. It cannot
   prove semantic uniqueness, grammatical fit or physically continuous motion.
 - JSON string-array prompts (Continuum List mode) are expanded element-by-element and
   re-serialized as valid JSON so quoted dialogue cannot break list parsing. Each array

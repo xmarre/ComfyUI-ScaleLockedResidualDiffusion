@@ -107,6 +107,12 @@ def _norm_words(text: str) -> str:
     return "".join(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in kept)
 
 
+# Answers that state that there is no name. They come when a model runs out of names for a phrase.
+_NO_ANSWERS = {_norm_words(t) for t in (
+    "None", "None of the above", "None of these", "None of them", "None of those", "All of the above", "Not applicable",
+    "N/A", "Not specified", "Unspecified", "Unknown", "No answer", "Nothing", "I don't know")}
+
+
 def _named(line: str) -> str:
     return MARK_RE.sub("", line).strip().strip("*").strip()
 
@@ -2215,6 +2221,8 @@ def resolve_and_tokenize(
             reason = "unfinished"
         elif any(t >= SPECIAL_ID_MIN if resolver is None else t in resolver.control_ids for t in ids) or not _usable_text(raw):
             reason = "unsafe"
+        elif resolver is not None and _norm_words(answer) in _NO_ANSWERS:
+            reason = "no_answer"
         else:
             reason = "" if _norm_words(answer) else "empty"
         return {"answer": answer, "raw_answer": raw, "ids": [] if reason else ids, "unfinished": bool(reason), "reason": reason,
@@ -2323,7 +2331,7 @@ def resolve_and_tokenize(
             (score, this), kept_member = r["best_member"], True
         elif not r["settled"] and r["best_duplicate"] is not None:
             this, score, kept_duplicate = r["best_duplicate"], None, True
-        failures = [x for x in r["log"] if x["result"] in ("unfinished", "unsafe", "empty")]
+        failures = [x for x in r["log"] if x["result"] in ("unfinished", "unsafe", "empty", "no_answer")]
         if kept_member or kept_duplicate:
             r["log"][this["attempt"]]["kept"] = True
         before = [x for x in failures if x in r["log"][: this["attempt"]]]
