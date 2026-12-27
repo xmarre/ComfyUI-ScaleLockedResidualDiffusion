@@ -391,8 +391,8 @@ def test_o1_64bit_seed_cache_lora_isolation_and_dup_unfinished_handling(tmp_path
     cc = exp.PoolCache(max_entries=2, disk_dir=tmp_path)
 
     stub = _StubBackend(lambda ph, sl, ds, cfg: {
-        "text": f"kind_{ds % 100}_{sl}", "raw_text": f"kind_{ds % 100}_{sl}",
-        "ids": hf(f"kind_{ds % 100}_{sl}", add_special_tokens=False).input_ids, "seconds": 0.01,
+        "text": f"kind {ds % 100} {sl}", "raw_text": f"kind {ds % 100} {sl}",
+        "ids": hf(f"kind {ds % 100} {sl}", add_special_tokens=False).input_ids, "seconds": 0.01,
     })
     huge = (1 << 62) + 7
     exp.resolve_and_tokenize(clip_a, "A [[toy]].", exp.ExpandConfig(enabled=True, semantic_seed=huge, pool_mode="independent_blocks"), prefix_cache=pc, pool_cache=cc, backend_factory=lambda c, t: stub)
@@ -1161,7 +1161,7 @@ def test_repeated_marker_beyond_first_block_and_cache_matrix(tmp_path):
     clip_disk = _FakeClip()
     clip_disk.tokenizer_metadata["checkpoint_sha256"] = sha
     disk_cc = exp.PoolCache(max_entries=1, disk_dir=tmp_path)
-    stub_d = _answers(lambda ph, sl, ds: f"kind{ds % 997}_{sl}")
+    stub_d = _answers(lambda ph, sl, ds: f"kind{ds % 997} {sl}")
     _, cd1, rd1 = _resolve("[[a ship]] near [[a ship]].", stub_d, clip=clip_disk, pool=disk_cc, prefix=exp.PrefixKVCache(),
                            semantic_seed=11, pool_mode="anchored", reject_duplicates=False)
     cold_calls = len(stub_d.gen_calls)
@@ -1585,3 +1585,113 @@ def test_many_markers_with_weights_targets_and_counterfactual(monkeypatch):
 def test_a_target_across_a_marker_names_the_reason(monkeypatch):
     with pytest.raises(ValueError, match="cannot reach across the end of a marker"):
         _encode(monkeypatch, "red [[flowers]] in a pot", _answers("Rose"), targets="f: red flowers in a pot")
+
+
+def test_an_unfinished_answer_goes_on_for_a_few_tokens():
+    b = _tiny_backend()
+    prefix = b.build_prefix([20, 21, 22])
+    rows = [([40 + i, 60 + 3 * i], f"kind {i}", i % 8, 77 + i) for i in range(24)]
+    short = exp.ExpandConfig(enabled=True, candidates=64, gate=1e-6, continue_tokens=0)
+    plain, longer = b.generate_rows(prefix, rows, short), b.generate_rows(prefix, rows, exp.replace(short, continue_tokens=8))
+    ended = [p["text"] != exp.UNFINISHED for p in plain]
+    assert 0 < sum(ended) < 24 and sum(x["text"] != exp.UNFINISHED for x in longer) > sum(ended)
+    for p, x, end in zip(plain, longer, ended):
+        # A finished answer is unchanged, and an unfinished one keeps its first tokens.
+        assert (p["ids"], p["text"]) == (x["ids"], x["text"]) and x["continued"] == 0 if end else (
+            x["ids"][:9] == p["ids"] and 0 < x["continued"] <= 8)
+    assert [x["ids"] for x in longer] == [b.generate(prefix, *r, exp.replace(short, continue_tokens=8))["ids"] for r in rows]
+
+
+@pytest.mark.parametrize("count", [1, 9])
+def test_continued_answers_are_used_only_as_names(count):
+    texts = {"0": "Rosewood-veneered ornate frame", "1": "Gooseneck Lamp, Bracket Lamp", "2": "Shop sign with painted lettering."}
+
+    class Stub(_GroupStub):
+        def __init__(self):
+            super().__init__("Oak")
+            first = self.answers_fn
+            self.answers_fn = lambda ph, sl, ds, cfg: (
+                {"text": t, "raw_text": t, "ids": _ids(t), "seconds": 0.0, "continued": 1}
+                if ds == exp.DEFAULT_DRAW_SEED and cfg.continue_tokens and (t := texts.get(ph.split()[-1])) else first(ph, sl, ds, cfg))
+
+    text, _ = _marked(count)
+    _, clean, rep = _resolve(text, Stub())
+    e = rep.entries[0]
+    assert e.answer == texts["0"] and e.recovery_method == "continued" and e.initial_failure == "unfinished"
+    assert e.attempts == 1 and e.attempt_log[0]["continued_tokens"] == 1 and not rep.warnings
+    for e in rep.entries[1:3]:
+        assert e.answer == "Oak" and e.recovery_method == "new_draw" and e.attempts == 2
+    assert rep.to_dict()["recovered"] == min(count, 3)
+    # With a check, a small prompt replaces the answer by a new draw, as it always did.
+    checked = _resolve(text, Stub(), reject_duplicates=True)[2].entries[0]
+    assert checked.answer == ("Oak" if count == 1 else texts["0"])
+
+
+@needs_alignment
+def test_wildcard_text_directly_behind_a_marker_does_not_take_the_name(monkeypatch):
+    _, _, rep, clean = _encode(monkeypatch, "a [[toy]], red apple", _answers("Oak"), targets="w: __t__",
+                               wildcard_provenance=_record("a [[toy]], red apple", ("__t__", ", red apple")))
+    assert clean == "a toy, Oak, red apple" and rep["groups"][0]["pieces"] == [",", " red", " apple"]
+
+
+def test_the_second_marker_of_a_phrase_excludes_a_recovered_name():
+    draws = []
+
+    def pick(ph, sl, ds):
+        draws.append(ds)
+        return exp.UNFINISHED if len(draws) == 1 else "Tugboat" if len(draws) == 2 else "Dhow"
+
+    stub = _answers(pick)
+    _, clean, rep = _resolve("[[a ship]] by [[a ship]]", stub, semantic_seed=8, pool_mode="anchored")
+    hf = _tokenizer().qwen3vl_4b.tokenizer
+    assert [e.answer for e in rep.entries] == ["Tugboat", "Dhow"] and "Tugboat" in hf.decode(list(stub.gen_calls[-1][3]))
+
+
+def test_a_kept_duplicate_is_no_recovery():
+    texts = iter(["Oak", "Oak"] + [exp.UNFINISHED] * 4)
+    rep = _resolve("A [[tree]].", _answers(lambda *a: next(texts)), semantic_seed=1, reject_duplicates=True)[2]
+    e = rep.entries[0]
+    assert e.answer == "Oak" and e.duplicate_status == "exhausted_kept_duplicate" and e.recovery_method == ""
+    assert [x.get("kept", False) for x in e.attempt_log] == [True, False, False, False, False]
+
+
+def test_shared_prompt_rows_and_interrupts(monkeypatch):
+    class Stub(_GroupStub):
+        extended = 0
+
+        def extend_prefix(self, prefix_kv, ids):
+            self.extended += 1
+            return (*prefix_kv, tuple(ids))
+
+        def generate_rows(self, prefix_kv, rows, cfg):
+            head = [t for part in prefix_kv for t in (part[1] if part[0] == "prefix" else part)]
+            text = _tokenizer().qwen3vl_4b.tokenizer.decode(head)
+            assert text.endswith("Picture: " + exp.parse_markers(prompt).clean_text + " Subject")
+            assert all(_tokenizer().qwen3vl_4b.tokenizer.decode(list(tail)).startswith(": a thing") for tail, *_ in rows)
+            return super().generate_rows(prefix_kv, rows, cfg)
+
+    prompt, _ = _marked(20)
+    stub, pc, clip = Stub("Oak"), exp.PrefixKVCache(), _FakeClip()
+    _resolve(prompt, stub, prefix=pc, clip=clip, semantic_seed=2)
+    # The prompt is read once for all groups, and only the short instruction stays in memory.
+    assert stub.extended == 1 and len(stub.groups) == 6 and [len(v) for v in pc._items.values()] == [1]
+
+    stops = iter([None] * 3)
+
+    def check():
+        try:
+            next(stops)
+        except StopIteration:
+            raise InterruptedError from None
+
+    class Full(_GroupStub):
+        def generate_rows(self, *a):
+            raise torch.OutOfMemoryError
+
+        device = torch.device("cpu")
+
+    monkeypatch.setattr(exp, "_check_interrupt", check)
+    full, cc = Full("Oak"), exp.PoolCache()
+    with pytest.raises(InterruptedError):
+        _resolve(prompt, full, pool=cc)
+    assert len(full.gen_calls) == 2 and len(cc) == 0

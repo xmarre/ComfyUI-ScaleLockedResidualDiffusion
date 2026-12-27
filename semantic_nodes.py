@@ -171,7 +171,7 @@ class Krea2SemanticTextEncode:
             "wildcard_provenance": (WILDCARD_PROVENANCE_TYPE, {"forceInput": True, "tooltip": _PROVENANCE_TOOLTIP}),
             "semantic_selection": ("SEMANTIC_SELECTION_V1", {"forceInput": True}),
             "semantic_expand": ("BOOLEAN", {"default": False,
-                "tooltip": "Opt-in marked-phrase semantic expansion for Krea 2 Turbo. Wrap expandable phrases in "
+                "tooltip": "Opt-in marked-phrase semantic expansion for Krea 2 Turbo. Wrap any number of phrases in "
                            "[[phrase]] (escape literal brackets as \\[[ and \\]]). Off: identical to existing "
                            "Krea 2 Semantic Text Encode with zero extra computation."}),
             "semantic_seed": ("INT", {"default": 0, "min": 0, "max": _semantic_expand.MAX_WIDGET_SEED,
@@ -180,14 +180,14 @@ class Krea2SemanticTextEncode:
                            "seed encodes and samples again, also when semantic_expand is off, so the control "
                            "starts as fixed; increment takes the entries of the pool in turn."}),
             "expand_pool_mode": (list(_semantic_expand.POOL_MODES), {"default": "fixed_8", "advanced": True,
-                "tooltip": "fixed_8: seed mod 8 selects from one pool of eight; two markers reach all 64 pairs with "
-                           "seeds 0 to 63. anchored: seeds 0 to 7 as fixed_8, every other seed draws one new "
+                "tooltip": "fixed_8: the seed selects from one pool of eight for each marker; two markers reach all 64 "
+                           "pairs with seeds 0 to 63. anchored: seeds 0 to 7 as fixed_8, every other seed draws one new "
                            "answer behind the first pool; for random seeds. independent_blocks: every eight "
                            "seeds form a new pool, up to eight answers for a random seed."}),
             "expand_reject_duplicates": ("BOOLEAN", {"default": False, "advanced": True,
-                "tooltip": "Retry up to twice when an answer repeats an earlier one of its pool or is unusable. "
-                           "If no retry helps, a repeated name is kept and an unusable answer leaves the phrase "
-                           "unexpanded, both with a warning. Off: the tested reference behavior."}),
+                "tooltip": "Retry up to twice when an answer repeats an earlier one of its pool. If no retry helps, "
+                           "the repeated name is kept with a warning. Unusable answers are always replaced, also "
+                           "when this is off. Off: the tested reference behavior."}),
             "expand_member_check": ("BOOLEAN", {"default": False, "advanced": True,
                 "tooltip": "Ask the encoder yes/no whether each candidate belongs to the phrase and retry up to "
                            "three times when P(yes) < P(no), keeping the highest-scoring usable answer if none passes. "
@@ -433,9 +433,12 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
             try:
                 to_tokenized = semantic.tokenized_map(text)
                 if mapping is not None:
+                    # A wildcard text directly behind a marker starts after the added name.
+                    starts = {a for a, b in protected_wild if a < b} - {b for _, b in protected_wild}
+
                     def mapping(k, _source=source_map):
                         at = _source(k)
-                        return None if at is None else to_tokenized(moved(at, at, False)[0])
+                        return None if at is None else to_tokenized(moved(at, at + (at in starts), False)[0])
                 generated = tuple(tuple(map(to_tokenized, e.candidate_span))
                                   for e in expand_report.entries if not e.falls_back)
             except semantic.SemanticUnsupported as exc:

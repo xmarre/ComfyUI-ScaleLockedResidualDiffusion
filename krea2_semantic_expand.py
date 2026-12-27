@@ -76,6 +76,9 @@ MEMBER_CHECK_TEMPLATE = (
     "<|im_end|>\n<|im_start|>assistant\n"
 )
 DEFAULT_MAX_RETRIES = 2
+# An answer that does not end within DEFAULT_ANSWER_TOKENS may go on for so many tokens. Most of these answers are
+# names that lack one to eight tokens. Nearly all others are sentences or lists, which do not end soon.
+DEFAULT_CONTINUE_TOKENS = 8
 # New draws for an answer that cannot be used, before the most likely answer is taken instead.
 DEFAULT_RECOVERY_DRAWS = 3
 # Prompts with up to SINGLE_ROW_MARKERS markers compute one answer at a time, so their names stay what they were
@@ -215,6 +218,7 @@ class ExpandConfig:
     # Opt-in yes/no category-membership retry (exact full-string tokenization, score >= 0.0).
     member_check: bool = False
     member_check_retries: int = DEFAULT_MEMBER_CHECK_RETRIES
+    continue_tokens: int = DEFAULT_CONTINUE_TOKENS
     recovery_draws: int = DEFAULT_RECOVERY_DRAWS
 
 
@@ -823,7 +827,7 @@ def _pool_cache_payload(
             "exclusion_template": cfg.exclusion_template,
             "reject_duplicates": cfg.reject_duplicates,
             "max_retries": cfg.max_retries,
-            "recovery_draws": cfg.recovery_draws,
+            "recovery": [cfg.continue_tokens, cfg.recovery_draws],
             **({"member_check": True, "member_check_retries": cfg.member_check_retries,
                 "member_report_version": 2} if cfg.member_check else {}),
             "prompt_text": prompt_text,
@@ -1480,6 +1484,13 @@ class ComfyQwen3VLBackend:
             _, _, next_kv = self.llama(x, attention_mask=None, past_key_values=kv, final_layer_norm_intermediate=True)
         return tuple((k.detach(), v.detach(), int(idx)) for k, v, idx in next_kv)
 
+    def extend_prefix(self, prefix_kv: Sequence[tuple[torch.Tensor, torch.Tensor, int]],
+                      ids: Sequence[int]) -> tuple[tuple[torch.Tensor, torch.Tensor, int], ...]:
+        """``prefix_kv`` with the rows of ``ids`` behind it."""
+        x = torch.tensor([list(ids)], device=self.device, dtype=torch.long)
+        with torch.inference_mode(), _device_ctx(self.device), _quantized_ctx(self.te, self.device):
+            return tuple(self.forward_tail_with_kv(x, prefix_kv)[2])
+
     @torch.inference_mode()
     def forward_tail_with_kv(
         self,
@@ -1537,7 +1548,7 @@ class ComfyQwen3VLBackend:
 
         gumbel = gumbel_row(draw_seed, slot_idx, self.vocab_size).to(self.device)
         moved = _prompt_shift(phrase, self.vocab_size)
-        steps = cfg.answer_tokens + 1
+        steps = cfg.answer_tokens + 1 + cfg.continue_tokens
         x = torch.tensor([list(tail_ids)], device=self.device, dtype=torch.long)
         kv = list(prefix_kv)
         tokens_out: list[int] = []
@@ -1593,6 +1604,7 @@ class ComfyQwen3VLBackend:
         parsed = _extract_single_line(self.hf_tok, tokens_out, logs_out, tops_out, done, self._stop_set, self._break_set)
         parsed["seconds"] = round(elapsed, 4)
         parsed["passes"] = len(tokens_out)
+        parsed["continued"] = max(0, len(tokens_out) - cfg.answer_tokens - 1)
         return parsed
 
     def _rows_prefill(self, prefix_kv: Sequence[tuple[torch.Tensor, torch.Tensor, int]], rows: Sequence[Sequence[int]],
@@ -1658,7 +1670,7 @@ class ComfyQwen3VLBackend:
                       rows: Sequence[tuple[Sequence[int], str, int, int]], cfg: ExpandConfig) -> list[dict[str, Any]]:
         """:meth:`generate` for several ``(tail_ids, phrase, slot_idx, draw_seed)`` rows in one group."""
         wall0 = time.perf_counter()
-        vocab, steps, count = self.vocab_size, cfg.answer_tokens + 1, len(rows)
+        vocab, steps, count = self.vocab_size, cfg.answer_tokens + 1 + cfg.continue_tokens, len(rows)
         noise = torch.stack([gumbel_row(seed, slot, vocab) for _, _, slot, seed in rows]).to(self.device) if cfg.heat else None
         moved = torch.tensor([[_prompt_shift(phrase, vocab)] for _, phrase, _, _ in rows], device=self.device)
         out: list[tuple[list[int], list[float], list[float]]] = [([], [], []) for _ in rows]
@@ -1692,8 +1704,8 @@ class ComfyQwen3VLBackend:
                 hidden = feed(picked)
         # Every step above ends with a host read, so the wall time covers the device work.
         seconds = round((time.perf_counter() - wall0) / count, 4)
-        return [{**_extract_single_line(self.hf_tok, *o, d, self._stop_set, self._break_set), "seconds": seconds, "passes": passes}
-                for o, d in zip(out, done)]
+        return [{**_extract_single_line(self.hf_tok, *o, d, self._stop_set, self._break_set), "seconds": seconds, "passes": passes,
+                 "continued": max(0, len(o[0]) - cfg.answer_tokens - 1)} for o, d in zip(out, done)]
 
     @torch.inference_mode()
     def member_score_rows(self, pairs: Sequence[tuple[str, str]]) -> list[tuple[float, float]]:
@@ -1954,12 +1966,16 @@ def tokenize_edited(clip, text: str, edits: Sequence[Mapping[str, Any]], report:
 
 
 def _usable_text(text: str) -> bool:
-    """True when an answer can enter the prompt as a name: no escapes, template text or cut characters, NFC, and
-    no sentence such as "Oak is excluded."."""
+    """True when an answer can enter the prompt as a name: no escapes, template text, underscores or cut characters,
+    NFC, and no sentence such as "Oak is excluded."."""
     if re.search(r"\b(is|are|was|were)\b", text, re.IGNORECASE):
         return False
-    return ("\\(" not in text and "\\)" not in text and "<|" not in text and "\ufffd" not in text
+    return ("_" not in text and "\\(" not in text and "\\)" not in text and "<|" not in text and "\ufffd" not in text
             and unicodedata.normalize("NFC", text) == text)
+
+
+# Marks of a list, a remark or a complete sentence. They end the use of an answer that needed more tokens than usual.
+_CLAUSE_RE = re.compile(r"[,;:()\u2014]|\.\s*$")
 
 
 def _check_interrupt() -> None:
@@ -2039,6 +2055,7 @@ def resolve_and_tokenize(
     c_cache = _DEFAULT_POOL_CACHE if pool_cache is None else pool_cache
     te_model = getattr(clip, "cond_stage_model", None)
     probed = _probe_model_dtypes(clip) if backend_factory is None else None
+    width = 1 if len(parsed.markers) <= SINGLE_ROW_MARKERS else ROW_WIDTH
     backend = None
     prefix_kv = None
     head_ids: list[int] = []
@@ -2078,22 +2095,30 @@ def resolve_and_tokenize(
                 prefix_kv = backend.build_prefix(head_ids)
                 if identity.in_memory_cacheable:
                     p_cache.put(pk_key, prefix_kv, cond_stage_model=te_model)
+            if width > 1 and hasattr(backend, "extend_prefix"):
+                # The groups of a large prompt share its text too. These rows live only as long as this run, because
+                # they grow with the prompt. The last two tokens stay out, since the phrase could merge with them.
+                shared = _raw_encode_ids(hf_tok, start_str + " " + cfg.request_template.split("{phrase}")[0].format(picture=picture))[:-2]
+                if shared[: len(head_ids)] == head_ids and len(shared) > len(head_ids):
+                    prefix_kv, head_ids = backend.extend_prefix(prefix_kv, shared[len(head_ids):]), shared
         return backend, prefix_kv
 
     # Prompts above SINGLE_ROW_MARKERS compute groups of phrases. A group is computed and stored as a whole, and its
     # rows follow from the prompt, so no answer depends on the seeds or the cache of earlier runs.
     markers = parsed.markers
-    width = 1 if len(markers) <= SINGLE_ROW_MARKERS else ROW_WIDTH
     checks = cfg.reject_duplicates or cfg.member_check
     budget = max(cfg.max_retries if cfg.reject_duplicates else 0, cfg.member_check_retries if cfg.member_check else 0)
+    # With the optional checks, small prompts replaced an unfinished answer by a new draw before answers could go on.
+    continue_tokens = 0 if checks and width == 1 else cfg.continue_tokens
     generated_seconds = 0.0
     passes = 0
     out_of_memory = False
     warnings = list(parsed.warnings)
 
-    def in_group(rows_call: str, arguments: tuple, one_by_one: Callable[[], list]) -> list:
+    def in_group(rows_call: str, arguments: tuple, single_call: Callable[[Any], Any], rows: Sequence[Any]) -> list:
         """Run a group in one batch, or row by row when the backend has no batch or the device memory ends."""
         nonlocal out_of_memory
+        _check_interrupt()
         call = getattr(backend, rows_call, None) if width > 1 and not out_of_memory else None
         if call is not None:
             try:
@@ -2105,14 +2130,16 @@ def resolve_and_tokenize(
                                 "which takes longer and can change single names")
         if out_of_memory and backend.device.type == "cuda":
             torch.cuda.empty_cache()
-        return one_by_one()
+        got = []
+        for row in rows:
+            _check_interrupt()
+            got.append(single_call(row))
+        return got
 
     def ask(rows: list[tuple[list[int], str, int, int]], plain_answer: bool) -> list[dict[str, Any]]:
         nonlocal generated_seconds, passes
-        _check_interrupt()
-        ask_cfg = replace(cfg, heat=0.0) if plain_answer else cfg
-        single = lambda: [backend.generate(prefix_kv, *row, ask_cfg) for row in rows]
-        got = in_group("generate_rows", (prefix_kv, rows, ask_cfg), single)
+        ask_cfg = replace(cfg, heat=0.0 if plain_answer else cfg.heat, continue_tokens=continue_tokens)
+        got = in_group("generate_rows", (prefix_kv, rows, ask_cfg), lambda row: backend.generate(prefix_kv, *row, ask_cfg), rows)
         generated_seconds += sum(float(g.get("seconds", 0.0)) for g in got)
         counts = [int(g.get("passes", 0)) for g in got]
         passes += max(counts) if width > 1 and not out_of_memory else sum(counts)
@@ -2122,7 +2149,7 @@ def resolve_and_tokenize(
         nonlocal generated_seconds, passes
         if not callable(getattr(backend, "member_score", None)):
             raise ValueError("active CLIP backend does not support member_check")
-        got = in_group("member_score_rows", (pairs,), lambda: [backend.member_score(*pair) for pair in pairs])
+        got = in_group("member_score_rows", (pairs,), lambda pair: backend.member_score(*pair), pairs)
         generated_seconds += sum(float(sec) for _, sec in got)
         passes += 1 if width > 1 and not out_of_memory else len(pairs)
         return got
@@ -2133,13 +2160,15 @@ def resolve_and_tokenize(
         ids = [int(t) for t in got.get("ids", ())]
         raw = str(got.get("raw_text", _raw_decode(hf_tok, ids) if ids else ""))
         # Control tokens such as <think> decode to text that the encoder would not read back.
-        if answer == UNFINISHED or not ids:
+        continued = int(got.get("continued", 0))
+        if answer == UNFINISHED or not ids or (continued and _CLAUSE_RE.search(raw)):
             reason = "unfinished"
         elif any(t >= SPECIAL_ID_MIN for t in ids) or not _usable_text(raw):
             reason = "unsafe"
         else:
             reason = "" if _norm_words(answer) else "empty"
-        return {"answer": answer, "raw_answer": raw, "ids": [] if reason else ids, "unfinished": bool(reason), "reason": reason}
+        return {"answer": answer, "raw_answer": raw, "ids": [] if reason else ids, "unfinished": bool(reason), "reason": reason,
+                "continued": continued}
 
     def draw(requests: Sequence[tuple[str, int, int, Sequence[Mapping[str, Any]]]]) -> list[dict[str, Any]]:
         """One entry for each ``(phrase, slot, draw_seed, earlier entries)``, computed as one group.
@@ -2195,9 +2224,10 @@ def resolve_and_tokenize(
                 if r["score"] is not None and (r["best_member"] is None or r["score"] > r["best_member"][0]):
                     r["best_member"] = (r["score"], this)
                 r["member_rejected"] += misfit
+                this["attempt"] = len(r["log"])
                 r["log"].append({"method": "most_likely" if r["plain"] else "draw",
                                  "result": this["reason"] or ("duplicate" if duplicate else "misfit" if misfit else "used"),
-                                 "answer": this["raw_answer"]})
+                                 "answer": this["raw_answer"], "continued_tokens": this["continued"]})
                 r["settled"] = not (unusable or duplicate or misfit)
                 if r["settled"] or r["plain"]:
                     continue
@@ -2225,10 +2255,10 @@ def resolve_and_tokenize(
         elif not r["settled"] and r["best_duplicate"] is not None:
             this, score, kept_duplicate = r["best_duplicate"], None, True
         failures = [x for x in r["log"] if x["result"] in ("unfinished", "unsafe", "empty")]
-        for x in r["log"]:
-            if x["answer"] == this["raw_answer"] and x["result"] in ("duplicate", "misfit") and (kept_member or kept_duplicate):
-                x["kept"] = True
-        recovered = bool(failures) and not this["unfinished"]
+        if kept_member or kept_duplicate:
+            r["log"][this["attempt"]]["kept"] = True
+        before = [x for x in failures if x in r["log"][: this["attempt"]]]
+        recovered = (bool(before) or this["continued"] > 0) and not this["unfinished"]
         if this["unfinished"]:
             status = "fallback_unfinished"
         elif kept_member and cfg.reject_duplicates:
@@ -2239,7 +2269,7 @@ def resolve_and_tokenize(
             status = "exhausted_kept_duplicate"
         else:
             status = "replaced_duplicate" if r["saw_duplicate"] else "recovered_from_unfinished" if recovered else "unique"
-        retried = len(r["log"]) > 1
+        first = r["log"][0]
         return {
             "position": r["slot"],
             **this,
@@ -2249,14 +2279,14 @@ def resolve_and_tokenize(
             "duplicate_status": status,
             "duplicate_rejection_attempted": r["saw_duplicate"],
             "duplicate_rejection_succeeded": status == "replaced_duplicate",
-            "unfinished_retry_attempted": retried and bool(failures),
+            "unfinished_retry_attempted": bool(failures) and len(r["log"]) > 1,
             "retries_exhausted": checks and not r["settled"],
             "member_check_score": None if score is None else round(float(score), 3),
             "member_rejected": r["member_rejected"],
             "member_check_exhausted": kept_member,
-            "initial_failure": r["log"][0]["result"] if failures and failures[0] is r["log"][0] else "",
-            "recovery_method": ("most_likely" if r["plain"] else "new_draw") if recovered else "",
-            "recovery_attempts": min(len(failures), len(r["log"]) - 1),
+            "initial_failure": "unfinished" if first["continued_tokens"] else first["result"] if first in failures else "",
+            "recovery_method": "" if not recovered else "most_likely" if r["plain"] else "new_draw" if before else "continued",
+            "recovery_attempts": len(r["log"]) - 1 if failures else 0,
             "attempts": len(r["log"]),
             "attempt_log": r["log"],
             "seconds": r["seconds"],
@@ -2291,8 +2321,20 @@ def resolve_and_tokenize(
             )
         return entries, (key, layers - 1) not in computed
 
+    # Markers with the same phrase take different names. ``turn`` counts the markers of one phrase before this one.
+    same: dict[str, list[MarkerSpan]] = {}
+    for m in markers:
+        same.setdefault(_norm_words(m.phrase), []).append(m)
+    turn = {m.index: k for group in same.values() for k, m in enumerate(group)}
+
+    def long_pool(phrase: str) -> int:
+        """Entries that a phrase needs when it is marked so often that its pool would run out of names, else 0."""
+        count = 2 * len(same[_norm_words(phrase)])
+        return count if count > cfg.pool_size else 0
+
     phrases = list(dict.fromkeys(m.phrase for m in markers))
-    groups = [phrases[i: i + width] for i in range(0, len(phrases), width)]
+    usual = [p for p in phrases if not long_pool(p)]
+    groups = [usual[i: i + width] for i in range(0, len(usual), width)] + [[p] for p in phrases if long_pool(p)]
     place = {phrase: (group, row) for group in groups for row, phrase in enumerate(group)}
 
     def pool(phrase: str, block_id: int, size: int) -> tuple[list[dict[str, Any]], bool]:
@@ -2307,11 +2349,6 @@ def resolve_and_tokenize(
 
     block_id, _ = block_address(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size)
     beyond_first_block = cfg.pool_mode == "anchored" and int(cfg.semantic_seed) not in range(cfg.pool_size)
-    # Markers with the same phrase take different names. ``turn`` counts the markers of one phrase before this one.
-    same: dict[str, list[MarkerSpan]] = {}
-    for m in markers:
-        same.setdefault(_norm_words(m.phrase), []).append(m)
-    turn = {m.index: k for group in same.values() for k, m in enumerate(group)}
     used: dict[str, list[tuple[int, dict[str, Any]]]] = {key: [] for key in same}
     picked: dict[int, tuple[int, dict[str, Any], bool]] = {}
 
@@ -2320,8 +2357,7 @@ def resolve_and_tokenize(
         key = _norm_words(m.phrase)
         slot = marker_slot(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size, m.index, len(markers))
         order = [(slot + k) % cfg.pool_size for k in range(cfg.pool_size)]
-        if 2 * len(same[key]) > cfg.pool_size:
-            order += range(cfg.pool_size, 2 * len(same[key]))  # a phrase marked this often needs a longer pool
+        order += range(cfg.pool_size, long_pool(m.phrase))
         taken = {s for s, _ in used[key]}
         return [k for k in order if k not in taken] or order
 
@@ -2331,7 +2367,7 @@ def resolve_and_tokenize(
             members = [m for m in markers if turn[m.index] == k]
             for part in (members[i: i + width] for i in range(0, len(members), width)):
                 slots = [open_slots(m)[0] for m in part]
-                before = [[e for _, e in used[_norm_words(m.phrase)]] for m in part]
+                before = [[{**e, "listed": not e["unfinished"]} for _, e in used[_norm_words(m.phrase)]] for m in part]
                 names = [[str(e["answer"]) for e in b if not e["unfinished"]] for b in before]
 
                 # The pools are read inside ``make``, so a stored answer never computes an evicted pool again.
