@@ -84,6 +84,8 @@ DEFAULT_RECOVERY_DRAWS = 3
 SINGLE_ROW_MARKERS = 4
 ROW_WIDTH = 16
 ROW_LENGTH_STEP = 32
+# Krea's reference pipeline gives the image model 512 text rows and cuts longer prompts. ComfyUI does not cut.
+REFERENCE_TEXT_ROWS = 512
 
 
 def _sha256_json(obj: Any) -> str:
@@ -1761,7 +1763,7 @@ class ExpansionReport:
     reject_duplicates: bool = False
     member_check: bool = False
     encoder_passes: int = 0
-    prompt_tokens: tuple[int, int] = (0, 0)  # without and with the added names
+    text_rows: tuple[int, int] = (0, 0)  # conditioning rows without and with the added names
 
     def summary(self) -> list[str]:
         """One readable line per marker (or the bypass reason), then the warnings."""
@@ -1783,7 +1785,7 @@ class ExpansionReport:
             "cache_hits": self.cache_hits,
             "total_candidate_seconds": round(self.total_candidate_seconds, 4),
             "encoder_passes": self.encoder_passes,
-            "prompt_tokens": list(self.prompt_tokens),
+            "text_rows": list(self.text_rows),
             "markers": len(self.entries),
             "initially_unusable": sum(bool(e.initial_failure) for e in self.entries),
             "recovered": sum(bool(e.recovery_method) for e in self.entries),
@@ -2391,6 +2393,11 @@ def resolve_and_tokenize(
     final_tokens = {TOKENIZER_KEY: [[(int(tid), 1.0) for tid in spliced_ids]]} if any_spliced else plain_tokens
     final_ids = [int(t[0]) for t in final_tokens[TOKENIZER_KEY][0]]
 
+    text_rows = [len(ids) - max(_template_end_of(ids), 0) for ids in (_single_batch_ids(plain_tokens), final_ids)]
+    if text_rows[1] > REFERENCE_TEXT_ROWS:
+        warnings.append(f"the prompt has {text_rows[1]} text rows with the added names and {text_rows[0]} without; Krea 2 "
+                        f"was published for up to {REFERENCE_TEXT_ROWS}. Nothing is cut, but the picture may follow "
+                        "parts of the prompt less well")
     rows_of = _row_finder(hf_tok, final_ids, prefix, expanded_text, tokenizer=clip.tokenizer)
     report_entries = []
     for (m, slot, pick, hit), p_sp, c_sp in zip(picks, phrase_spans, cand_spans):
@@ -2445,7 +2452,7 @@ def resolve_and_tokenize(
         reject_duplicates=cfg.reject_duplicates,
         member_check=cfg.member_check,
         encoder_passes=passes,
-        prompt_tokens=(len(plain_tokens[TOKENIZER_KEY][0]), len(final_ids)),
+        text_rows=tuple(text_rows),
     )
     for line in report.summary():
         logger.info("Krea 2 semantic expand (%s, seed %d): %s", cfg.pool_mode, cfg.semantic_seed, line)

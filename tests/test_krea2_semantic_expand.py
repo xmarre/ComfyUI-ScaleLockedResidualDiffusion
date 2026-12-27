@@ -831,14 +831,14 @@ def test_duplicate_retry_outcomes_and_inference_mutation_paths():
     assert len(cc_ex) == 1
 
     # 5. Duplicate, then only unfinished retries -> the usable duplicate is kept.
-    _c5, clean_fb, rep_fb, cc_fb, _ = _run_seq(["Bulk carrier", "Bulk carrier", exp.UNFINISHED, exp.UNFINISHED])
+    _c5, clean_fb, rep_fb, cc_fb, _ = _run_seq(["Bulk carrier", "Bulk carrier"] + [exp.UNFINISHED] * 4)
     e_fb = rep_fb.entries[0]
-    assert e_fb.duplicate_status == "exhausted_kept_duplicate" and e_fb.attempts == 3
+    assert e_fb.duplicate_status == "exhausted_kept_duplicate" and e_fb.attempts == 5
     assert e_fb.duplicate_rejection_attempted is True and e_fb.unfinished_retry_attempted is True
     assert e_fb.duplicate_rejected is False and e_fb.retries_exhausted is True and e_fb.falls_back is False
     assert clean_fb == "A ship, Bulk carrier." and len(cc_fb) == 1
     # Only unfinished answers -> the phrase stays unexpanded, with a warning.
-    _c5, clean_un, rep_un, _, _ = _run_seq(["Bulk carrier"] + [exp.UNFINISHED] * 3)
+    _c5, clean_un, rep_un, _, _ = _run_seq(["Bulk carrier"] + [exp.UNFINISHED] * 5)
     assert rep_un.entries[0].duplicate_status == "fallback_unfinished" and clean_un == "A ship."
     assert any("no usable name" in w for w in rep_un.warnings)
 
@@ -910,7 +910,8 @@ def test_unfinished_slot_does_not_disable_the_pool_cache():
     for _ in range(3):
         _, clean, rep = _resolve("A [[toy]].", stub, clip=clip, pool=cc, prefix=pc, semantic_seed=7)
         assert clean == "A toy, kind 7x."
-    assert len(stub.gen_calls) == 8 and rep.cache_hits == 1
+    # Entry 3 used all its attempts once: the first answer, three new draws and the most likely answer.
+    assert len(stub.gen_calls) == 12 and rep.cache_hits == 1
     # The unusable slot keeps its warning on a cache hit.
     _, clean, rep = _resolve("A [[toy]].", stub, clip=clip, pool=cc, prefix=pc, semantic_seed=3)
     assert clean == "A toy." and rep.cache_hits == 1 and any("slot 3" in w for w in rep.warnings)
@@ -1210,8 +1211,8 @@ def test_member_check_retries_cache_isolation_and_full_string_tokenization():
 
     # 2) Exhausted retries keep highest-scoring usable answer (never <unfinished>) and cache separately from off.
     exp.clear_caches()
-    seq2 = iter(["Low1", "BestLow", "<unfinished>", "Low2"])
-    score_map.update({"Low1": -8.0, "BestLow": -1.5, "Low2": -4.0})
+    seq2 = iter(["Low1", "BestLow", "<unfinished>", "Low2", "Low3"])
+    score_map.update({"Low1": -8.0, "BestLow": -1.5, "Low2": -4.0, "Low3": -9.0})
     scored_calls.clear()
     stub2 = _MemberStub(lambda ph, sl, ds, cfg: {
         "text": (t := next(seq2)), "raw_text": t,
@@ -1224,8 +1225,8 @@ def test_member_check_retries_cache_isolation_and_full_string_tokenization():
     )
     e2 = rep_ex.entries[0]
     assert e2.member_check_exhausted and e2.unfinished_retry_attempted
-    assert e2.answer == "BestLow" and e2.attempts == 4 and e2.retries_exhausted
-    assert e2.member_check_score == -1.5 and e2.member_rejected == 3 and not e2.falls_back
+    assert e2.answer == "BestLow" and e2.attempts == 5 and e2.retries_exhausted
+    assert e2.member_check_score == -1.5 and e2.member_rejected == 4 and not e2.falls_back
 
     # 3) member_check + reject_duplicates keeps dup only when no non-duplicate usable candidate exists.
     exp.clear_caches()
@@ -1260,8 +1261,9 @@ def test_member_check_mixed_sequence_telemetry_and_exhaustion_warning():
     exp.clear_caches()
     hf = _hf()
     clip = _FakeClip()
-    # Marker 0 gets "First"; marker 1 sees ["BadEarly" (-3.0), "First" (dup), "<unfinished>", "BadLate" (-8.0)].
-    seq = iter(["First", "BadEarly", "First", "<unfinished>", "BadLate"])
+    # Marker 0 gets "First"; marker 1 sees ["BadEarly" (-3.0), "First" (dup), "<unfinished>", "BadLate" (-8.0) twice].
+    # The unfinished answer does not use up an attempt of the checks.
+    seq = iter(["First", "BadEarly", "First", "<unfinished>", "BadLate", "BadLate"])
     scores = {"First": 10.0, "BadEarly": -3.0, "BadLate": -8.0}
 
     class _MixedStub(_StubBackend):
@@ -1285,11 +1287,10 @@ def test_member_check_mixed_sequence_telemetry_and_exhaustion_warning():
     assert e1.duplicate_rejection_attempted is True and e1.unfinished_retry_attempted is True
     assert any("member-check retry/retries" in w and "BadEarly" in w for w in rep.warnings)
 
-    # A final unfinished answer did not cause an additional retry. A repeated
-    # low-scoring name is only a membership failure when duplicate checks are off.
+    # A repeated low-scoring name is only a membership failure when duplicate checks are off.
     exp.clear_caches()
     seq = iter(["BadLate", "BadLate", "BadLate", "BadLate",
-                "BadLate", "BadEarly", "BadEarly", "<unfinished>"])
+                "BadLate", "BadEarly", "BadEarly", "BadLate"])
     _, _, rep = exp.resolve_and_tokenize(
         clip, "Compare [[a tool]] and [[a tool]].",
         exp.ExpandConfig(enabled=True, semantic_seed=0, reject_duplicates=False, member_check=True),
@@ -1316,6 +1317,7 @@ def _tiny_backend(vocab=300):
     b = object.__new__(exp.ComfyQwen3VLBackend)
     b.llama = b.te = llama
     b.transformer = types.SimpleNamespace(logits=lambda h: h @ llama.embed_tokens.weight.T)
+    b.transformer.logits = lambda h, bias=torch.zeros(vocab).index_fill_(0, torch.tensor([5, 6]), 3.0): h @ llama.embed_tokens.weight.T + bias
     b.device, b.dtype, b.vocab_size = torch.device("cpu"), torch.float32, vocab
     b.hf_tok = types.SimpleNamespace(decode=lambda ids: "".join(chr(0x4E00 + int(t)) for t in ids))
     b._stop_set, b._break_set = {5, 6}, {5}
@@ -1340,6 +1342,7 @@ def test_a_group_of_rows_gives_the_answers_of_single_rows():
         # The company of a row and its place in the group do not matter.
         assert [g["ids"] for g in b.generate_rows(prefix, rows[::-1], cfg)] == [g["ids"] for g in grouped][::-1]
     assert all(torch.equal(k, a) and torch.equal(v, c) for (k, v, _), (a, c) in zip(prefix, before))
+    # Finished and unfinished answers of different lengths take part.
     assert len({len(g["ids"]) for g in single}) > 1
 
 
@@ -1350,3 +1353,235 @@ def test_grouped_membership_scores_equal_single_scores(monkeypatch):
     pairs = [("tree", "Oak"), ("a small harbour town", "Lisbon in the evening"), ("x", "y")]
     single = [b.member_score(*p)[0] for p in pairs]
     assert np.allclose([s for s, _ in b.member_score_rows(pairs)], single, atol=1e-3) and len(set(single)) == 3
+
+
+class _GroupStub(_StubBackend):
+    """A stub that also answers whole groups and records them."""
+
+    def __init__(self, pick, seconds=0.01):
+        super().__init__(_answers(pick, seconds).answers_fn)
+        self.groups = []
+
+    def generate_rows(self, prefix_kv, rows, cfg):
+        self.groups.append([(phrase, slot, seed, cfg.heat) for _, phrase, slot, seed in rows])
+        return [{**self.answers_fn(phrase, slot, seed, cfg), "passes": 5} for _, phrase, slot, seed in rows]
+
+
+def _marked(n, repeated=False):
+    phrases = [f"a thing {'x' if repeated else k}" for k in range(n)]
+    return " and ".join(f"[[{p}]]" for p in phrases) or "nothing marked", phrases
+
+
+@pytest.mark.parametrize("count", [0, 1, 4, 5, 8, 16, 32, 64, 128])
+@pytest.mark.parametrize("mode", exp.POOL_MODES)
+def test_any_number_of_markers_gets_names(count, mode):
+    text, phrases = _marked(count)
+    clip, cc, pc = _FakeClip(), exp.PoolCache(), exp.PrefixKVCache()
+    stub = _GroupStub(lambda ph, sl, ds: f"{ph.split()[-1]} kind {sl} {ds % 9973}")
+    run = lambda seed, **kw: _resolve(text, stub, semantic_seed=seed, pool_mode=mode, **{"clip": clip, "pool": cc, "prefix": pc, **kw})
+    seed = (1 << 50) - 5
+    tokens, clean, rep = run(seed)
+    assert len(rep.entries) == count and not [e for e in rep.entries if e.falls_back]
+    assert "[[" not in clean and "]]" not in clean
+    ids = [t for t, _ in tokens["qwen3vl_4b"][0]]
+    start, hf = exp._template_end_of(ids), _tokenizer().qwen3vl_4b.tokenizer
+    for e, phrase in zip(rep.entries, phrases):
+        assert e.phrase == phrase and clean[slice(*e.phrase_span)] == phrase and clean[slice(*e.candidate_span)] == e.answer
+        assert e.answer.startswith(phrase.split()[-1] + " kind")
+        assert hf.decode([ids[start + r] for r in e.candidate_rows]) == e.answer
+        assert hf.decode([ids[start + r] for r in e.phrase_rows]).strip() == phrase
+    # A warm run computes nothing and gives the same tokens. So does a cold run after other seeds.
+    calls = len(stub.groups) + len(stub.gen_calls)
+    assert run(seed)[0] == tokens and len(stub.groups) + len(stub.gen_calls) == calls
+    fresh = {"pool": exp.PoolCache(), "prefix": exp.PrefixKVCache()}
+    for other in (3, 700):
+        run(other, **fresh)
+    assert run(seed, **fresh)[0] == tokens
+    assert run(seed, pool=exp.PoolCache(max_entries=1))[0] == tokens
+    if count > 4:
+        assert not stub.gen_calls and max(map(len, stub.groups)) == min(count, exp.ROW_WIDTH)
+    if count:
+        assert rep.to_dict()["markers"] == count and (rep.encoder_passes > 0) == (count > 4)
+
+
+def test_groups_do_not_depend_on_the_cache():
+    """The rows that share a group are the same whether answers are new, evicted or computed for another seed first."""
+    text, _ = _marked(21)
+    pick = lambda ph, sl, ds: exp.UNFINISHED if (ph.endswith("7") and sl == 2) else f"{ph.split()[-1]} kind {sl} {ds % 9973}"
+    seen = {}
+    for order in ((3, 40, 700), (700, 3, 40)):
+        for size in (1, 100):
+            stub, clip, cc, pc = _GroupStub(pick), _FakeClip(), exp.PoolCache(max_entries=size), exp.PrefixKVCache()
+            for seed in order:
+                clean = _resolve(text, stub, clip=clip, pool=cc, prefix=pc, semantic_seed=seed, pool_mode="anchored")[1]
+                assert seen.setdefault(seed, clean) == clean
+            groups = {tuple(g) for g in stub.groups}
+            assert seen.setdefault("groups", groups) == groups
+    # Only complete groups and the replacements of their unusable rows occur.
+    assert {len(g) for g in seen["groups"]} == {16, 5, 1, 2} or {len(g) for g in seen["groups"]} == {16, 5, 1}
+
+
+def test_a_run_never_computes_a_group_twice_without_a_cache():
+    clip = _FakeClip()
+    clip.cond_stage_model = None
+    text, _ = _marked(40)
+    stub = _GroupStub(lambda ph, sl, ds: f"{ph.split()[-1]} kind {sl}")
+    for mode in exp.POOL_MODES:
+        stub.groups.clear()
+        _resolve(text, stub, clip=_FakeClip(), pool=exp.PoolCache(max_entries=1), semantic_seed=999999, pool_mode=mode)
+        assert len({tuple(g) for g in stub.groups}) == len(stub.groups) <= 27
+
+
+def test_slots_vary_for_every_marker_and_any_seed():
+    slot = lambda seed, i, n, mode="fixed_8": exp.marker_slot(seed, mode, 8, i, n)
+    for n in (5, 32, 128):
+        for i in range(n):
+            # The first eight seeds and every later block of eight visit all entries.
+            assert [slot(s, i, n) for s in range(8)] == list(range(8))
+            for block in (1, 8, 12345, 2 ** 47 - 1, 2 ** 61 - 1):
+                assert {slot(8 * block + s, i, n) for s in range(8)} == set(range(8))
+    # No two markers move together, also not for indices above 17 and for seeds in a row.
+    table = np.array([[slot(s, i, 64) for i in range(64)] for s in range(8, 8 + 800)])
+    equal = (table[:, :, None] == table[:, None, :]).mean(0)
+    assert equal[~np.eye(64, dtype=bool)].max() < 0.35 and abs(equal[~np.eye(64, dtype=bool)].mean() - 0.125) < 0.02
+    assert len({tuple(row) for row in table}) == 800
+    assert np.abs(np.stack([(table == k).mean(0) for k in range(8)]) - 0.125).max() < 1e-9
+    # Prompts with up to four markers keep their mapping: digits of the seed.
+    assert [slot(s, 2, 3) for s in (7, 63, 64, 1000)] == [(s + s // 64) % 8 for s in (7, 63, 64, 1000)]
+    for seed in (2 ** 63, 2 ** 64 - 1, -1):
+        assert all(0 <= slot(seed, i, n, mode) < 8 for i in (0, 3, 100) for n in (4, 101) for mode in exp.POOL_MODES)
+
+
+def test_one_phrase_marked_many_times_takes_different_names():
+    for count in (5, 12, 20):
+        text, _ = _marked(count, repeated=True)
+        for mode in exp.POOL_MODES:
+            stub = _GroupStub(lambda ph, sl, ds: f"kind {sl}x")
+            for seed in (0, 7, 12345):
+                rep = _resolve(text, stub, semantic_seed=seed, pool_mode=mode)[2]
+                assert len({e.answer for e in rep.entries}) == count and not rep.warnings, (count, mode, seed)
+
+
+@pytest.mark.parametrize("count", [1, 24])
+@pytest.mark.parametrize("mode", exp.POOL_MODES)
+@pytest.mark.parametrize("checks", [{}, {"reject_duplicates": True}, {"member_check": True},
+                                    {"reject_duplicates": True, "member_check": True}])
+def test_unusable_answers_are_replaced_with_every_setting(count, mode, checks):
+    """The first answer of some phrases is unusable in different ways; a new draw gives a name."""
+    first = {}
+
+    def pick(ph, sl, ds):
+        attempt = first.setdefault((ph, sl), [])
+        attempt.append(ds)
+        bad = [exp.UNFINISHED, "...", "Oak is excluded.", "bad <|im_end|> x"][int(ph.split()[-1]) % 4]
+        return bad if len(set(attempt)) == 1 and attempt.count(ds) else f"{ph.split()[-1]} kind {sl}"
+
+    class Scored(_GroupStub):
+        def member_score(self, phrase, answer):
+            return 1.0, 0.0
+
+        def member_score_rows(self, pairs):
+            return [(1.0, 0.0) for _ in pairs]
+
+    text, _ = _marked(count)
+    stub, clip, cc, pc = Scored(pick), _FakeClip(), exp.PoolCache(), exp.PrefixKVCache()
+    _, clean, rep = _resolve(text, stub, clip=clip, pool=cc, prefix=pc, semantic_seed=0, pool_mode=mode, **checks)
+    assert not rep.warnings and all(not e.falls_back and e.attempts == 2 for e in rep.entries)
+    e = rep.entries[0]
+    assert e.initial_failure == "unfinished" and e.recovery_method == "new_draw" and e.recovery_attempts == 1
+    assert [x["result"] for x in e.attempt_log] == ["unfinished", "used"]
+    d = rep.to_dict()
+    assert (d["initially_unusable"], d["recovered"], d["unexpanded"]) == (count, count, 0)
+    # The new draw has its own noise, and the result is stored.
+    assert len(set(first["a thing 0", 0])) == 2
+    calls = len(stub.groups) + len(stub.gen_calls)
+    assert _resolve(text, stub, clip=clip, pool=cc, prefix=pc, semantic_seed=0, pool_mode=mode, **checks)[1] == clean
+    assert len(stub.groups) + len(stub.gen_calls) == calls
+
+
+def test_recovery_ends_with_the_most_likely_answer_and_then_the_phrase():
+    class Stub(_StubBackend):
+        def generate(self, prefix_kv, tail_ids, phrase, slot, seed, cfg):
+            self.gen_calls.append((phrase, slot, seed, cfg.heat))
+            text = exp.UNFINISHED if cfg.heat or phrase == "stone" else "Oak"
+            return {"text": text, "raw_text": text, "ids": [] if text == exp.UNFINISHED else _ids(text), "seconds": 0.0}
+
+    stub = Stub(None)
+    _, clean, rep = _resolve("A [[tree]] on [[stone]].", stub)
+    assert clean == "A tree, Oak, on stone."
+    tree, stone = rep.entries
+    assert tree.recovery_method == "most_likely" and tree.recovery_attempts == 4 and not tree.falls_back
+    assert stone.falls_back and stone.recovery_method == "" and stone.attempts == 5 and stone.initial_failure == "unfinished"
+    assert [w for w in rep.warnings if "'stone'" in w and "5 attempts" in w] and len(rep.warnings) == 1
+    assert len({c[2] for c in stub.gen_calls if c[0] == "tree"}) == 5 and len(stub.gen_calls) == 10
+
+
+def test_recovery_leaves_the_other_entries_of_a_small_prompt_unchanged():
+    """A replaced answer appears in no later request, so entries that worked before keep their names."""
+    fail = {"on": True}
+    pick = lambda ph, sl, ds: exp.UNFINISHED if sl == 2 and (ds == exp.DEFAULT_DRAW_SEED or fail["on"]) else f"kind {sl}x"
+    requests = []
+    for on in (True, False):
+        fail["on"] = on
+        stub = _answers(pick)
+        _, clean, _ = _resolve("A [[toy]].", stub, semantic_seed=7)
+        assert clean == "A toy, kind 7x."
+        requests.append([c for c in stub.gen_calls if c[1] != 2])
+    assert requests[0] == requests[1]
+
+
+def test_groups_fall_back_to_single_rows_when_memory_ends():
+    class Small(_GroupStub):
+        device = torch.device("cpu")
+
+        def generate_rows(self, prefix_kv, rows, cfg):
+            raise torch.OutOfMemoryError("full")
+
+    text, _ = _marked(20)
+    stub, cc = Small(lambda ph, sl, ds: f"{ph.split()[-1]} kind {sl}"), exp.PoolCache()
+    _, clean, rep = _resolve(text, stub, pool=cc, semantic_seed=1)
+    assert not any(e.falls_back for e in rep.entries) and len(stub.gen_calls) == 40
+    assert len(rep.warnings) == 1 and "device memory" in rep.warnings[0] and len(cc) == 0
+
+
+def test_malformed_and_escaped_markers_among_many():
+    text, _ = _marked(6)
+    stub = _GroupStub("Oak")
+    _, clean, rep = _resolve(text + r" \[[raw\]] [[]] [[ a [[b]] c ]] end ]] [[open", stub)
+    assert len(rep.entries) == 6 and clean.endswith(" [[raw]] [[]] [[ a [[b]] c ]] end ]] [[open") and len(rep.warnings) == 4
+
+
+def test_marker_around_wildcard_text_is_a_marker():
+    text = "a [[red dress]] and [[blue]] by [[x"
+    red, blue = text.index("red"), text.index("[[blue]]")
+    parsed = exp.parse_markers(text, protected=[(red, red + 3), (blue, blue + 8)])
+    assert [m.phrase for m in parsed.markers] == ["red dress"]
+    assert parsed.clean_text == "a red dress and [[blue]] by [[x"
+    assert exp.parse_markers(text, protected=[(red - 1, red + 3)]).markers[0].phrase == "blue"
+
+
+def test_long_prompts_warn_and_keep_everything():
+    text, _ = _marked(128)
+    _, _, rep = _resolve(text, _GroupStub(lambda ph, sl, ds: f"{ph.split()[-1]} kind {sl}"))
+    assert rep.text_rows[1] > rep.text_rows[0] > 512 and len(rep.warnings) == 1 and "512" in rep.warnings[0]
+    assert not any(e.falls_back for e in rep.entries)
+
+
+@needs_alignment
+def test_many_markers_with_weights_targets_and_counterfactual(monkeypatch):
+    marked, _ = _marked(12)
+    text = "([[a small dog]]:1.4) on red grass, " + marked + ", ([[a cat]]:0.7)(, near a pot:1.3) and blue sky"
+    stub = _GroupStub(lambda ph, sl, ds: f"{ph.split()[-1]} kind {sl}")
+    _, other, report, clean = _encode(monkeypatch, text, stub, inline_weights=True, targets="sky: blue sky",
+                                      counterfactual="replace", replacement="grey sky", counterfactual_groups="sky")
+    entries = report["semantic_expansion"]["entries"]
+    assert len(entries) == 14 and all(e["answer"] in clean for e in entries) and other is not None
+    pieces = {"".join(g["pieces"]).strip(" ,") for g in report["groups"]}
+    # A weight around a marker covers the added name too. A weight that starts behind a marker does not.
+    assert pieces == {"blue sky", "a small dog, dog kind 0", "a cat, cat kind 0", "near a pot"}
+
+
+@needs_alignment
+def test_a_target_across_a_marker_names_the_reason(monkeypatch):
+    with pytest.raises(ValueError, match="cannot reach across the end of a marker"):
+        _encode(monkeypatch, "red [[flowers]] in a pot", _answers("Rose"), targets="f: red flowers in a pot")

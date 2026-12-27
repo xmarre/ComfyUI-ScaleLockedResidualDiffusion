@@ -471,7 +471,9 @@ def encode_semantic(clip, text, targets="", *, case_sensitive=True, whole_word=T
             metadata = replace(metadata, selection_key=_selection_key(selection))
         conditioning, metadata = semantic.attach(conditioning, metadata)
     except semantic.SemanticUnsupported as exc:
-        raise ValueError(f"{label}: {exc}") from None
+        split = (". A name was added behind each marked phrase, so a target cannot reach across the end of a marker"
+                 if generated and "does not occur in the prompt" in str(exc) else "")
+        raise ValueError(f"{label}: {exc}{split}") from None
     report = metadata.describe()
     if selection is not None:
         report["aligned_prompt"] = semantic._nfc(semantic._escape_roundtrip(text))
