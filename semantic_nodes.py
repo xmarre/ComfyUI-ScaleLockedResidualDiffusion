@@ -183,7 +183,8 @@ class Krea2SemanticTextEncode:
                 "tooltip": "fixed_8: the seed selects from one pool of eight for each marker; two markers reach all 64 "
                            "pairs with seeds 0 to 63. anchored: seeds 0 to 7 as fixed_8, every other seed draws one new "
                            "answer behind the first pool; for random seeds. independent_blocks: every eight "
-                           "seeds form a new pool, up to eight answers for a random seed."}),
+                           "seeds form a new pool, up to eight answers for a random seed. direct: draw once per "
+                           "marker before retries, skipping pool construction. Names can recur across seeds."}),
             "expand_reject_duplicates": ("BOOLEAN", {"default": False, "advanced": True,
                 "tooltip": "Retry up to twice when an answer repeats an earlier one of its pool. If no retry helps, "
                            "the repeated name is kept with a warning. Unusable answers are always replaced, also "

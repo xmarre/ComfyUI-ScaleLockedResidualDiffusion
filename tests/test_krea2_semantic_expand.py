@@ -1718,3 +1718,25 @@ def test_shared_prompt_rows_and_interrupts(monkeypatch):
     with pytest.raises(InterruptedError):
         _resolve(prompt, full, pool=cc)
     assert len(full.gen_calls) == 2 and len(cc) == 0
+
+
+def test_direct_random_seed_skips_anchor_pool_and_isolates_cache():
+    text, _ = _marked(30)
+    stub = _GroupStub(lambda ph, sl, ds: f"kind {ds % 9973}x")
+    clip, cc, pc = _FakeClip(), exp.PoolCache(), exp.PrefixKVCache()
+
+    def run(mode, seed):
+        return _resolve(text, stub, clip=clip, pool=cc, prefix=pc, semantic_seed=seed, pool_mode=mode)
+
+    seed = 560985451545589
+    first = run("direct", seed)
+    assert [len(g) for g in stub.groups] == [16, 14]
+    assert len({r[2] for g in stub.groups for r in g}) == 30
+    assert not stub.gen_calls and first[2].cache_hits == 0
+    assert run("direct", seed + 1)[1] != first[1]
+    assert len(stub.groups) == 4
+    assert run("anchored", seed)[2].cache_hits == 0
+    assert sum(map(len, stub.groups[4:])) == 226
+    calls = len(stub.groups)
+    assert run("direct", seed)[0] == first[0]
+    assert run("direct", seed)[2].cache_hits == 30 and len(stub.groups) == calls

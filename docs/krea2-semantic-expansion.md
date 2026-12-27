@@ -33,7 +33,7 @@ The inputs stand at the end of the node, so saved workflows keep their values.
 
 ### Seeds and pools
 
-For one phrase in one prompt, the encoder answers up to eight times. Each request excludes the earlier names in words
+In the three pool-based modes, for one phrase in one prompt, the encoder answers up to eight times. Each request excludes the earlier names in words
 ("It is not A or B."). These eight answers form a pool. An entry is computed when a seed first needs it, together with the
 entries before it, and then kept in memory.
 
@@ -42,6 +42,15 @@ entries before it, and then kept in memory.
 | `fixed_8` | the eight entries of the pool | repeat the pool (`seed mod 8`) | seeds in a row |
 | `anchored` | the same entries as `fixed_8` | one new answer for each seed, behind the first entries of the pool | random seeds |
 | `independent_blocks` | the same entries as `fixed_8` | every block of eight seeds forms a new pool, up to eight answers for a random seed | reference for random seeds |
+| `direct` | one draw per marker before retries | same behavior for every seed | random seeds and changing prompts |
+
+**Direct mode** skips all preliminary pool entries. Each marker has its own deterministic draw seed. Repeated
+phrases still exclude earlier answers in this prompt. Recovery and optional checks still apply. Common names may
+recur across seeds because there is no cross-seed exclusion. Changing modes can change the selected names.
+The expansion log reports candidate draws including retries and host elapsed time for resolution and insertion.
+This excludes subsequent conditioning and image generation.
+
+For the pool-based modes:
 
 - **Several markers:** every marker has its own pool and is asked about the prompt as written. For seeds 0 to 7 all markers
   take the same entry number, so each of these eight seeds gives every marker a new entry.

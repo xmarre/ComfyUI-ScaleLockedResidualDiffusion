@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 ALGO_VERSION = "krea2-expand-1.3"
 TOKENIZER_KEY = "qwen3vl_4b"
 SPECIAL_ID_MIN = 151643
-POOL_MODES = ("fixed_8", "independent_blocks", "anchored")
+POOL_MODES = ("fixed_8", "independent_blocks", "anchored", "direct")
 UNFINISHED = "<unfinished>"
 ENDS = ("<|im_end|>", "<|endoftext|>", "\n")
 STOP_PUNCT = (",", ".", ";", ":", "!", "?")
@@ -143,7 +143,7 @@ def retry_draw_seed(draw_seed: int, attempt: int) -> int:
 
 
 def single_draw_seed(base_draw_seed: int, semantic_seed: int) -> int:
-    """Draw seed of the one answer that ``anchored`` draws for a ``semantic_seed`` outside the first block."""
+    """Derive a deterministic draw seed from the semantic seed or a direct marker index."""
     digest = hashlib.blake2b(struct.pack("<QQ", int(base_draw_seed) & 0xFFFFFFFFFFFFFFFF,
                                          int(semantic_seed) & 0xFFFFFFFFFFFFFFFF),
                              digest_size=8, person=b"expand-anchored").digest()
@@ -179,7 +179,7 @@ def block_address(semantic_seed: int, pool_mode: str, pool_size: int) -> tuple[i
     seed = int(semantic_seed)
     if seed < 0:
         seed &= 0xFFFFFFFFFFFFFFFF
-    if pool_mode in ("fixed_8", "anchored"):
+    if pool_mode in ("fixed_8", "anchored", "direct"):
         return 0, seed % pool_size
     return seed // pool_size, seed % pool_size
 
@@ -2109,6 +2109,8 @@ def resolve_and_tokenize(
     # Prompts above SINGLE_ROW_MARKERS compute groups of phrases. A group is computed and stored as a whole, and its
     # rows follow from the prompt, so no answer depends on the seeds or the cache of earlier runs.
     markers = parsed.markers
+    started = time.perf_counter()
+    draws = 0
     checks = cfg.reject_duplicates or cfg.member_check
     budget = max(cfg.max_retries if cfg.reject_duplicates else 0, cfg.member_check_retries if cfg.member_check else 0)
     # With the optional checks, small prompts replaced an unfinished answer by a new draw before answers could go on.
@@ -2143,7 +2145,8 @@ def resolve_and_tokenize(
         return got
 
     def ask(rows: list[tuple[list[int], str, int, int]], plain_answer: bool) -> list[dict[str, Any]]:
-        nonlocal generated_seconds, passes
+        nonlocal generated_seconds, passes, draws
+        draws += len(rows)
         ask_cfg = replace(cfg, heat=0.0 if plain_answer else cfg.heat, continue_tokens=continue_tokens)
         got = in_group("generate_rows", (prefix_kv, rows, ask_cfg), lambda row: backend.generate(prefix_kv, *row, ask_cfg), rows)
         generated_seconds += sum(float(g.get("seconds", 0.0)) for g in got)
@@ -2367,7 +2370,8 @@ def resolve_and_tokenize(
         taken = {s for s, _ in used[key]}
         return [k for k in order if k not in taken] or order
 
-    if beyond_first_block:
+    direct = cfg.pool_mode == "direct"
+    if direct or beyond_first_block:
         seed = single_draw_seed(cfg.draw_seed, cfg.semantic_seed)
         for k in range(max(map(len, same.values()))):
             members = [m for m in markers if turn[m.index] == k]
@@ -2376,13 +2380,19 @@ def resolve_and_tokenize(
                 before = [[{**e, "listed": not e["unfinished"]} for _, e in used[_norm_words(m.phrase)]] for m in part]
                 names = [[str(e["answer"]) for e in b if not e["unfinished"]] for b in before]
 
-                # The pools are read inside ``make``, so a stored answer never computes an evicted pool again.
-                def make_anchored(_layer, _have, _part=part, _slots=slots, _before=before):
+                # The pools are read inside ``make_single``, so a stored answer never computes an evicted pool again.
+                def make_single(_layer, _have, _part=part, _slots=slots, _before=before):
+                    if direct:
+                        # Give each occurrence its own noise even when several markers share a slot.
+                        return draw([(m.phrase, slot, single_draw_seed(seed, m.index), b)
+                                     for m, slot, b in zip(_part, _slots, _before)])
                     return draw([(m.phrase, slot, seed, pool(m.phrase, 0, slot)[0] + b)
                                  for m, slot, b in zip(_part, _slots, _before)])
 
-                entries, hit = stored([m.phrase for m in part], 0, seed, 1, make_anchored,
-                                      single={"slots": slots, "used": names})
+                single = {"slots": slots, "used": names}
+                if direct:
+                    single["direct_indices"] = [m.index for m in part]
+                entries, hit = stored([m.phrase for m in part], 0, seed, 1, make_single, single=single)
                 for m, slot, pick, known in zip(part, slots, entries, names):
                     if (known and not pick["unfinished"] and pick["duplicate_status"] != "exhausted_kept_duplicate"
                             and _norm_words(str(pick["answer"])) in {_norm_words(n) for n in known}):
@@ -2496,6 +2506,8 @@ def resolve_and_tokenize(
         encoder_passes=passes,
         text_rows=tuple(text_rows),
     )
+    logger.info("Krea 2 expansion (%s) markers=%d draws=%d encoder_passes=%d cache_hits=%d wall_seconds=%.3f",
+                cfg.pool_mode, len(markers), draws, passes, report.cache_hits, time.perf_counter() - started)
     for line in report.summary():
         logger.info("Krea 2 semantic expand (%s, seed %d): %s", cfg.pool_mode, cfg.semantic_seed, line)
     return final_tokens, expanded_text, report
