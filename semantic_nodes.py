@@ -16,6 +16,7 @@ import logging
 from . import krea2_asag, krea2_nag
 from . import krea2_semantic as semantic
 from . import krea2_semantic_expand as _semantic_expand
+from . import semantic_prompt
 from . import krea2_guidance_ops as ops
 
 logger = logging.getLogger(__name__)
@@ -1011,30 +1012,17 @@ class Krea2SemanticPrompt:
         }}
 
     def check_lazy_status(self, text, semantic_expand, resolver_clip=None, **kwargs):
-        if semantic_expand and resolver_clip is None and _semantic_expand.has_markers(text):
+        if semantic_expand and resolver_clip is None and semantic_prompt.prepare(text)[1].markers:
             return ["resolver_clip"]
         return []
 
     def expand(self, text, semantic_expand, semantic_seed, expand_pool_mode,
                expand_reject_duplicates=False, expand_member_check=False, resolver_clip=None):
-        if not semantic_expand:
-            return text, json.dumps({"enabled": False, "bypassed_reason": "disabled"})
-        parsed = _semantic_expand.parse_markers(text)
-        if not parsed.markers:
-            for warning in parsed.warnings:
-                logger.warning("Semantic prompt: %s", warning)
-            return parsed.clean_text, json.dumps({"enabled": True, "bypassed_reason": "no_markers",
-                                                  "warnings": parsed.warnings})
-        if getattr(getattr(resolver_clip, "tokenizer", None), "clip", None) != _semantic_expand.TOKENIZER_KEY:
-            raise ValueError("Semantic prompt requires a Krea 2 Qwen3-VL-4B resolver CLIP.")
         cfg = _semantic_expand.ExpandConfig(
-            enabled=True, semantic_seed=semantic_seed, pool_mode=expand_pool_mode,
+            enabled=semantic_expand, semantic_seed=semantic_seed, pool_mode=expand_pool_mode,
             reject_duplicates=expand_reject_duplicates, member_check=expand_member_check,
         )
-        _, expanded, report = _semantic_expand.resolve_and_tokenize(resolver_clip, text, cfg)
-        for warning in report.warnings:
-            logger.warning("Semantic prompt: %s", warning)
-        return expanded, json.dumps(report.to_dict(), ensure_ascii=False)
+        return semantic_prompt.resolve(resolver_clip, text, cfg)
 
 
 NODE_CLASS_MAPPINGS = {

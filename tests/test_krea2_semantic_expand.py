@@ -1774,3 +1774,16 @@ def test_prompt_h3_retokenizes_text(monkeypatch, mode):
     assert sum(isinstance(entry[0], dict) for entry in row) == 1
     plain = h3.tokenize_with_weights(expected)["qwen3vl_32b"][0]
     assert row[-len(plain):] == plain
+
+
+def test_video_marker_transport(monkeypatch):
+    node = nodes.Krea2SemanticPrompt()
+    for broken in ("[[a]", "[[one [[two]]]]", "[[]]"):
+        with pytest.raises(ValueError, match="parse failed"):
+            node.check_lazy_status(broken, True)
+        assert node.expand(broken, False, 2, "direct")[0] == broken
+    literal = "[0-5s]\n[Shot 1] <Picture 1>"
+    assert node.expand(literal, True, 2, "direct")[0] == literal
+    assert node.check_lazy_status("[YOGA ACTION]", True) == ["resolver_clip"]
+    with pytest.raises(ValueError, match="blocked"):
+        node.expand("<|image_pad|> [[animals]]", True, 42, "direct", resolver_clip=_FakeClip())
