@@ -166,11 +166,24 @@ Measured on an RTX PRO 6000 Blackwell with the FP8 encoder in ComfyUI, for promp
 | New random seed, `independent_blocks` | 0.9 s on average, up to 2 s |
 | First use after loading the encoder | about 1 s more |
 
-From five markers on, the names of 16 phrases are computed together. With the real encoder, 16 names took 0.35 s together
-and 2.9 to 4.5 s one by one. Prompts with 24 to 28 markers took 7 to 8 s for all complete pools and 0.6 to 1.6 s for a new
-random seed in `anchored`. The groups needed up to 1.1 GB of memory, which is free again after the run. These times come from a
-version that read the prompt again for every phrase; the present one reads it once for all groups. If the memory does not
-suffice, the node computes the names one by one and shows a warning.
+From five markers on, the names of 16 phrases are computed together, in 0.30 to 0.35 s instead of 2.8 to 4.3 s one by one.
+One prompt of 283 words with a growing number of markers, random seeds in `anchored`:
+
+| Markers | First run | New seed | Known seed |
+| --- | --- | --- | --- |
+| 1 | 1.8 s | 0.2 s | 0 s |
+| 4 | 3.9 s | 0.9 to 3.0 s | 0 s |
+| 8 | 1.5 s | 0.3 to 1.7 s | 0 s |
+| 16 | 2.8 s | 0.4 to 1.0 s | 0 s |
+| 32 | 6.6 s | 0.7 to 1.9 s | 0 s |
+| 51 | 10.8 s | 1.2 to 3.3 s | 0 s |
+
+The first new seeds take longer, because they fill the pools. Up to four markers are computed one at a time, which keeps the
+names of earlier versions, so four markers take longer than eight. The groups need up to 1.4 GB of memory during the run. If
+the memory does not suffice, the node computes the names one by one and shows a warning.
+
+In three rich prompts with 24 to 28 markers and 20 seeds each, 44 of 1,580 selected names were unusable at first (2.8%). All 44
+were repaired. A repaired name is complete, but it can still be invented or a poor fit, like any other name.
 
 The stored instruction needs about 8 MB of memory. A known name costs nothing more than ordinary encoding.
 Every new conditioning is sampled again, as with any changed prompt.
