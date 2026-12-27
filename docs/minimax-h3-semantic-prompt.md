@@ -38,3 +38,19 @@ This preserves reference placement, multimodal positions, hidden states and moda
 template and spliced token IDs stay on the resolver side. The two tokenizers may segment the same text
 differently. No Krea conditioning pass runs. The extra encoder occupies memory when resident and can
 cause ComfyUI to offload other models. Candidate validity does not establish visual fidelity.
+
+## Timing the two encoders
+
+Run the following in a fresh ComfyUI Python process with a single visible CUDA device.
+Supply the local ComfyUI directory and both checkpoint paths.
+
+```sh
+python tools/benchmark_h3_semantic_prompt.py --comfy-root "$COMFY_ROOT" --resolver "$KREA_CLIP" --h3 "$H3_CLIP"
+```
+
+The default prompt contains 30 markers. Use `--prompt path.txt` for another marked prompt.
+The tool reports model loading, first resolution, repeated and changed seeds, H3 tokenization and
+scheduled text conditioning. Each stage synchronizes CUDA before and after timing. Memory figures
+are PyTorch allocated bytes on the current GPU. They exclude driver allocations. The first use of
+each encoder may include device transfers. The output includes prompt-derived names and token IDs.
+The tool excludes reference media, Continuum chunk processing, diffusion and decoding.
