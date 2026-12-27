@@ -17,6 +17,7 @@ import sys
 import tempfile
 import types
 
+import numpy as np
 import pytest
 import torch
 
@@ -240,8 +241,8 @@ def test_direct_token_id_splice_matches_research_phrase_images_expanded():
         tok_dict = {"qwen3vl_4b": [[(t, 1.0) for t in spliced_ids]]}
         align = sem._Alignment(c_tok, tok_dict, expanded_text)
         assert align.user == expanded_text
-        p_rows = exp._rows_for_user_span(c_tok.qwen3vl_4b.tokenizer, spliced_ids, prefix, expanded_text, p_sp[0], tokenizer=c_tok)
-        c_rows = exp._rows_for_user_span(c_tok.qwen3vl_4b.tokenizer, spliced_ids, prefix, expanded_text, c_sp[0], tokenizer=c_tok)
+        rows_of = exp._row_finder(c_tok.qwen3vl_4b.tokenizer, spliced_ids, prefix, expanded_text, tokenizer=c_tok)
+        p_rows, c_rows = rows_of(p_sp[0]), rows_of(c_sp[0])
         assert p_rows and c_rows and max(p_rows) < min(c_rows)
         # Verify exact agreement with krea2_semantic._Alignment row indices (incl. split UTF-8 CJK).
         assert list(p_rows) == list(align.rows(phrase, p_sp[0][0], p_sp[0][1]))
@@ -1297,3 +1298,55 @@ def test_member_check_mixed_sequence_telemetry_and_exhaustion_warning():
     e = rep.entries[1]
     assert e.answer == 'BadEarly' and e.attempts == 4 and e.member_check_exhausted
     assert not e.duplicate_rejection_attempted and not e.unfinished_retry_attempted
+
+
+def _tiny_backend(vocab=300):
+    """The real backend methods around a small random Qwen3-VL text model on the CPU."""
+    from comfy.text_encoders.llama import Llama2_, Qwen3VL_4BConfig
+    import comfy.ops
+
+    cfg = Qwen3VL_4BConfig(vocab_size=vocab, hidden_size=48, intermediate_size=64, num_hidden_layers=2,
+                           num_attention_heads=4, num_key_value_heads=2)
+    cfg.head_dim, cfg.rope_dims = 16, [4, 2, 2]
+    torch.manual_seed(1)
+    llama = Llama2_(cfg, device=torch.device("cpu"), dtype=torch.float32, ops=comfy.ops.disable_weight_init)
+    for name, param in llama.named_parameters():
+        param.requires_grad_(False)
+        torch.nn.init.ones_(param) if "norm" in name else torch.nn.init.normal_(param, std=0.3)
+    b = object.__new__(exp.ComfyQwen3VLBackend)
+    b.llama = b.te = llama
+    b.transformer = types.SimpleNamespace(logits=lambda h: h @ llama.embed_tokens.weight.T)
+    b.device, b.dtype, b.vocab_size = torch.device("cpu"), torch.float32, vocab
+    b.hf_tok = types.SimpleNamespace(decode=lambda ids: "".join(chr(0x4E00 + int(t)) for t in ids))
+    b._stop_set, b._break_set = {5, 6}, {5}
+    b.ends = torch.tensor([5, 6])
+    b.use = torch.ones(vocab, dtype=torch.bool)
+    b.use[b.ends] = False
+    return b
+
+
+def test_a_group_of_rows_gives_the_answers_of_single_rows():
+    b = _tiny_backend()
+    prefix = b.build_prefix(list(range(20, 27)))
+    before = [(k.clone(), v.clone()) for k, v, _ in prefix]
+    rows = [([40 + (i * k) % 200 for k in range(3 + 5 * i)], f"kind {i}", i % 8, 1000 + i) for i in range(9)]
+    for heat in (2.0, 0.0):
+        cfg = exp.ExpandConfig(enabled=True, heat=heat, candidates=64, gate=1e-6)
+        single = [b.generate(prefix, *row, cfg) for row in rows]
+        grouped = b.generate_rows(prefix, rows, cfg)
+        for one, many in zip(single, grouped):
+            assert one["text"] == many["text"] and one["ids"] == many["ids"]
+            assert np.allclose(one["token_log_probs"], many["token_log_probs"], atol=2e-3)
+        # The company of a row and its place in the group do not matter.
+        assert [g["ids"] for g in b.generate_rows(prefix, rows[::-1], cfg)] == [g["ids"] for g in grouped][::-1]
+    assert all(torch.equal(k, a) and torch.equal(v, c) for (k, v, _), (a, c) in zip(prefix, before))
+    assert len({len(g["ids"]) for g in single}) > 1
+
+
+def test_grouped_membership_scores_equal_single_scores(monkeypatch):
+    b = _tiny_backend()
+    b._yes_no_ids = (torch.tensor([30, 31]), torch.tensor([32]))
+    monkeypatch.setattr(exp, "_raw_encode_ids", lambda tok, text: [40 + ord(c) % 200 for c in text][-len(text) // 3:])
+    pairs = [("tree", "Oak"), ("a small harbour town", "Lisbon in the evening"), ("x", "y")]
+    single = [b.member_score(*p)[0] for p in pairs]
+    assert np.allclose([s for s, _ in b.member_score_rows(pairs)], single, atol=1e-3) and len(set(single)) == 3

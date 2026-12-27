@@ -17,12 +17,14 @@ discrete vocabulary-dependent selection inside the frozen Krea 2 text encoder.
 """
 from __future__ import annotations
 
+import bisect
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import functools
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -41,7 +43,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-ALGO_VERSION = "krea2-expand-1.2"
+ALGO_VERSION = "krea2-expand-1.3"
 TOKENIZER_KEY = "qwen3vl_4b"
 SPECIAL_ID_MIN = 151643
 POOL_MODES = ("fixed_8", "independent_blocks", "anchored")
@@ -67,7 +69,6 @@ DEFAULT_GATE = 0.01
 DEFAULT_CANDIDATES = 1024
 DEFAULT_ANSWER_TOKENS = 8
 DEFAULT_POOL_SIZE = 8
-DEFAULT_MAX_MARKED_PHRASES = 4
 DEFAULT_MEMBER_CHECK_RETRIES = 3
 MEMBER_CHECK_TEMPLATE = (
     "<|im_start|>user\nSubject: {subject}. Proposed answer: {answer}. "
@@ -75,6 +76,14 @@ MEMBER_CHECK_TEMPLATE = (
     "<|im_end|>\n<|im_start|>assistant\n"
 )
 DEFAULT_MAX_RETRIES = 2
+# New draws for an answer that cannot be used, before the most likely answer is taken instead.
+DEFAULT_RECOVERY_DRAWS = 3
+# Prompts with up to SINGLE_ROW_MARKERS markers compute one answer at a time, so their names stay what they were
+# before larger prompts were possible. Larger prompts compute ROW_WIDTH phrases together. The rows of a group are
+# fixed by the prompt alone, because the numbers of one row can depend on the shape of its group.
+SINGLE_ROW_MARKERS = 4
+ROW_WIDTH = 16
+ROW_LENGTH_STEP = 32
 
 
 def _sha256_json(obj: Any) -> str:
@@ -136,18 +145,24 @@ def single_draw_seed(base_draw_seed: int, semantic_seed: int) -> int:
     return struct.unpack("<Q", digest)[0]
 
 
-def marker_slot(semantic_seed: int, pool_mode: str, pool_size: int, index: int) -> int:
-    """Pool slot of marker ``index``.
+def marker_slot(semantic_seed: int, pool_mode: str, pool_size: int, index: int, count: int = 1) -> int:
+    """Pool slot of marker ``index`` in a prompt with ``count`` markers.
 
-    Every marker uses ``seed mod pool_size`` for the first ``pool_size`` seeds. Outside ``independent_blocks``,
-    higher digits of the seed then move the later markers against the first one, so that ``pool_size ** n``
-    consecutive seeds reach every combination of ``n`` markers.
+    Every marker uses ``seed mod pool_size`` for the first ``pool_size`` seeds and visits every entry once in each
+    later block of ``pool_size`` seeds. Up to ``SINGLE_ROW_MARKERS`` markers, higher digits of the seed move the later
+    markers against the first one, so that ``pool_size ** n`` seeds in a row reach every combination of ``n`` markers.
+    That needs one digit for each marker, and a 50-bit seed has 17 digits. Larger prompts therefore move every marker by
+    its own hash of the block, for any index and any 64-bit seed. In ``independent_blocks`` a block has new pools, so
+    all markers can use the same slot.
     """
     _, slot = block_address(semantic_seed, pool_mode, pool_size)
-    if index == 0 or pool_mode == "independent_blocks":
-        return slot
     seed = int(semantic_seed) & 0xFFFFFFFFFFFFFFFF
-    return (seed + seed // pool_size ** index) % pool_size
+    if pool_mode == "independent_blocks" or seed < pool_size:
+        return slot
+    if count <= SINGLE_ROW_MARKERS:
+        return slot if index == 0 else (seed + seed // pool_size ** index) % pool_size
+    digest = hashlib.blake2b(struct.pack("<QQ", seed // pool_size, index), digest_size=8, person=b"expand-slot").digest()
+    return (seed + struct.unpack("<Q", digest)[0]) % pool_size
 
 
 def block_address(semantic_seed: int, pool_mode: str, pool_size: int) -> tuple[int, int]:
@@ -191,7 +206,6 @@ class ExpandConfig:
     wish: str = DEFAULT_WISH
     request_template: str = DEFAULT_REQUEST
     exclusion_template: str = DEFAULT_EXCLUSION
-    max_marked_phrases: int = DEFAULT_MAX_MARKED_PHRASES
     on_malformed: str = "warn_passthrough"
     # Kept False in strict research-parity config; opt-in bounded duplicate/unfinished retry.
     reject_duplicates: bool = False
@@ -199,6 +213,7 @@ class ExpandConfig:
     # Opt-in yes/no category-membership retry (exact full-string tokenization, score >= 0.0).
     member_check: bool = False
     member_check_retries: int = DEFAULT_MEMBER_CHECK_RETRIES
+    recovery_draws: int = DEFAULT_RECOVERY_DRAWS
 
 
 @dataclass(frozen=True)
@@ -221,15 +236,15 @@ def _inside_protected(pos: int, protected: Sequence[tuple[int, int]]) -> bool:
     return any(s <= pos < e for s, e in protected)
 
 
-def _overlaps_protected(start: int, end: int, protected: Sequence[tuple[int, int]]) -> bool:
-    return any(start < pe and end > ps for ps, pe in protected)
+def _cuts_protected(start: int, end: int, protected: Sequence[tuple[int, int]]) -> bool:
+    """True when a marker with brackets at ``start`` and before ``end`` takes a bracket or only a part of a span."""
+    return any(start < pe and end > ps and not (start + 2 <= ps and pe <= end - 2) for ps, pe in protected)
 
 
 def parse_markers(
     text: str,
     *,
     protected: Sequence[tuple[int, int]] = (),
-    max_marked_phrases: int = DEFAULT_MAX_MARKED_PHRASES,
     on_malformed: str = "warn_passthrough",
 ) -> MarkerParseResult:
     """Parse ``[[phrase]]`` markers and ``\\[[`` / ``\\]]`` escapes without altering unmarked text."""
@@ -306,7 +321,7 @@ def parse_markers(
                     i = region_end
                     continue
                 inner = text[i + 2 : close_pos]
-                if _overlaps_protected(i, close_pos + 2, protected):
+                if _cuts_protected(i, close_pos + 2, protected):
                     malformed(f"marker at offset {i} overlaps protected wildcard span; passed through")
                     emit(text[i : close_pos + 2], i, close_pos + 2)
                     i = close_pos + 2
@@ -314,16 +329,6 @@ def parse_markers(
                 if not inner.strip():
                     malformed(f"empty marker '{OPEN_MARK}{inner}{CLOSE_MARK}' at offset {i}; passed through")
                     emit(text[i : close_pos + 2], i, close_pos + 2)
-                    i = close_pos + 2
-                    continue
-                if len(markers) >= max_marked_phrases:
-                    malformed(f"exceeded max_marked_phrases={max_marked_phrases} at offset {i}; passed through")
-                    bmap[i] = out_len
-                    bmap[i + 1] = out_len
-                    emit(inner, i + 2, close_pos)
-                    bmap[close_pos] = out_len
-                    bmap[close_pos + 1] = out_len
-                    bmap[close_pos + 2] = out_len
                     i = close_pos + 2
                     continue
                 # Whitespace just inside the brackets stays in the prompt but is not part of the phrase.
@@ -373,12 +378,10 @@ def remap_spans(
             if pos < s:
                 ns += length
                 ne += length
-            elif pos == s:
-                if expand_containing and s < e:
-                    ne += length
-                elif s < e:
-                    ns += length
-                    ne += length
+            elif pos == s < e:
+                # The insertion belongs to the text that ends here, not to the span that starts here.
+                ns += length
+                ne += length
             elif s < pos < e:
                 ne += length
             elif pos == e and expand_containing:
@@ -818,6 +821,7 @@ def _pool_cache_payload(
             "exclusion_template": cfg.exclusion_template,
             "reject_duplicates": cfg.reject_duplicates,
             "max_retries": cfg.max_retries,
+            "recovery_draws": cfg.recovery_draws,
             **({"member_check": True, "member_check_retries": cfg.member_check_retries,
                 "member_report_version": 2} if cfg.member_check else {}),
             "prompt_text": prompt_text,
@@ -906,7 +910,7 @@ class PrefixKVCache:
 class PoolCache:
     """Thread-safe bounded LRU candidate-pool cache with optional atomic JSON disk store."""
 
-    DISK_SCHEMA_VERSION = "1.1"
+    DISK_SCHEMA_VERSION = "1.2"
 
     def __init__(self, max_entries: int = 256, disk_dir: Path | None = None):
         if max_entries < 1:
@@ -1020,7 +1024,7 @@ class PoolCache:
 
 
 _DEFAULT_PREFIX_CACHE = PrefixKVCache(max_entries=8)
-_DEFAULT_POOL_CACHE = PoolCache(max_entries=256)
+_DEFAULT_POOL_CACHE = PoolCache(max_entries=2048)
 
 
 def clear_caches() -> None:
@@ -1586,7 +1590,121 @@ class ComfyQwen3VLBackend:
 
         parsed = _extract_single_line(self.hf_tok, tokens_out, logs_out, tops_out, done, self._stop_set, self._break_set)
         parsed["seconds"] = round(elapsed, 4)
+        parsed["passes"] = len(tokens_out)
         return parsed
+
+    def _rows_prefill(self, prefix_kv: Sequence[tuple[torch.Tensor, torch.Tensor, int]], rows: Sequence[Sequence[int]],
+                      steps: int) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
+        """Hidden state at the last token of every row behind the shared prefix, and a function that feeds one more
+        token to each row.
+
+        Rows are padded on the left to a multiple of ``ROW_LENGTH_STEP``. Padded positions are masked, and every
+        token keeps the position that it has in a row of its own.
+        """
+        count = len(rows)
+        past = int(prefix_kv[0][2]) if prefix_kv else 0
+        length = -(-max(len(r) for r in rows) // ROW_LENGTH_STEP) * ROW_LENGTH_STEP
+        total = past + length + steps
+        pads = torch.tensor([length - len(r) for r in rows], device=self.device)
+        ids = torch.tensor([[0] * (length - len(r)) + list(r) for r in rows], device=self.device, dtype=torch.long)
+        cos, sin, neg_sin = self.llama.compute_freqs_cis(torch.arange(total, device=self.device).unsqueeze(0), self.device)
+
+        def freqs(at: torch.Tensor):
+            return tuple(t[0, 0][at].unsqueeze(1) for t in (cos, sin, neg_sin))
+
+        cfg = self.llama.config
+        shape = (count, cfg.num_key_value_heads, total, cfg.head_dim)
+        kv: list[Any] = []
+        for i in range(cfg.num_hidden_layers):
+            k, v = (torch.empty(shape, device=self.device, dtype=self.dtype) for _ in range(2))
+            if past:
+                k[:, :, :past], v[:, :, :past] = prefix_kv[i][0][:, :, :past], prefix_kv[i][1][:, :, :past]
+            kv.append((k, v, past))
+        columns = torch.arange(total, device=self.device)
+        hidden = (columns >= past) & (columns < past + pads[:, None])
+        low = torch.finfo(self.dtype).min / 4
+        from comfy.ldm.modules.attention import optimized_attention_for_device
+        attention = optimized_attention_for_device(self.device, mask=True, small_input=True)
+
+        def run(token_ids: torch.Tensor, start: int, places: torch.Tensor, closed: torch.Tensor) -> torch.Tensor:
+            mask = torch.zeros(closed.shape, dtype=self.dtype, device=self.device).masked_fill_(closed, low).unsqueeze(1)
+            x = self.llama.embed_tokens(token_ids, out_dtype=self.dtype)
+            f = freqs(places)
+            for i, layer in enumerate(self.llama.layers):
+                x, kv[i] = layer(x=x, attention_mask=mask, freqs_cis=f, optimized_attention=attention, past_key_value=kv[i])
+            x = x[:, -1:]
+            return x if self.llama.norm is None else self.llama.norm(x)
+
+        width = past + length
+        own = torch.arange(length, device=self.device)
+        closed = hidden[:, None, :width] | (columns[:width] > past + own[:, None])
+        # A padded position sees itself, so that no attention row is empty.
+        closed = closed & (columns[:width] != past + own[:, None])
+        last = run(ids, past, past + (own - pads[:, None]).clamp_min(0), closed)
+        fed = 0
+
+        def feed(tokens: torch.Tensor) -> torch.Tensor:
+            nonlocal fed
+            end = width + fed
+            fed += 1
+            return run(tokens.view(count, 1), end, (end - pads).unsqueeze(1), hidden[:, None, : end + 1])
+
+        return last, feed
+
+    @torch.inference_mode()
+    def generate_rows(self, prefix_kv: Sequence[tuple[torch.Tensor, torch.Tensor, int]],
+                      rows: Sequence[tuple[Sequence[int], str, int, int]], cfg: ExpandConfig) -> list[dict[str, Any]]:
+        """:meth:`generate` for several ``(tail_ids, phrase, slot_idx, draw_seed)`` rows in one group."""
+        wall0 = time.perf_counter()
+        vocab, steps, count = self.vocab_size, cfg.answer_tokens + 1, len(rows)
+        noise = torch.stack([gumbel_row(seed, slot, vocab) for _, _, slot, seed in rows]).to(self.device) if cfg.heat else None
+        moved = torch.tensor([[_prompt_shift(phrase, vocab)] for _, phrase, _, _ in rows], device=self.device)
+        out: list[tuple[list[int], list[float], list[float]]] = [([], [], []) for _ in rows]
+        done, empty = [False] * count, [True] * count
+        passes = 0
+        with _device_ctx(self.device), _quantized_ctx(self.te, self.device):
+            hidden, feed = self._rows_prefill(prefix_kv, [r[0] for r in rows], steps)
+            for k in range(steps):
+                passes += 1
+                logits = self.transformer.logits(hidden)[:, -1].float()
+                allowed = self.use if k == 0 else self.use.index_fill(0, self.ends, True)
+                values, which = logits.masked_fill_(~allowed, -torch.inf).log_softmax(-1).topk(min(cfg.candidates, vocab), -1)
+                if noise is None:
+                    best = torch.zeros((count, 1), dtype=torch.long, device=self.device)
+                else:
+                    scores = values / cfg.heat + noise.gather(1, (which + moved + 7919 * k) % vocab)
+                    best = scores.masked_fill_(values < values[:, :1] + float(np.log(cfg.gate)), -torch.inf).argmax(-1, keepdim=True)
+                picked = which.gather(1, best)
+                numbers = torch.cat((picked.double(), values.gather(1, best).double(), values[:, :1].double()), 1).tolist()
+                for r, (token, log, top) in enumerate(numbers):
+                    if done[r]:
+                        continue
+                    token = int(token)
+                    for column, value in zip(out[r], (token, log, top)):
+                        column.append(value)
+                    is_break = token in self._break_set
+                    done[r] = token in self._stop_set or (is_break and not empty[r])
+                    empty[r] = is_break
+                if all(done) or k + 1 == steps:
+                    break
+                hidden = feed(picked)
+        # Every step above ends with a host read, so the wall time covers the device work.
+        seconds = round((time.perf_counter() - wall0) / count, 4)
+        return [{**_extract_single_line(self.hf_tok, *o, d, self._stop_set, self._break_set), "seconds": seconds, "passes": passes}
+                for o, d in zip(out, done)]
+
+    @torch.inference_mode()
+    def member_score_rows(self, pairs: Sequence[tuple[str, str]]) -> list[tuple[float, float]]:
+        """:meth:`member_score` for several ``(phrase, answer)`` pairs in one group."""
+        wall0 = time.perf_counter()
+        yes_t, no_t = self._get_yes_no_tensors()
+        rows = [_raw_encode_ids(self.hf_tok, MEMBER_CHECK_TEMPLATE.format(subject=_escape_roundtrip(p), answer=a)) for p, a in pairs]
+        with _device_ctx(self.device), _quantized_ctx(self.te, self.device):
+            hidden, _ = self._rows_prefill((), rows, 0)
+            logits = self.transformer.logits(hidden)[:, -1].float()
+            scores = (logits.index_select(1, yes_t).logsumexp(1) - logits.index_select(1, no_t).logsumexp(1)).tolist()
+        seconds = round((time.perf_counter() - wall0) / len(pairs), 4)
+        return [(float(x), seconds) for x in scores]
 
 
 # ---------------------------------------------------------------------------
@@ -1619,6 +1737,10 @@ class ExpansionEntry:
     member_check_score: float | None = None
     member_rejected: int = 0
     member_check_exhausted: bool = False
+    initial_failure: str = ""
+    recovery_method: str = ""
+    recovery_attempts: int = 0
+    attempt_log: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1638,6 +1760,8 @@ class ExpansionReport:
     semantic_seed: int = 0
     reject_duplicates: bool = False
     member_check: bool = False
+    encoder_passes: int = 0
+    prompt_tokens: tuple[int, int] = (0, 0)  # without and with the added names
 
     def summary(self) -> list[str]:
         """One readable line per marker (or the bypass reason), then the warnings."""
@@ -1658,6 +1782,12 @@ class ExpansionReport:
             "token_spliced": self.token_spliced,
             "cache_hits": self.cache_hits,
             "total_candidate_seconds": round(self.total_candidate_seconds, 4),
+            "encoder_passes": self.encoder_passes,
+            "prompt_tokens": list(self.prompt_tokens),
+            "markers": len(self.entries),
+            "initially_unusable": sum(bool(e.initial_failure) for e in self.entries),
+            "recovered": sum(bool(e.recovery_method) for e in self.entries),
+            "unexpanded": sum(e.falls_back for e in self.entries),
             "summary": self.summary(),
             "warnings": list(self.warnings),
             "entries": [
@@ -1679,7 +1809,11 @@ class ExpansionReport:
                     "member_check_score": e.member_check_score,
                     "member_rejected": e.member_rejected,
                     "member_check_exhausted": e.member_check_exhausted,
+                    "initial_failure": e.initial_failure,
+                    "recovery_method": e.recovery_method,
+                    "recovery_attempts": e.recovery_attempts,
                     "attempts": e.attempts,
+                    "attempt_log": [dict(x) for x in e.attempt_log],
                     "cache_hit": e.cache_hit,
                     "seconds": round(e.seconds, 4),
                     "phrase_span": list(e.phrase_span),
@@ -1704,34 +1838,23 @@ def _template_end_of(ids: Sequence[int]) -> int:
     return end
 
 
-def _rows_for_user_span(
-    hf_tok,
-    ids: Sequence[int],
-    prefix: str,
-    user_text: str,
-    span: tuple[int, int],
-    *,
-    tokenizer=None,
-) -> tuple[int, ...]:
-    """Exact byte-offset conditioning row indices matching ``krea2_semantic._Alignment.rows``."""
+def _row_finder(hf_tok, ids: Sequence[int], prefix: str, user_text: str, *, tokenizer=None):
+    """Function from a character span of ``user_text`` to its conditioning rows (as ``krea2_semantic._Alignment.rows``)."""
     t_end = _template_end_of(ids)
-    if t_end < 0 or span[0] >= span[1]:
-        return ()
-    norm_prefix = _escape_roundtrip(prefix)
-    norm_before = _escape_roundtrip(user_text[: span[0]])
-    norm_span = _escape_roundtrip(user_text[span[0] : span[1]])
-    b0 = len(norm_prefix.encode("utf-8")) + len(norm_before.encode("utf-8"))
-    b1 = b0 + len(norm_span.encode("utf-8"))
-    pieces = _token_bytes_native(tokenizer, hf_tok, ids)
-    rows: list[int] = []
-    pos = 0
-    for idx, (tid, piece) in enumerate(zip(ids, pieces)):
-        lo, hi = pos, pos + len(piece)
-        pos = hi
-        if hi <= b0 or lo >= b1 or idx < t_end or tid >= SPECIAL_ID_MIN:
-            continue
-        rows.append(idx - t_end)
-    return tuple(rows)
+    ends = list(itertools.accumulate(len(p) for p in _token_bytes_native(tokenizer, hf_tok, ids)))
+    head = len(_escape_roundtrip(prefix).encode("utf-8"))
+
+    def rows(span: tuple[int, int]) -> tuple[int, ...]:
+        if t_end < 0 or span[0] >= span[1]:
+            return ()
+        # The tokenizer reads composed Unicode.
+        low = head + len(unicodedata.normalize("NFC", _escape_roundtrip(user_text[: span[0]])).encode("utf-8"))
+        high = low + len(unicodedata.normalize("NFC", _escape_roundtrip(user_text[span[0]: span[1]])).encode("utf-8"))
+        first = bisect.bisect_right(ends, low)
+        last = bisect.bisect_left(ends, high)
+        return tuple(k - t_end for k in range(max(first, t_end), min(last + 1, len(ids))) if ids[k] < SPECIAL_ID_MIN)
+
+    return rows
 
 
 def _splice_tokens_direct(
@@ -1884,7 +2007,6 @@ def resolve_and_tokenize(
     parsed = parse_markers(
         text,
         protected=protected_spans,
-        max_marked_phrases=cfg.max_marked_phrases,
         on_malformed=cfg.on_malformed,
     )
 
@@ -1956,196 +2078,305 @@ def resolve_and_tokenize(
                     p_cache.put(pk_key, prefix_kv, cond_stage_model=te_model)
         return backend, prefix_kv
 
+    # Prompts above SINGLE_ROW_MARKERS compute groups of phrases. A group is computed and stored as a whole, and its
+    # rows follow from the prompt, so no answer depends on the seeds or the cache of earlier runs.
+    markers = parsed.markers
+    width = 1 if len(markers) <= SINGLE_ROW_MARKERS else ROW_WIDTH
+    checks = cfg.reject_duplicates or cfg.member_check
+    budget = max(cfg.max_retries if cfg.reject_duplicates else 0, cfg.member_check_retries if cfg.member_check else 0)
     generated_seconds = 0.0
+    passes = 0
+    out_of_memory = False
+    warnings = list(parsed.warnings)
 
-    def draw(phrase: str, idx: int, draw_seed: int, earlier: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        """One pool entry behind the exclusion list of the ``earlier`` entries."""
-        nonlocal generated_seconds
-        excluded: dict[str, str] = {}
-        for e in earlier:
-            if not e.get("unfinished"):
-                excluded.setdefault(_norm_words(str(e["answer"])), str(e["answer"]))
-        active_backend, active_kv = ensure_backend_and_prefix()
-        out = _format_without(list(excluded.values()), cfg.exclusion_template)
-        request = cfg.request_template.format(
-            picture=picture, phrase=_escape_roundtrip(phrase), out=(" " + out) if out else "") + suffix
-        full = _raw_encode_ids(hf_tok, start_str + " " + request)
-        if full[: len(head_ids)] != head_ids:
-            raise ValueError("stored instruction-prefix rows do not match this request")
+    def in_group(rows_call: str, arguments: tuple, one_by_one: Callable[[], list]) -> list:
+        """Run a group in one batch, or row by row when the backend has no batch or the device memory ends."""
+        nonlocal out_of_memory
+        call = getattr(backend, rows_call, None) if width > 1 and not out_of_memory else None
+        if call is not None:
+            try:
+                return call(*arguments)
+            except torch.OutOfMemoryError:
+                # Answers of single rows can differ from those of the group, so this run is not stored.
+                out_of_memory = True
+                warnings.append("not enough device memory to compute the names in groups; they were computed one by one, "
+                                "which takes longer and can change single names")
+        if out_of_memory and backend.device.type == "cuda":
+            torch.cuda.empty_cache()
+        return one_by_one()
 
-        seconds = 0.0
-        saw_duplicate = saw_unfinished = False
-        member_rejected = 0
-        member_scores: dict[str, float] = {}
-        member_scorer = getattr(active_backend, "member_score", None) if cfg.member_check else None
-        if cfg.member_check and not callable(member_scorer):
+    def ask(rows: list[tuple[list[int], str, int, int]], plain_answer: bool) -> list[dict[str, Any]]:
+        nonlocal generated_seconds, passes
+        _check_interrupt()
+        ask_cfg = replace(cfg, heat=0.0) if plain_answer else cfg
+        single = lambda: [backend.generate(prefix_kv, *row, ask_cfg) for row in rows]
+        got = in_group("generate_rows", (prefix_kv, rows, ask_cfg), single)
+        generated_seconds += sum(float(g.get("seconds", 0.0)) for g in got)
+        counts = [int(g.get("passes", 0)) for g in got]
+        passes += max(counts) if width > 1 and not out_of_memory else sum(counts)
+        return got
+
+    def scored(pairs: list[tuple[str, str]]) -> list[tuple[float, float]]:
+        nonlocal generated_seconds, passes
+        if not callable(getattr(backend, "member_score", None)):
             raise ValueError("active CLIP backend does not support member_check")
-        best_dup: dict[str, Any] | None = None  # last usable duplicate
-        best_member: tuple[float, dict[str, Any], int] | None = None  # (score, entry, attempt_idx)
-        extra_retries = max(
-            cfg.max_retries if cfg.reject_duplicates else 0,
-            cfg.member_check_retries if cfg.member_check else 0,
-        )
-        max_attempts = 1 + extra_retries
-        last_score: float | None = None
-        member_ok = True
-        for attempt in range(max_attempts):
-            _check_interrupt()
-            got = active_backend.generate(
-                active_kv, full[len(head_ids):], phrase, idx, retry_draw_seed(draw_seed, attempt), cfg)
-            seconds += float(got.get("seconds", 0.0))
-            answer = str(got.get("text", UNFINISHED))
-            ids = [int(t) for t in got.get("ids", ())]
-            raw = str(got.get("raw_text", _raw_decode(hf_tok, ids) if ids else ""))
-            finished = answer != UNFINISHED and bool(ids)
-            # Control tokens such as <think> decode to text that the encoder would not read back.
-            safe = finished and all(t < SPECIAL_ID_MIN for t in ids) and _usable_text(raw)
-            usable = safe and bool(_norm_words(answer))
-            duplicate = usable and _norm_words(answer) in excluded
-            this = {"answer": answer, "raw_answer": raw, "ids": ids if usable else [], "unfinished": not usable,
-                    "reason": "" if usable else "unfinished" if not finished else
-                              "unsafe" if not safe else "empty"}
-            if usable and duplicate:
-                best_dup = this
-            member_ok = True
-            last_score = None
-            if cfg.member_check and usable and (not cfg.reject_duplicates or not duplicate):
-                if answer in member_scores:
-                    last_score = member_scores[answer]
+        got = in_group("member_score_rows", (pairs,), lambda: [backend.member_score(*pair) for pair in pairs])
+        generated_seconds += sum(float(sec) for _, sec in got)
+        passes += 1 if width > 1 and not out_of_memory else len(pairs)
+        return got
+
+    def judged(got: Mapping[str, Any]) -> dict[str, Any]:
+        """The answer, and the reason when it cannot enter the prompt."""
+        answer = str(got.get("text", UNFINISHED))
+        ids = [int(t) for t in got.get("ids", ())]
+        raw = str(got.get("raw_text", _raw_decode(hf_tok, ids) if ids else ""))
+        # Control tokens such as <think> decode to text that the encoder would not read back.
+        if answer == UNFINISHED or not ids:
+            reason = "unfinished"
+        elif any(t >= SPECIAL_ID_MIN for t in ids) or not _usable_text(raw):
+            reason = "unsafe"
+        else:
+            reason = "" if _norm_words(answer) else "empty"
+        return {"answer": answer, "raw_answer": raw, "ids": [] if reason else ids, "unfinished": bool(reason), "reason": reason}
+
+    def draw(requests: Sequence[tuple[str, int, int, Sequence[Mapping[str, Any]]]]) -> list[dict[str, Any]]:
+        """One entry for each ``(phrase, slot, draw_seed, earlier entries)``, computed as one group.
+
+        An unusable answer is always replaced: first by new draws with their own noise, then by the most likely
+        answer. The optional checks have a budget of their own, so neither uses up the attempts of the other.
+        """
+        ensure_backend_and_prefix()
+        rows = []
+        for phrase, slot, draw_seed, earlier in requests:
+            asked: dict[str, str] = {}
+            for e in earlier:
+                if e["listed"]:
+                    asked.setdefault(_norm_words(str(e["answer"])), str(e["answer"]))
+            out = _format_without(list(asked.values()), cfg.exclusion_template)
+            full = _raw_encode_ids(hf_tok, start_str + " " + cfg.request_template.format(
+                picture=picture, phrase=_escape_roundtrip(phrase), out=(" " + out) if out else "") + suffix)
+            if full[: len(head_ids)] != head_ids:
+                raise ValueError("stored instruction-prefix rows do not match this request")
+            rows.append({"phrase": phrase, "slot": slot, "seed": draw_seed, "tail": full[len(head_ids):],
+                         "known": {_norm_words(str(e["answer"])) for e in earlier if not e["unfinished"]},
+                         "log": [], "seconds": 0.0, "failed_checks": 0, "unusable": 0, "plain": False, "scores": {},
+                         "best_duplicate": None, "best_member": None, "saw_duplicate": False, "member_rejected": 0})
+
+        pending = rows
+        while pending:
+            for plain_answer in (False, True):
+                group = [r for r in pending if r["plain"] == plain_answer]
+                if not group:
+                    continue
+                got = ask([(r["tail"], r["phrase"], r["slot"], retry_draw_seed(r["seed"], len(r["log"]))) for r in group],
+                          plain_answer)
+                for r, g in zip(group, got):
+                    r["seconds"] += float(g.get("seconds", 0.0))
+                    r["this"], r["score"] = judged(g), None
+                    r["duplicate"] = not r["this"]["unfinished"] and _norm_words(r["this"]["answer"]) in r["known"]
+            if cfg.member_check:
+                to_score = [r for r in pending if not r["this"]["unfinished"] and not (cfg.reject_duplicates and r["duplicate"])]
+                fresh_scores = [r for r in to_score if r["this"]["answer"] not in r["scores"]]
+                if fresh_scores:
+                    for r, (score, sec) in zip(fresh_scores, scored([(r["phrase"], r["this"]["answer"]) for r in fresh_scores])):
+                        r["scores"][r["this"]["answer"]] = float(score)
+                        r["seconds"] += float(sec)
+                for r in to_score:
+                    r["score"] = r["scores"][r["this"]["answer"]]
+            again = []
+            for r in pending:
+                this, unusable = r["this"], r["this"]["unfinished"]
+                duplicate = cfg.reject_duplicates and r["duplicate"]
+                misfit = r["score"] is not None and r["score"] < 0.0
+                if duplicate:
+                    r["best_duplicate"] = this
+                if r["score"] is not None and (r["best_member"] is None or r["score"] > r["best_member"][0]):
+                    r["best_member"] = (r["score"], this)
+                r["member_rejected"] += misfit
+                r["log"].append({"method": "most_likely" if r["plain"] else "draw",
+                                 "result": this["reason"] or ("duplicate" if duplicate else "misfit" if misfit else "used"),
+                                 "answer": this["raw_answer"]})
+                r["settled"] = not (unusable or duplicate or misfit)
+                if r["settled"] or r["plain"]:
+                    continue
+                if unusable:
+                    r["unusable"] += 1
+                    if r["unusable"] > cfg.recovery_draws:
+                        if r["best_duplicate"] or r["best_member"]:
+                            continue
+                        r["plain"] = True
                 else:
-                    last_score, m_sec = member_scorer(phrase, answer)
-                    seconds += float(m_sec)
-                    member_scores[answer] = float(last_score)
-                if best_member is None or float(last_score) > best_member[0]:
-                    best_member = (float(last_score), this, attempt)
-                member_ok = float(last_score) >= 0.0
-                if not member_ok:
-                    member_rejected += 1
-            if not cfg.reject_duplicates and not cfg.member_check:
-                break
-            dup_ok = not cfg.reject_duplicates or not duplicate
-            if usable and dup_ok and member_ok:
-                break
-            # A failure on the last attempt cannot trigger another draw.
-            if attempt + 1 < max_attempts:
-                saw_duplicate |= cfg.reject_duplicates and duplicate
-                saw_unfinished |= not usable
-        dup_ok_final = not cfg.reject_duplicates or not duplicate
-        settled = usable and dup_ok_final and member_ok
-        kept_duplicate = False
-        kept_member_low = False
-        chosen_score: float | None = last_score
-        if cfg.member_check and not settled and best_member is not None:
-            chosen_score, this, _chosen_att = best_member
-            kept_member_low = True
-        elif cfg.reject_duplicates and not settled and best_dup is not None:
-            this = best_dup
-            kept_duplicate = True
-            chosen_score = None
+                    r["failed_checks"] += 1
+                    if r["failed_checks"] > budget:
+                        continue
+                    r["saw_duplicate"] |= duplicate
+                again.append(r)
+            pending = again
+        return [entry(r) for r in rows]
+
+    def entry(r: dict[str, Any]) -> dict[str, Any]:
+        """The stored record of a finished row of :func:`draw`."""
+        this, score = r["this"], r["score"]
+        kept_member = kept_duplicate = False
+        if not r["settled"] and cfg.member_check and r["best_member"] is not None:
+            (score, this), kept_member = r["best_member"], True
+        elif not r["settled"] and r["best_duplicate"] is not None:
+            this, score, kept_duplicate = r["best_duplicate"], None, True
+        failures = [x for x in r["log"] if x["result"] in ("unfinished", "unsafe", "empty")]
+        for x in r["log"]:
+            if x["answer"] == this["raw_answer"] and x["result"] in ("duplicate", "misfit") and (kept_member or kept_duplicate):
+                x["kept"] = True
+        recovered = bool(failures) and not this["unfinished"]
         if this["unfinished"]:
             status = "fallback_unfinished"
-        elif kept_member_low and cfg.reject_duplicates:
+        elif kept_member and cfg.reject_duplicates:
             status = "exhausted_kept_best_member"
         elif not cfg.reject_duplicates:
             status = "not_checked"
         elif kept_duplicate:
             status = "exhausted_kept_duplicate"
         else:
-            status = "replaced_duplicate" if saw_duplicate else "recovered_from_unfinished" if saw_unfinished else "unique"
-        generated_seconds += seconds
-        retried = attempt > 0
+            status = "replaced_duplicate" if r["saw_duplicate"] else "recovered_from_unfinished" if recovered else "unique"
+        retried = len(r["log"]) > 1
         return {
-            "position": idx,
+            "position": r["slot"],
             **this,
+            # Later requests of a small prompt do not name a recovered answer, so they stay as they were without it.
+            "listed": not this["unfinished"] and (not recovered or checks or width > 1),
             "duplicate_rejected": status == "replaced_duplicate",
             "duplicate_status": status,
-            "duplicate_rejection_attempted": retried and saw_duplicate,
+            "duplicate_rejection_attempted": r["saw_duplicate"],
             "duplicate_rejection_succeeded": status == "replaced_duplicate",
-            "unfinished_retry_attempted": retried and saw_unfinished,
-            "retries_exhausted": (cfg.reject_duplicates or cfg.member_check) and not settled,
-            "member_check_score": None if chosen_score is None else round(float(chosen_score), 3),
-            "member_rejected": member_rejected,
-            "member_check_exhausted": kept_member_low,
-            "attempts": attempt + 1,
-            "seconds": seconds,
+            "unfinished_retry_attempted": retried and bool(failures),
+            "retries_exhausted": checks and not r["settled"],
+            "member_check_score": None if score is None else round(float(score), 3),
+            "member_rejected": r["member_rejected"],
+            "member_check_exhausted": kept_member,
+            "initial_failure": r["log"][0]["result"] if failures and failures[0] is r["log"][0] else "",
+            "recovery_method": ("most_likely" if r["plain"] else "new_draw") if recovered else "",
+            "recovery_attempts": min(len(failures), len(r["log"]) - 1),
+            "attempts": len(r["log"]),
+            "attempt_log": r["log"],
+            "seconds": r["seconds"],
         }
 
-    def cached(phrase: str, block_id: int, draw_seed: int, size: int, make: Callable[[list], dict[str, Any]],
+    this_run: dict[str, list[dict[str, Any]]] = {}  # answers of this run, also when nothing can be stored
+    computed: set[tuple[str, int]] = set()
+
+    def stored(names: Sequence[str], block_id: int, draw_seed: int, layers: int,
+               make: Callable[[int, list[dict[str, Any]]], list[dict[str, Any]]],
                single: Mapping[str, Any] | None = None) -> tuple[list[dict[str, Any]], bool]:
-        """The first ``size`` answers of one deterministic list, extended by ``make(entries)`` where needed."""
+        """``layers`` answers for each of ``names``, layer after layer, extended by ``make(layer, entries)``."""
         key = pool_cache_key(cfg=cfg, block_id=block_id, draw_seed=draw_seed, prompt_text=parsed.clean_text,
-                             phrase=phrase, identity=identity, single=single)
-        entries = (c_cache.get(key, allow_disk=identity.persistent_cacheable) if can_cache else None) or []
-        if len(entries) >= size:
-            return entries, True
-        while len(entries) < size:
-            entries.append(make(entries))
-            # Answers are a function of the key, unfinished ones included, so every completed one is kept.
+                             phrase=names[0] if width == 1 else json.dumps(list(names)), identity=identity,
+                             single=single)
+        entries = this_run.get(key)
+        if entries is None:
+            entries = (c_cache.get(key, allow_disk=identity.persistent_cacheable) if can_cache else None) or []
+            this_run[key] = entries
+        while len(entries) < layers * len(names):
+            layer = len(entries) // len(names)
+            entries.extend(make(layer, entries))
+            computed.add((key, layer))
+            # Answers are a function of the key, unusable ones included, so every completed layer is kept.
             c_cache.put(
                 key,
                 entries,
-                cacheable=can_cache,
+                cacheable=can_cache and not out_of_memory,
                 persist=identity.persistent_cacheable and not any(e["unfinished"] for e in entries),
                 scope=identity.model_scope if not identity.persistent_cacheable else None,
                 owner=te_model if not identity.persistent_cacheable else None,
             )
-        return entries, False
+        return entries, (key, layers - 1) not in computed
+
+    phrases = list(dict.fromkeys(m.phrase for m in markers))
+    groups = [phrases[i: i + width] for i in range(0, len(phrases), width)]
+    place = {phrase: (group, row) for group in groups for row, phrase in enumerate(group)}
 
     def pool(phrase: str, block_id: int, size: int) -> tuple[list[dict[str, Any]], bool]:
+        """The first ``size`` entries of the pool of ``phrase``."""
+        if not size:
+            return [], True
+        group, row = place[phrase]
         seed = block_draw_seed(cfg.draw_seed, block_id)
-        return cached(phrase, block_id, seed, size, lambda entries: draw(phrase, len(entries), seed, entries))
+        entries, hit = stored(group, block_id, seed, size, lambda layer, have: draw(
+            [(p, layer, seed, have[k:: len(group)]) for k, p in enumerate(group)]))
+        return entries[row: size * len(group): len(group)], hit
 
     block_id, _ = block_address(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size)
     beyond_first_block = cfg.pool_mode == "anchored" and int(cfg.semantic_seed) not in range(cfg.pool_size)
-    warnings = list(parsed.warnings)
-    used: dict[str, list[tuple[int, dict[str, Any]]]] = {}  # picks of a phrase that is marked more than once
-    chosen: list[tuple[str, tuple[int, ...]] | None] = []
-    picks: list[tuple[MarkerSpan, int, dict[str, Any], bool]] = []
-    for m in parsed.markers:
-        # Each marker is asked about the prompt as written, so its pool does not depend on the other choices.
-        slot = marker_slot(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size, m.index)
-        taken = used.setdefault(_norm_words(m.phrase), [])
-        names = [str(e["answer"]) for _, e in taken if not e["unfinished"]]
-        known = {_norm_words(n) for n in names}
-        # A phrase that is marked again shares the pool and takes the next entry with another name.
+    # Markers with the same phrase take different names. ``turn`` counts the markers of one phrase before this one.
+    same: dict[str, list[MarkerSpan]] = {}
+    for m in markers:
+        same.setdefault(_norm_words(m.phrase), []).append(m)
+    turn = {m.index: k for group in same.values() for k, m in enumerate(group)}
+    used: dict[str, list[tuple[int, dict[str, Any]]]] = {key: [] for key in same}
+    picked: dict[int, tuple[int, dict[str, Any], bool]] = {}
+
+    def open_slots(m: MarkerSpan) -> list[int]:
+        """Slots for ``m`` in order of preference, without those of earlier markers of the phrase."""
+        key = _norm_words(m.phrase)
+        slot = marker_slot(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size, m.index, len(markers))
         order = [(slot + k) % cfg.pool_size for k in range(cfg.pool_size)]
-        order = [k for k in order if k not in {s for s, _ in taken}] or order
-        slot = order[0]
-        if beyond_first_block:
-            seed = single_draw_seed(cfg.draw_seed, cfg.semantic_seed)
-            # Build the anchor pool lazily inside make so a single-entry cache hit never regenerates an evicted pool.
-            def make_anchored(_, _phrase=m.phrase, _slot=slot, _seed=seed, _taken=tuple(taken)):
-                anchor = (pool(_phrase, 0, _slot)[0][:_slot] if _slot else []) + [e for _, e in _taken]
-                return draw(_phrase, _slot, _seed, anchor)
-            entries, hit = cached(m.phrase, 0, seed, 1, make_anchored,
-                                  single={"slot": slot, "used": names})
-            pick = entries[0]
-            if (names and not pick["unfinished"] and _norm_words(str(pick["answer"])) in known
-                    and pick["duplicate_status"] != "exhausted_kept_duplicate"):
-                warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot} repeated earlier marker name "
-                                f"{pick['answer']!r} despite text exclusion")
-        else:
-            hit = True
+        if 2 * len(same[key]) > cfg.pool_size:
+            order += range(cfg.pool_size, 2 * len(same[key]))  # a phrase marked this often needs a longer pool
+        taken = {s for s, _ in used[key]}
+        return [k for k in order if k not in taken] or order
+
+    if beyond_first_block:
+        seed = single_draw_seed(cfg.draw_seed, cfg.semantic_seed)
+        for k in range(max(map(len, same.values()))):
+            members = [m for m in markers if turn[m.index] == k]
+            for part in (members[i: i + width] for i in range(0, len(members), width)):
+                slots = [open_slots(m)[0] for m in part]
+                before = [[e for _, e in used[_norm_words(m.phrase)]] for m in part]
+                names = [[str(e["answer"]) for e in b if not e["unfinished"]] for b in before]
+
+                # The pools are read inside ``make``, so a stored answer never computes an evicted pool again.
+                def make_anchored(_layer, _have, _part=part, _slots=slots, _before=before):
+                    return draw([(m.phrase, slot, seed, pool(m.phrase, 0, slot)[0] + b)
+                                 for m, slot, b in zip(_part, _slots, _before)])
+
+                entries, hit = stored([m.phrase for m in part], 0, seed, 1, make_anchored,
+                                      single={"slots": slots, "used": names})
+                for m, slot, pick, known in zip(part, slots, entries, names):
+                    if (known and not pick["unfinished"] and pick["duplicate_status"] != "exhausted_kept_duplicate"
+                            and _norm_words(str(pick["answer"])) in {_norm_words(n) for n in known}):
+                        warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot} repeated earlier marker name "
+                                        f"{pick['answer']!r} despite text exclusion")
+                    used[_norm_words(m.phrase)].append((slot, pick))
+                    picked[m.index] = (slot, pick, hit)
+    else:
+        for m in markers:
+            taken = used[_norm_words(m.phrase)]
+            known = {_norm_words(str(e["answer"])) for _, e in taken if not e["unfinished"]}
+            order, hit = open_slots(m), True
             for slot in order:
                 entries, found = pool(m.phrase, block_id, slot + 1)
                 pick, hit = entries[slot], hit and found
-                if not names or not (pick["unfinished"] or _norm_words(str(pick["answer"])) in known):
+                if not known or not (pick["unfinished"] or _norm_words(str(pick["answer"])) in known):
                     break
             else:
-                if names and not pick["unfinished"] and _norm_words(str(pick["answer"])) in known:
+                if not pick["unfinished"]:
                     warnings.append(f"marker {m.index} ({m.phrase!r}) could not find a distinct name across "
                                     f"{len(order)} pool entries; repeated {pick['answer']!r}")
-        taken.append((slot, pick))
+            taken.append((slot, pick))
+            picked[m.index] = (slot, pick, hit)
+
+    chosen: list[tuple[str, tuple[int, ...]] | None] = []
+    picks: list[tuple[MarkerSpan, int, dict[str, Any], bool]] = []
+    for m in markers:
+        slot, pick, hit = picked[m.index]
         if pick["unfinished"]:
             chosen.append(None)
-            warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot}: the encoder gave no usable name "
-                            f"({pick.get('reason') or 'unfinished'}); the phrase stays unexpanded")
+            warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot}: the encoder gave no usable name in "
+                            f"{pick['attempts']} attempts ({pick['reason']}); the phrase stays unexpanded")
         else:
             chosen.append((str(pick["raw_answer"]), tuple(int(t) for t in pick["ids"])))
             if pick["duplicate_status"] == "exhausted_kept_duplicate":
                 warnings.append(f"marker {m.index} ({m.phrase!r}) slot {slot} exhausted {pick['attempts'] - 1} "
                                 f"retry/retries; kept duplicate {pick['answer']!r}")
-            elif pick.get("member_check_exhausted"):
+            elif pick["member_check_exhausted"]:
                 warnings.append(
                     f"marker {m.index} ({m.phrase!r}) slot {slot} exhausted {pick['attempts'] - 1} "
                     f"member-check retry/retries; kept highest-scoring usable answer {pick['answer']!r} "
@@ -2160,6 +2391,7 @@ def resolve_and_tokenize(
     final_tokens = {TOKENIZER_KEY: [[(int(tid), 1.0) for tid in spliced_ids]]} if any_spliced else plain_tokens
     final_ids = [int(t[0]) for t in final_tokens[TOKENIZER_KEY][0]]
 
+    rows_of = _row_finder(hf_tok, final_ids, prefix, expanded_text, tokenizer=clip.tokenizer)
     report_entries = []
     for (m, slot, pick, hit), p_sp, c_sp in zip(picks, phrase_spans, cand_spans):
         fb = bool(pick["unfinished"])
@@ -2179,8 +2411,8 @@ def resolve_and_tokenize(
                 seconds=pick["seconds"],
                 phrase_span=p_sp,
                 candidate_span=c_sp,
-                phrase_rows=() if fb else _rows_for_user_span(hf_tok, final_ids, prefix, expanded_text, p_sp, tokenizer=clip.tokenizer),
-                candidate_rows=() if fb else _rows_for_user_span(hf_tok, final_ids, prefix, expanded_text, c_sp, tokenizer=clip.tokenizer),
+                phrase_rows=() if fb else rows_of(p_sp),
+                candidate_rows=() if fb else rows_of(c_sp),
                 duplicate_status=pick["duplicate_status"],
                 duplicate_rejection_attempted=pick["duplicate_rejection_attempted"],
                 duplicate_rejection_succeeded=pick["duplicate_rejection_succeeded"],
@@ -2189,6 +2421,10 @@ def resolve_and_tokenize(
                 member_check_score=pick.get("member_check_score"),
                 member_rejected=int(pick.get("member_rejected", 0)),
                 member_check_exhausted=bool(pick.get("member_check_exhausted", False)),
+                initial_failure=pick["initial_failure"],
+                recovery_method=pick["recovery_method"],
+                recovery_attempts=pick["recovery_attempts"],
+                attempt_log=tuple(pick["attempt_log"]),
             )
         )
 
@@ -2208,6 +2444,8 @@ def resolve_and_tokenize(
         semantic_seed=cfg.semantic_seed,
         reject_duplicates=cfg.reject_duplicates,
         member_check=cfg.member_check,
+        encoder_passes=passes,
+        prompt_tokens=(len(plain_tokens[TOKENIZER_KEY][0]), len(final_ids)),
     )
     for line in report.summary():
         logger.info("Krea 2 semantic expand (%s, seed %d): %s", cfg.pool_mode, cfg.semantic_seed, line)
