@@ -517,7 +517,7 @@ def clean_answer(kind, raw, left, right):
     lead = re.split(r"[.?!\n\]]", left)[-1].strip()
     if lead and value.casefold().startswith(lead.casefold() + " "):
         value = value[len(lead):].strip()
-    value = value.strip('"“”').strip()
+    value = value.strip("*").strip('"“”').strip()  # "*": Markdown emphasis
     if (not value or raw == exp.UNFINISHED or re.search(r'[\r\n<>\[\]{}|\ufffd]', value)
             or not any(c.isalpha() for c in value) or value.endswith((':', ','))):
         return None

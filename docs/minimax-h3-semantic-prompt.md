@@ -80,8 +80,10 @@ sliding attention window of a model also uses it. This engine reads the whole re
 with many markers take longer. The log and the report name the engine.
 
 Answers depend on the model. Another model gives other names for the same seed, and a larger model does not
-always give more specific names. Caches are separate for each loaded model, so switching models never returns the
-answers of another model.
+always give better names. Some models answer with the marked phrase itself. The node then asks for a more specific
+name with its own request, up to three times. The report shows such an answer as `echo` in the `attempt_log`.
+
+Caches are separate for each loaded model, so switching models never returns the answers of another model.
 
 ## Marker behavior
 
@@ -188,10 +190,11 @@ Run the following in a fresh ComfyUI Python process with a single visible CUDA d
 Supply the local ComfyUI directory and both checkpoint paths.
 
 ```sh
-python tools/benchmark_h3_semantic_prompt.py --comfy-root "$COMFY_ROOT" --resolver "$KREA_CLIP" --h3 "$H3_CLIP"
+python tools/benchmark_h3_semantic_prompt.py --comfy-root "$COMFY_ROOT" --resolver "$RESOLVER_CLIP" --h3 "$H3_CLIP"
 ```
 
-The default prompt contains 30 markers. Use `--prompt path.txt` for another marked prompt.
+Add `--projection "$PROJECTION"` for a resolver file without `lm_head.weight`, and `--resolver-type` for
+another CLIP type. The default prompt contains 30 markers. Use `--prompt path.txt` for another marked prompt.
 The tool reports model loading, first resolution, repeated and changed seeds, H3 tokenization and
 scheduled text conditioning. Each stage synchronizes CUDA before and after timing. Memory figures
 are PyTorch allocated bytes on the current GPU. They exclude driver allocations. The first use of

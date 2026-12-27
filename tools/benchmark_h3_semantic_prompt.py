@@ -1,4 +1,4 @@
-"""Measure the standalone Krea resolver and native H3 text conditioning on one CUDA device."""
+"""Measure the standalone language model resolver and native H3 text conditioning on one CUDA device."""
 
 import argparse
 import importlib
@@ -30,6 +30,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comfy-root", type=Path, required=True)
     parser.add_argument("--resolver", type=Path, required=True)
+    parser.add_argument("--resolver-type", default="krea2", help="type of the CLIP loader, as in ComfyUI")
+    parser.add_argument("--projection", type=Path, help="file with lm_head.weight for a resolver file without it")
     parser.add_argument("--h3", type=Path, required=True)
     parser.add_argument("--prompt", type=Path, help="UTF-8 text with [[markers]]")
     parser.add_argument("--seed", type=int, default=75123901)
@@ -53,8 +55,14 @@ def main():
     text = args.prompt.read_text(encoding="utf-8") if args.prompt else ", ".join(f"[[{p}]]" for p in phrases) + "."
     if not prompt.prepare(text)[1].markers:
         parser.error("The prompt must contain a well-formed marker")
-    resolver = measure("load_resolver", lambda: comfy.sd.load_clip(
-        [str(args.resolver)], clip_type=comfy.sd.CLIPType.KREA2))
+    clip_type = getattr(comfy.sd.CLIPType, args.resolver_type.upper(), None)
+    if clip_type is None:
+        parser.error(f"Unknown CLIP type: {args.resolver_type}")
+    if args.projection:
+        loader = importlib.import_module("slrd_benchmark.semantic_lm").load_with_projection
+        resolver = measure("load_resolver", lambda: loader(str(args.resolver), str(args.projection), clip_type=clip_type))
+    else:
+        resolver = measure("load_resolver", lambda: comfy.sd.load_clip([str(args.resolver)], clip_type=clip_type))
     h3 = measure("load_h3", lambda: comfy.sd.load_clip(
         [str(args.h3)], clip_type=comfy.sd.CLIPType.MINIMAX))
     if h3.tokenizer.clip != "qwen3vl_32b":

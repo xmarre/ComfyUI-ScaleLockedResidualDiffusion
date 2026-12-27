@@ -300,6 +300,11 @@ def test_an_answer_that_repeats_the_phrase_gets_a_more_specific_request(working,
     assert entry["attempt_log"][0]["result"] == "echo" and entry["answer"] == expected and not entry["falls_back"]
 
 
+def test_markdown_emphasis_around_an_insert_is_removed():
+    assert video.clean_answer("yoga", "**Mountain Pose**", "She does ", ".") == "Mountain Pose"
+    assert video.clean_answer("dialogue", '**"Keep breathing."**', "She says: ", "") == '"Keep breathing."'
+
+
 # -- model changes ---------------------------------------------------------------
 
 def _pick(seed):
