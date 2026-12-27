@@ -153,3 +153,139 @@ def test_executor_lazy_seed_and_preview(monkeypatch):
         if index < 2:
             assert not calls
     assert calls == ["load", 2, 3]
+
+
+@pytest.mark.parametrize("cache_name", ["CLASSIC", "LRU"])
+def test_executor_af_cache_and_multiprompt_matrix(monkeypatch, cache_name):
+    import asyncio
+    import hashlib
+    import integration_krea2_wildcard_execution as driver
+    import test_krea2_semantic_expand as t
+    import execution
+    import nodes
+    from comfy_extras.nodes_preview_any import PreviewAny
+
+    exp = t.exp
+    exp.clear_caches()
+    calls = []
+    consumed = []
+
+    class Loader:
+        RETURN_TYPES = ("CLIP",)
+        FUNCTION = "load"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {}}
+
+        def load(self):
+            return (t._FakeClip(),)
+
+    class Source:
+        RETURN_TYPES = ("STRING",)
+        FUNCTION = "run"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"value": ("STRING", {"multiline": True})}}
+
+        def run(self, value):
+            return (value,)
+
+    class ListSource:
+        RETURN_TYPES = ("STRING",)
+        OUTPUT_IS_LIST = (True,)
+        FUNCTION = "run"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"items_json": ("STRING", {"multiline": True})}}
+
+        def run(self, items_json):
+            return (json.loads(items_json),)
+
+    class Sink:
+        RETURN_TYPES = ()
+        OUTPUT_NODE = True
+        FUNCTION = "run"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"text": ("STRING", {"forceInput": True})}}
+
+        @classmethod
+        def IS_CHANGED(cls, **kwargs):
+            return float("nan")
+
+        def run(self, text):
+            consumed.append(text)
+            return {}
+
+    class Backend:
+        def __init__(self, clip, tok):
+            self.tok = tok
+
+        def build_prefix(self, ids):
+            return ("p",)
+
+        def generate_rows(self, kv, rows, cfg):
+            out = []
+            for tail_ids, phrase, slot, ds in rows:
+                digest = hashlib.sha256(exp._raw_decode(self.tok, tail_ids).encode("utf-8")).hexdigest()[:8]
+                calls.append((phrase, slot, ds, digest))
+                out.append({"text": f"ACT s{slot} d{ds % 97} {digest}"})
+            return out
+
+        def generate(self, kv, tail_ids, phrase, slot, ds, cfg):
+            digest = hashlib.sha256(exp._raw_decode(self.tok, tail_ids).encode("utf-8")).hexdigest()[:8]
+            text = f"CAT s{slot} d{ds % 97} {digest}"
+            calls.append((phrase, slot, ds, digest))
+            return {"text": text, "raw_text": text, "ids": exp._raw_encode_ids(self.tok, text), "seconds": 0.0, "passes": 1}
+
+    monkeypatch.setattr(exp, "_probe_model_dtypes", lambda _: ("bf16", "fp8"))
+    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", Backend)
+    for name, cls in dict(MatrixLoader=Loader, MatrixSource=Source, MatrixList=ListSource, MatrixSink=Sink,
+                          PreviewAny=PreviewAny, Krea2SemanticPrompt=t.nodes.Krea2SemanticPrompt).items():
+        monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, name, cls)
+    executor = execution.PromptExecutor(driver.Server(), cache_type=getattr(execution.CacheType, cache_name),
+                                        cache_args={"lru": 32, "ram": 16, "ram_inactive": 16})
+    prompt_a = "ALPHA_ANCHOR [[yoga action]] near [[tropical plants]]."
+    prompt_b = "BRAVO_ANCHOR [[yoga action]] beside [[flowering shrubs]]."
+
+    def run(tag, source_node, seed):
+        consumed.clear()
+        before = len(calls)
+        graph = {
+            "1": dict(class_type="MatrixLoader", inputs={}),
+            "2": source_node,
+            "3": dict(class_type="Krea2SemanticPrompt", inputs=dict(
+                resolver_clip=["1", 0], text=["2", 0], semantic_expand=True, semantic_seed=seed,
+                expand_pool_mode="direct", expand_reject_duplicates=False, expand_member_check=False)),
+            "4": dict(class_type="PreviewAny", inputs=dict(source=["3", 0])),
+            "5": dict(class_type="PreviewAny", inputs=dict(source=["3", 1])),
+            "6": dict(class_type="MatrixSink", inputs=dict(text=["3", 0])),
+        }
+        valid = asyncio.run(execution.validate_prompt(tag, graph, None))
+        assert valid[0], valid
+        result = executor.execute(graph, tag, {"client_id": "test"}, valid[2])
+        active = result if result is not None else executor
+        assert active.success
+        out = active.history_result["outputs"]
+        assert out["4"]["text"] == consumed
+        return out["4"]["text"], [json.loads(x) for x in out["5"]["text"]], len(calls) - before
+
+    a0, ra0, ca0 = run("A", dict(class_type="MatrixSource", inputs=dict(value=prompt_a)), 0)
+    b0, rb0, cb0 = run("B", dict(class_type="MatrixSource", inputs=dict(value=prompt_b)), 0)
+    b1, rb1, cb1 = run("C", dict(class_type="MatrixSource", inputs=dict(value=prompt_b)), 1)
+    a0_r, ra0_r, ca0_r = run("D", dict(class_type="MatrixSource", inputs=dict(value=prompt_a)), 0)
+    e, re_list, ce = run("E", dict(class_type="MatrixList", inputs=dict(items_json=json.dumps([prompt_a, prompt_b]))), 0)
+    f, rf_list, cf = run("F", dict(class_type="MatrixList", inputs=dict(items_json=json.dumps([prompt_b, prompt_a]))), 0)
+
+    assert ca0 == 2 and cb0 == 2 and cb1 == 2 and ca0_r == 0 and ce == 0 and cf == 0
+    assert "ALPHA_ANCHOR" in a0[0] and "BRAVO_ANCHOR" not in a0[0]
+    assert "BRAVO_ANCHOR" in b0[0] and "ALPHA_ANCHOR" not in b0[0]
+    assert b1[0] != b0[0] and rb1[0]["semantic_seed"] == 1
+    assert a0_r == a0 and ra0_r[0]["input_sha256"] == ra0[0]["input_sha256"]
+    assert e == [a0[0], b0[0]] and f == [b0[0], a0[0]]
+    assert [r["status"] for r in re_list] == ["expanded", "expanded"]
+    assert [r["status"] for r in rf_list] == ["expanded", "expanded"]

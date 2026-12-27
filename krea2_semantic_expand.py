@@ -1031,6 +1031,7 @@ class PoolCache:
 
 _DEFAULT_PREFIX_CACHE = PrefixKVCache(max_entries=8)
 _DEFAULT_POOL_CACHE = PoolCache(max_entries=2048)
+_CLEAR_HOOKS: list[Callable[[], None]] = []
 
 
 def clear_caches() -> None:
@@ -1043,6 +1044,8 @@ def clear_caches() -> None:
     with _PATCH_DIGEST_LOCK:
         _PATCH_DIGEST_CACHE.clear()
         _PATCH_DIGEST_FINALIZERS.clear()
+    for hook in list(_CLEAR_HOOKS):
+        hook()
 
 
 # ---------------------------------------------------------------------------

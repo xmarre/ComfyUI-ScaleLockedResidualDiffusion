@@ -1,12 +1,85 @@
 """String transport for video prompts. Only the consumer creates conditioning."""
+from collections import OrderedDict
 from dataclasses import replace
 import hashlib
 import json
 import logging
 import re
+import threading
 import unicodedata
+import weakref
 
 from . import krea2_semantic_expand as exp
+
+
+SCRIPT_CACHE_VERSION = "script-v3"
+_SCRIPT_ANSWER_TOKENS = 31
+_SCRIPT_CONTINUE_TOKENS = 0
+_SCRIPT_HEAT = 0.72
+_SCRIPT_GATE = 0.04
+
+
+class ScriptCache:
+    """In-memory bounded LRU cache for contextual video script generations."""
+
+    def __init__(self, max_entries: int = 512):
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
+        self.max_entries = max_entries
+        self._lock = threading.RLock()
+        self._items: OrderedDict[str, list[dict]] = OrderedDict()
+        self._scopes: dict[str, str] = {}
+        self._finalizers: dict[str, weakref.finalize] = {}
+
+    def _evict_scope(self, scope: str) -> None:
+        with self._lock:
+            for key in [k for k, sc in self._scopes.items() if sc == scope]:
+                self._items.pop(key, None)
+                self._scopes.pop(key, None)
+            self._finalizers.pop(scope, None)
+
+    def get(self, key: str):
+        with self._lock:
+            if key not in self._items:
+                return None
+            self._items.move_to_end(key)
+            return [dict(item) for item in self._items[key]]
+
+    def put(self, key: str, entries, *, cacheable: bool = True, scope: str | None = None, owner=None) -> None:
+        if not cacheable:
+            return
+        copied = [dict(item) for item in entries]
+        with self._lock:
+            if key in self._items:
+                self._items.move_to_end(key)
+                self._items[key] = copied
+            else:
+                while len(self._items) >= self.max_entries:
+                    evicted, _ = self._items.popitem(last=False)
+                    self._scopes.pop(evicted, None)
+                self._items[key] = copied
+            if scope is not None:
+                self._scopes[key] = scope
+                if owner is not None and scope not in self._finalizers:
+                    try:
+                        self._finalizers[scope] = weakref.finalize(owner, self._evict_scope, scope)
+                    except TypeError:
+                        pass
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._scopes.clear()
+            self._finalizers.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+
+_DEFAULT_SCRIPT_CACHE = ScriptCache(max_entries=512)
+exp._CLEAR_HOOKS.append(_DEFAULT_SCRIPT_CACHE.clear)
+_LAST_SCRIPT_META = threading.local()
 
 
 # Reserve single brackets for timeline headers and production tags. Accept
@@ -16,12 +89,124 @@ _SHORT = re.compile(
     r"(?: (?:of|for|to|in) [^\[\]\n]+)?)\](?!\])", re.I)
 
 
-def prepare(text):
-    source = _SHORT.sub(r"[[\1]]", text)
+def _json_string_list(text):
+    """Return parsed items when ``text`` is a JSON array of strings (matching Continuum List mode)."""
+    if not isinstance(text, str) or not text.lstrip().startswith("["):
+        return None
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        return None
+    return value
+
+
+def _normalize_short_markers(text):
+    """Promote supported single-bracket instructions only outside ``[[...]]`` and ``\\[[``/``\\]]``."""
+    if "[" not in text:
+        return text
+    out = []
+    i = 0
+    n = len(text)
+    plain_start = 0
+
+    def flush(end):
+        nonlocal plain_start
+        if end > plain_start:
+            out.append(_SHORT.sub(r"[[\1]]", text[plain_start:end]))
+            plain_start = end
+
+    while i < n:
+        if text.startswith(exp.ESC_OPEN, i):
+            flush(i)
+            out.append(exp.ESC_OPEN)
+            i += len(exp.ESC_OPEN)
+            plain_start = i
+            continue
+        if text.startswith(exp.ESC_CLOSE, i):
+            flush(i)
+            out.append(exp.ESC_CLOSE)
+            i += len(exp.ESC_CLOSE)
+            plain_start = i
+            continue
+        if text.startswith(exp.OPEN_MARK, i):
+            flush(i)
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text.startswith(exp.OPEN_MARK, j):
+                    depth += 1
+                    j += 2
+                elif text.startswith(exp.CLOSE_MARK, j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            out.append(text[i:j])
+            i = j
+            plain_start = j
+            continue
+        i += 1
+    flush(n)
+    return "".join(out)
+
+
+def _raw_marker_spans(source):
+    """Return ``(start, end, inner)`` spans in ``source`` matching ``exp.parse_markers`` exactly."""
+    spans = []
+    i = 0
+    n = len(source)
+    while i < n:
+        if source.startswith(exp.ESC_OPEN, i):
+            i += len(exp.ESC_OPEN)
+            continue
+        if source.startswith(exp.ESC_CLOSE, i):
+            i += len(exp.ESC_CLOSE)
+            continue
+        if source.startswith(exp.OPEN_MARK, i):
+            close_pos = source.find(exp.CLOSE_MARK, i + 2)
+            nested_pos = source.find(exp.OPEN_MARK, i + 2)
+            if close_pos == -1 or (nested_pos != -1 and nested_pos < close_pos):
+                raise ValueError("Semantic marker parse failed: malformed marker. Use [[phrase]].")
+            inner = source[i + 2:close_pos]
+            if not inner.strip():
+                raise ValueError("Semantic marker parse failed: empty marker. Use [[phrase]].")
+            spans.append((i, close_pos + 2, inner))
+            i = close_pos + 2
+            continue
+        i += 1
+    return spans
+
+
+def _prepare_single(text):
+    source = _normalize_short_markers(text)
     try:
         return source, exp.parse_markers(source, on_malformed="error")
     except ValueError as exc:
         raise ValueError(f"Semantic marker parse failed: {str(exc).split(';')[0]}. Use [[phrase]].") from exc
+
+
+def prepare(text):
+    items = _json_string_list(text)
+    if items is not None:
+        markers = []
+        clean_parts = []
+        warnings = []
+        for item in items:
+            _, parsed = _prepare_single(item)
+            clean_parts.append(parsed.clean_text)
+            warnings.extend(parsed.warnings)
+            for m in parsed.markers:
+                markers.append(replace(m, index=len(markers)))
+        combined = exp.MarkerParseResult(
+            clean_text=json.dumps(clean_parts, ensure_ascii=False),
+            markers=tuple(markers),
+            warnings=tuple(warnings),
+            boundary_map=(),
+        )
+        return text, combined
+    return _prepare_single(text)
 
 
 def receipt(text, result, status, cfg, details):
@@ -35,13 +220,10 @@ def receipt(text, result, status, cfg, details):
     return result, json.dumps(meta, indent=2, ensure_ascii=False)
 
 
-def resolve(clip, text, cfg):
-    if not cfg.enabled:
-        return receipt(text, text, "disabled", cfg, dict(enabled=False, bypassed_reason="disabled"))
-    source, parsed = prepare(text)
+def _resolve_single(clip, text, cfg):
+    source, parsed = _prepare_single(text)
     if not parsed.markers:
-        return receipt(text, parsed.clean_text, "no_markers", cfg,
-                       dict(enabled=True, bypassed_reason="no_markers"))
+        return parsed.clean_text, "no_markers", dict(enabled=True, bypassed_reason="no_markers")
     if getattr(getattr(clip, "tokenizer", None), "clip", None) != exp.TOKENIZER_KEY:
         raise ValueError("Semantic prompt requires a Krea 2 Qwen3-VL-4B resolver CLIP.")
     scene = parsed.clean_text
@@ -49,14 +231,24 @@ def resolve(clip, text, cfg):
     categories = [m for m, k in zip(parsed.markers, kinds) if k == "category"]
     jobs = [(m, k) for m, k in zip(parsed.markers, kinds) if k != "category"]
     details = dict(enabled=True, markers=len(kinds), cache_hits=0, summary=[], kinds=kinds)
+    summary_items = []
     changes = []
     if categories:
         # Keep the original marker grammar for the name resolver. Hide only script delimiters.
         name_source = source
         if jobs:
-            spans = iter(kinds)
-            name_source = re.sub(r"(?<!\\)\[\[(.*?)\]\]",
-                                 lambda m: m[0] if next(spans) == "category" else m[1], source, flags=re.S)
+            raw_spans = _raw_marker_spans(source)
+            if len(raw_spans) != len(kinds):
+                raise ValueError("Semantic marker span mismatch while isolating script markers.")
+            parts = []
+            cursor = 0
+            for (raw_start, raw_end, inner), kind in zip(raw_spans, kinds, strict=True):
+                if kind != "category":
+                    parts.append(source[cursor:raw_start])
+                    parts.append(inner)
+                    cursor = raw_end
+            parts.append(source[cursor:])
+            name_source = "".join(parts)
         repeat = len({exp._norm_words(m.phrase) for m in categories}) != len(categories)
         _, _, report = exp.resolve_and_tokenize(clip, name_source,
                                                 replace(cfg, reject_duplicates=cfg.reject_duplicates or repeat))
@@ -73,18 +265,64 @@ def resolve(clip, text, cfg):
             names.add(key)
             tail = "" if scene[m.end:m.end + 1] in exp.STOP_PUNCT else ","
             changes.append((m.end, m.end, ", " + e.answer + tail))
-        details.update(summary=report.summary(), cache_hits=report.cache_hits, resolver=report.to_dict())
+            summary_items.append((m.index, f"{m.phrase} → {e.answer}"))
+        details.update(cache_hits=report.cache_hits, resolver=report.to_dict())
     if jobs:
+        _LAST_SCRIPT_META.info = None
         entries, hit = generate(clip, scene, jobs, cfg)
         details.update(script=entries, script_cache_hit=hit)
+        meta_info = getattr(_LAST_SCRIPT_META, "info", None)
+        if meta_info is not None:
+            details.update(script_cache_version=meta_info[0], script_cache_key=meta_info[1])
         details["cache_hits"] += len(jobs) if hit else 0
         for (m, _), e in zip(jobs, entries, strict=True):
             changes.append((m.start, m.end, e["answer"]))
-            details["summary"].append(f'{m.phrase} → {e["answer"]}')
+            summary_items.append((m.index, f'{m.phrase} → {e["answer"]}'))
+    details["summary"] = [line for _, line in sorted(summary_items)]
     expanded = scene
     for start, end, value in sorted(changes, reverse=True):
         expanded = expanded[:start] + value + expanded[end:]
-    return receipt(text, expanded, "expanded", cfg, details)
+    return expanded, "expanded", details
+
+
+def resolve(clip, text, cfg):
+    if not cfg.enabled:
+        return receipt(text, text, "disabled", cfg, dict(enabled=False, bypassed_reason="disabled"))
+    items = _json_string_list(text)
+    if items is not None:
+        resolved_items = []
+        item_details = []
+        all_kinds = []
+        all_summary = []
+        total_markers = 0
+        total_hits = 0
+        any_expanded = False
+        any_changed = False
+        for idx, item in enumerate(items):
+            out_item, status_i, det_i = _resolve_single(clip, item, cfg)
+            resolved_items.append(out_item)
+            any_expanded |= status_i == "expanded"
+            any_changed |= out_item != item
+            total_markers += int(det_i.get("markers", 0))
+            total_hits += int(det_i.get("cache_hits", 0))
+            all_kinds.extend(det_i.get("kinds", ()))
+            all_summary.extend(det_i.get("summary", ()))
+            item_details.append(dict(index=idx, status=status_i, **det_i))
+        result = json.dumps(resolved_items, ensure_ascii=False) if any_changed else text
+        status = "expanded" if any_expanded else "no_markers"
+        details = dict(
+            enabled=True,
+            format="json_list",
+            items=item_details,
+            markers=total_markers,
+            cache_hits=total_hits,
+            kinds=all_kinds,
+            summary=all_summary,
+            **({} if any_expanded else {"bypassed_reason": "no_markers"}),
+        )
+        return receipt(text, result, status, cfg, details)
+    expanded, status, details = _resolve_single(clip, text, cfg)
+    return receipt(text, expanded, status, cfg, details)
 
 
 _SYSTEM = ("<|im_start|>system\nYou write short, concrete video script inserts. Answer with only the missing "
@@ -139,12 +377,18 @@ def clean_answer(kind, raw, left, right):
             or not any(c.isalpha() for c in value) or value.endswith((':', ','))):
         return None
     if kind == "dialogue":
-        if ':' in value or '"' in value or (value.isascii() and len(value.split()) < 3):
+        if ':' in value or '"' in value or (value.isascii() and len(value.split()) < 2):
             return None
-        if left.endswith(('"', '“')) and right.startswith(('"', '”')):
+        open_q = left.endswith(('"', '“'))
+        close_q = right.startswith(('"', '”'))
+        if open_q and close_q:
             return value
         if right.startswith(('.', '?', '!')):
             value = value.rstrip('.?!')
+        if open_q:
+            return value + ('”' if left.endswith('“') else '"')
+        if close_q:
+            return ('“' if right.startswith('”') else '"') + value
         return '"' + value + '"'
     if kind == "yoga" and not _meaning(kind, value):
         return None
@@ -189,10 +433,28 @@ def generate(clip, scene, jobs, cfg):
         seed = 0
     elif cfg.pool_mode == "independent_blocks":
         seed //= cfg.pool_size
-    key = exp._sha256_json(("script-v2", identity.memory_fields(), device, scene, group, seed, slots, cfg.draw_seed, cfg.pool_mode))
-    cache = exp._DEFAULT_POOL_CACHE
+    key = exp._sha256_json((
+        SCRIPT_CACHE_VERSION,
+        exp.ALGO_VERSION,
+        identity.memory_fields(),
+        device,
+        scene,
+        group,
+        seed,
+        slots,
+        cfg.pool_size,
+        cfg.draw_seed,
+        cfg.pool_mode,
+        _TASK,
+        _SCRIPT_ANSWER_TOKENS,
+        _SCRIPT_CONTINUE_TOKENS,
+        _SCRIPT_HEAT,
+        _SCRIPT_GATE,
+    ))
+    _LAST_SCRIPT_META.info = (SCRIPT_CACHE_VERSION, key[:16])
+    cache = _DEFAULT_SCRIPT_CACHE
     if identity.in_memory_cacheable:
-        cached = cache.get(key, allow_disk=False)
+        cached = cache.get(key)
         if cached is not None:
             return cached, True
     clip.load_model(clip.tokenize(scene))
@@ -240,7 +502,13 @@ def generate(clip, scene, jobs, cfg):
                     sample = exp.single_draw_seed(exp.single_draw_seed(cfg.draw_seed, seed), m.index)
                     rows.append((exp._raw_encode_ids(tok, q), m.phrase, slots[i],
                                  exp.retry_draw_seed(sample, attempt) if attempt else sample))
-                settings = replace(cfg, answer_tokens=31, continue_tokens=0, heat=0.72, gate=0.04)
+                settings = replace(
+                    cfg,
+                    answer_tokens=_SCRIPT_ANSWER_TOKENS,
+                    continue_tokens=_SCRIPT_CONTINUE_TOKENS,
+                    heat=_SCRIPT_HEAT,
+                    gate=_SCRIPT_GATE,
+                )
                 answers = backend.generate_rows(kv, rows, settings)
                 for i, item in zip(part, answers, strict=True):
                     m, kind = jobs[i]
@@ -256,6 +524,6 @@ def generate(clip, scene, jobs, cfg):
             raise ValueError(f"Semantic candidate generation failed for markers "
                              f"{[jobs[i][0].index for i in ready if i not in done]} after three attempts.")
     result = [done[i] for i in range(len(jobs))]
-    cache.put(key, result, cacheable=identity.in_memory_cacheable, persist=False,
+    cache.put(key, result, cacheable=identity.in_memory_cacheable,
               scope=identity.model_scope, owner=clip.cond_stage_model)
     return result, False

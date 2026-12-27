@@ -1885,3 +1885,98 @@ def test_video_thirty_independent_script_inserts(monkeypatch):
     out, _ = node.expand(text, True, 289374, "direct", resolver_clip=clip)
     assert out.count("She waves") == 30
     assert list(map(len, calls)) == [16, 14]
+
+
+def test_video_script_cache_isolation_and_key_dependencies(monkeypatch, tmp_path):
+    exp.clear_caches()
+    video = nodes.semantic_prompt
+    counter = [0]
+
+    class CountingBackend:
+        def __init__(self, c, tok):
+            self.tok = tok
+
+        def build_prefix(self, ids):
+            return ("p",)
+
+        def generate_rows(self, kv, rows, cfg):
+            out = []
+            for tail_ids, phrase, slot, ds in rows:
+                counter[0] += 1
+                q = exp._raw_decode(self.tok, tail_ids)
+                tag = hashlib.sha256(q.encode("utf-8")).hexdigest()[:8]
+                out.append({"text": f"Pose{counter[0]} s{slot} {tag}"})
+            return out
+
+    monkeypatch.setattr(exp, "_probe_model_dtypes", lambda _: ("bf16", "fp8"))
+    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", CountingBackend)
+    clip = _FakeClip()
+    pool_before = len(exp._DEFAULT_POOL_CACHE)
+    out_a, rep_a = video.resolve(clip, "ALPHA [[yoga action]]", exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="direct"))
+    assert len(exp._DEFAULT_POOL_CACHE) == pool_before and len(video._DEFAULT_SCRIPT_CACHE) == 1
+    assert json.loads(rep_a)["script_cache_version"] == video.SCRIPT_CACHE_VERSION
+    assert len(json.loads(rep_a)["script_cache_key"]) == 16
+    # Changed unmarked context with same seed must miss.
+    out_b, rep_b = video.resolve(clip, "BRAVO [[yoga action]]", exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="direct"))
+    assert "BRAVO" in out_b and "ALPHA" not in out_b and not json.loads(rep_b)["script_cache_hit"]
+    # Changed marker with same context must miss.
+    _, rep_m = video.resolve(clip, "BRAVO [[camera movement]]", exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="direct"))
+    assert not json.loads(rep_m)["script_cache_hit"]
+    # Changed seed with same prompt must miss.
+    out_b1, rep_b1 = video.resolve(clip, "BRAVO [[yoga action]]", exp.ExpandConfig(enabled=True, semantic_seed=1, pool_mode="direct"))
+    assert out_b1 != out_b and not json.loads(rep_b1)["script_cache_hit"]
+    # Returning to prompt A seed 0 hits and matches deterministically.
+    out_a2, rep_a2 = video.resolve(clip, "ALPHA [[yoga action]]", exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="direct"))
+    assert out_a2 == out_a and json.loads(rep_a2)["script_cache_hit"]
+    # Changing pool_size at seed 0 in independent_blocks must miss.
+    _, rep_p4 = video.resolve(clip, "[[yoga action]]", exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="independent_blocks", pool_size=4))
+    _, rep_p8 = video.resolve(clip, "[[yoga action]]", exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="independent_blocks", pool_size=8))
+    assert not json.loads(rep_p4)["script_cache_hit"] and not json.loads(rep_p8)["script_cache_hit"]
+    # clear_caches() clears the dedicated script cache via hook.
+    exp.clear_caches()
+    assert len(video._DEFAULT_SCRIPT_CACHE) == 0
+    # Legacy PoolCache disk schemas remain rejected cleanly.
+    for old_ver in ("1.0", "1.1"):
+        (tmp_path / "legacy.json").write_text(json.dumps({"schema_version": old_ver, "key": "legacy", "entries": [{"answer": "OLD", "ids": [1]}]}), "utf-8")
+        assert exp.PoolCache(disk_dir=tmp_path).get("legacy") is None
+
+
+def test_video_short_marker_protection_and_mixed_summary_order(monkeypatch):
+    video = nodes.semantic_prompt
+    src, parsed = video.prepare("[[a [yoga action] b]] and [YOGA ACTION]")
+    assert src == "[[a [yoga action] b]] and [[YOGA ACTION]]"
+    assert [m.phrase for m in parsed.markers] == ["a [yoga action] b", "YOGA ACTION"]
+    clip = _FakeClip()
+    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", lambda *_: _answers("Palm"))
+    monkeypatch.setattr(video, "generate", lambda _, scene, jobs, cfg: ([{"answer": "Tree Pose"} for _ in jobs], False))
+    _, rep_json = video.resolve(clip, "First [[yoga action]] then [[tropical plants]].", exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="direct"))
+    rep = json.loads(rep_json)
+    assert rep["kinds"] == ["yoga", "category"]
+    assert rep["summary"] == ["yoga action → Tree Pose", "tropical plants → Palm"]
+
+
+def test_video_json_list_and_dialogue_quotes(monkeypatch):
+    video = nodes.semantic_prompt
+    clip, _ = _script_clip(monkeypatch, ["I miss her.", "Me too."])
+    raw = json.dumps(["Amy says: [[dialogue for grief]]", "Ben replies: [[dialogue]]", "Quiet end."])
+    out, rep_json = video.resolve(clip, raw, exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="direct"))
+    parsed = json.loads(out)
+    assert parsed == ['Amy says: "I miss her."', 'Ben replies: "Me too."', "Quiet end."]
+    assert json.loads(rep_json)["format"] == "json_list" and len(json.loads(rep_json)["items"]) == 3
+    plain = '["one",  "two"]'
+    plain_out, plain_rep = video.resolve(clip, plain, exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="direct"))
+    assert plain_out == plain and json.loads(plain_rep)["status"] == "no_markers"
+    assert video.clean_answer("dialogue", "Please stay.", "Amy says: ", "") == '"Please stay."'
+    assert video.clean_answer("dialogue", "Forgive me.", "Amy says: ", "") == '"Forgive me."'
+    assert video.clean_answer("dialogue", "I miss her.", 'Amy says "', ".") == 'I miss her"'
+
+
+def test_semantic_selection_always_emits_expansion_ui():
+    enc = nodes.Krea2SemanticTextEncode()
+    clip = _FakeClip()
+    sel = json.dumps({"version": 1, "kind": "selection", "template": "A toy.", "options": {"inline_weights": False}, "groups": []})
+    on = enc.encode(clip, "A toy.", "", True, True, "all", "none", "", semantic_selection=sel, semantic_expand=True)
+    off = enc.encode(clip, "A toy.", "", True, True, "all", "none", "", semantic_selection=sel, semantic_expand=False)
+    assert on["ui"]["semantic_expansion"] == ["not expanded: no markers"]
+    assert off["ui"]["semantic_expansion"] == []
+    assert set(on["ui"].keys()) == set(off["ui"].keys())

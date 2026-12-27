@@ -59,22 +59,35 @@ for categories and new scripts.
   Repetitions of another instruction form their own chain. A new scene does not reset a chain.
 - Script generation uses the selected mode's seed and slot schedule. It draws the requested
   content on demand. Category pools and category membership scores apply only to names.
-  Script results are cached for the complete request including context, model and patch identity.
+  Script results are cached in a dedicated in-memory LRU cache (`script-v3`, cleared by
+  `clear_caches()`, never written to disk) separate from Krea 2 category pools (`PoolCache`,
+  disk schema `1.2`). The cache key covers the implementation and script cache versions,
+  model/patch identity, device, clean scene text, marker spans and kinds, derived seed/slots,
+  `pool_size`, `draw_seed`, `pool_mode`, task templates and sampling settings.
   A changed seed can produce the same answer.
 - The resolver checks repeats within a chain and rejects Sanskrit pose labels to reduce
   English/Sanskrit duplicates. It retries unusable script answers up to twice. It cannot
   prove semantic uniqueness, grammatical fit or physically continuous motion.
+- JSON string-array prompts (Continuum List mode) are expanded element-by-element and
+  re-serialized as valid JSON so quoted dialogue cannot break list parsing. Each array
+  element resolves independently; use `---`-separated lists or timelines when repeated
+  markers should share dialogue or pose history across chunks. Unmarked JSON arrays pass
+  through unchanged. Single-bracket normalization skips `[[...]]` spans and escaped double
+  brackets (`\[[`, `\]]`).
 
 ## Inspection
 
 Connect a core **Preview Any** to each output. The first shows the exact sequence string
 supplied to Continuum. The second shows the status, seed, hashes, marker types, choices
-and cache information. The status distinguishes `disabled`, `no_markers` and `expanded`.
+in source order, and cache diagnostics (`script_cache_version`, `script_cache_key`,
+`script_cache_hit`, `cache_hits`). The status distinguishes `disabled`, `no_markers` and `expanded`.
 Malformed double brackets, blocked resolution and exhausted candidate generation raise
 node errors before sampling. A failed queue can leave a previous preview visible.
 Impact's populated text is upstream of the resolver. Continuum can split, overlap or
 rewrite the sequence for each physical chunk, so the first preview is not a per-chunk
-tokenizer trace. A string transform also prevents direct managed-prompt sidecar verification.
+tokenizer trace. A string transform also prevents direct managed-prompt sidecar verification;
+if a workflow previously connected State Manager or Impact directly to Continuum, clear any
+saved `managed_prompt_source_json` value on Continuum after inserting this node.
 Use the external sequence input in Auto mode for ordinary timelines.
 
 ## Why the encoders stay separate

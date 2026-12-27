@@ -212,7 +212,8 @@ class Krea2SemanticTextEncode:
                                      semantic_seed=semantic_seed, expand_pool_mode=expand_pool_mode,
                                      expand_reject_duplicates=expand_reject_duplicates,
                                      expand_member_check=expand_member_check, **options)
-            return {"result": result[:3], "ui": {"semantic_report": [result[2]], **self._shown(result[2], semantic_expand)}}
+            shown = self._shown(result[2], semantic_expand)
+            return {"result": result[:3], "ui": {"semantic_report": [result[2]], "semantic_expansion": shown.get("semantic_expansion", [])}}
         result = encode_semantic(clip, text, targets, case_sensitive=case_sensitive, whole_word=whole_word,
                                  occurrences=occurrences, counterfactual=counterfactual, replacement=replacement,
                                  counterfactual_groups=counterfactual_groups, inline_weights=inline_weights,
