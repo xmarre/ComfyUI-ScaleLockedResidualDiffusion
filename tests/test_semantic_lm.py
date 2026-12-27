@@ -270,6 +270,36 @@ def test_a_replaced_forward_pass_leaves_the_batched_engine():
     assert not lm.supports_batched_engine(core)
 
 
+# -- answers that repeat the phrase ------------------------------------------------
+
+@pytest.mark.parametrize("count", [2, 6])  # row by row, and one group
+@pytest.mark.parametrize("second, expected", [("Rattan", "Rattan Chair"), (None, "Chair"), ("", "Chair")])
+def test_an_answer_that_repeats_the_phrase_gets_a_more_specific_request(working, monkeypatch, count, second, expected):
+    clip = _Clip(llama.Qwen3_8B)
+    asked = []
+
+    def answer(row):
+        text = resolver.tok.decode(row[0])
+        asked.append("more specific than the subject" in text)
+        name = row[1].removeprefix("a ").title()
+        if asked[-1] and second is not None:
+            name = f"{second} {name}" if second else exp.UNFINISHED
+        ids = [] if name == exp.UNFINISHED else exp._raw_encode_ids(resolver.tok, name)
+        return {"text": name, "ids": ids, "raw_text": name}
+
+    resolver = lm.open_resolver(clip)
+    stub = types.SimpleNamespace(build_prefix=lambda ids: (), cache_tag="stub", hf_tok=resolver.tok,
+                                 generate=lambda kv, ids, phrase, slot, seed, cfg: answer((ids, phrase)),
+                                 generate_rows=lambda kv, rows, cfg: [answer(r) for r in rows])
+    monkeypatch.setattr(lm.Resolver, "backend", lambda self, text="": stub)
+    names = ["a chair", "a table", "a lamp", "a sofa", "a shelf", "a stool"][:count]
+    out, report = video.resolve(clip, ", ".join(f"[[{n}]]" for n in names) + ".", _cfg())
+    assert f"a chair, {expected}" in out
+    assert asked[0] is False and asked[-1] is True
+    entry = json.loads(report)["resolver"]["entries"][0]
+    assert entry["attempt_log"][0]["result"] == "echo" and entry["answer"] == expected and not entry["falls_back"]
+
+
 # -- model changes ---------------------------------------------------------------
 
 def _pick(seed):

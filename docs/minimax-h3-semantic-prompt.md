@@ -1,14 +1,15 @@
 # Semantic prompts for MiniMax H3 Continuum
 
-**Semantic Prompt (Krea 2 Resolver)** expands marked phrases in a string. It needs a separate Krea 2
-Qwen3-VL-4B text encoder. No Krea diffusion model is needed. The MiniMax video encoder performs all
-final conditioning. The [example](../workflows/minimax-h3-semantic-prompt.api.json) is an API graph
+**Semantic Prompt (Language Model Resolver)** expands marked phrases in a string. A separate language
+model, loaded as a ComfyUI CLIP, writes the names and script lines. No diffusion model of that text
+encoder is needed. The MiniMax video encoder performs all final conditioning. The [example](../workflows/minimax-h3-semantic-prompt.api.json) is an API graph
 fragment with a text source and the two loaders.
 
 ## Connections
 
 1. Send the processed positive prompt from Impact or another string source to `text`.
-2. Connect a CLIP Loader with `qwen3vl_4b_fp8_scaled.safetensors` and type `krea2` to `resolver_clip`.
+2. Connect a CLIP Loader with a complete language model to `resolver_clip`, for example
+   `qwen3vl_4b_fp8_scaled.safetensors` with type `krea2`. See [Resolver models](#resolver-models).
 3. Connect `expanded_text` to Continuum's `sequence_prompt`. Keep the MiniMax loader, LoRAs and references
    connected to Continuum as usual. The resolver sees the supplied text only. It cannot see the reference
    images or infer constraints from downstream LoRAs.
@@ -19,12 +20,68 @@ fragment with a text source and the two loaders.
 Use `direct` with a randomized `semantic_seed` for one initial draw per marker. The diffusion seed remains
 independent. For category names, the [selection modes, recovery and optional checks](krea2-semantic-expansion.md) use the
 same resolver as Krea 2. A new seed can still repeat a name. The second output reports resolver tokens,
-attempts and cache hits. Its token positions apply only to the 4B model.
+attempts and cache hits. Its token positions apply only to the resolver's tokenizer.
 
 Turn off `semantic_expand` to pass the original string through verbatim, including brackets. Remove
 marker delimiters to compare against the unmarked phrase. With expansion enabled and no markers, the
 node handles bracket escapes without requesting the resolver. ComfyUI still validates connected loader
 selections. Changing an input seed may invalidate downstream graph caches even with expansion disabled.
+
+## Resolver models
+
+The node selects by capability and has no list of model names. The CLIP needs these parts:
+
+- A causal decoder with token embeddings and all of its layers. T5 and CLIP encoders cannot write text.
+- The final normalization layer. Some text encoder files stop at the last layer that conditioning reads.
+- A trained output projection. A model either ties it to the input embedding or stores it as `lm_head.weight`.
+- A tokenizer that belongs to the vocabulary of the model.
+- A KV state for generation in ComfyUI's implementation of the model.
+
+An error names the part that is missing. The type of the CLIP loader matters only for loading: any type
+that loads the language model gives a usable resolver. LoRAs on the resolver CLIP apply to its answers.
+Scheduled CLIP hooks are refused.
+
+### Files without `lm_head.weight`
+
+Image models read hidden states and never use the output projection, so text encoder files often omit it.
+ComfyUI then logs `Missing weight for layer model.lm_head` and still loads the file for conditioning.
+
+- A model with **tied** embeddings (`tie_word_embeddings: true`, for example Qwen3-VL-4B) needs no
+  `lm_head.weight`.
+- A model with **untied** embeddings (for example Qwen3-8B) cannot write text without it. The input embedding
+  is a different matrix and does not replace it.
+
+**Load Resolver CLIP (Output Projection)** restores the projection. Select the text encoder as `clip_name`
+and a file that holds `lm_head.weight` as `projection_name`. Both files belong in `models/text_encoders`.
+The node reads only the `lm_head` tensors of the second file, together with their quantization data. For a
+sharded Hugging Face checkpoint, `model.safetensors.index.json` names the shard that holds `lm_head.weight`,
+and that shard is sufficient. For `Qwen/Qwen3-8B` it is `model-00005-of-00005.safetensors`.
+
+Use the projection of the same model, or of the model that a fine-tuned version was derived from if the
+fine-tuning did not change it. The result is one native ComfyUI model. Offloading, quantized layers and LoRAs
+work as for other CLIPs. An unquantized projection of Qwen3-8B adds about 1.2 GB.
+
+### Self-check
+
+A wrong projection, a wrongly tied one or a foreign tokenizer can load without an error. Before the first
+answer of each loaded model, the node measures in one forward pass how well the model copies a short list. A
+model that fails is refused. The same pass detects models that start to reason, and these receive the closed
+reasoning block of their format so that they answer directly. The check does not measure the quality of answers.
+
+### Chat formats and engines
+
+The control tokens of the tokenizer select the chat format: ChatML, Gemma, Gemma 4, Llama 3 or Mistral.
+A tokenizer without them gets a plain request. Text that contains control tokens of the resolver is refused.
+
+Decoders with ComfyUI's common Llama layers use the `batched` engine: a cached prefix and groups of up to 16
+rows. Other decoders use the `sequential` engine, which follows ComfyUI's own text generation one row after
+another. Examples are decoders with recurrent layers or layers that share a KV state. A prompt that exceeds the
+sliding attention window of a model also uses it. This engine reads the whole request for every row, so prompts
+with many markers take longer. The log and the report name the engine.
+
+Answers depend on the model. Another model gives other names for the same seed, and a larger model does not
+always give more specific names. Caches are separate for each loaded model, so switching models never returns the
+answers of another model.
 
 ## Marker behavior
 
@@ -98,7 +155,8 @@ between prose instructions and structural tags.
 ## Inspection
 
 Connect a core **Preview Any** to each output. The first shows the exact sequence string
-supplied to Continuum. The second shows the status, seed, hashes, marker types, choices
+supplied to Continuum. The second shows the status, seed, hashes, the resolver (`resolver_model`: class,
+output projection, chat format, self-check and engine), marker types, choices
 in source order, per-span `brackets` diagnostics (`raw`, `start`, `end`, `decision`,
 `reason` for every detected bracket span, including `no_markers` runs), and cache diagnostics
 (`script_cache_version`, `script_cache_key`, `script_cache_hit`, `cache_hits`). The status
@@ -116,12 +174,12 @@ Use the external sequence input in Auto mode for ordinary timelines.
 The [H3 video checkpoint](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e/text_encoders)
 stores language layers 0 through 49 and the input embedding. It omits layers 50 through 63, the final
 normalization and the independent vocabulary projection of [Qwen3-VL-32B](https://huggingface.co/Qwen/Qwen3-VL-32B-Instruct/blob/main/config.json).
-An embedding transpose cannot reconstruct that projection. The complete 4B model has tied embeddings.
+An embedding transpose cannot reconstruct that projection, so this file cannot be the resolver.
 
 Continuum passes the expanded string through its native MiniMax tokenizer with reference items.
-This preserves reference placement, multimodal positions, hidden states and modality tags. Krea's chat
-template and spliced token IDs stay on the resolver side. The two tokenizers may segment the same text
-differently. No Krea conditioning pass runs. The extra encoder occupies memory when resident and can
+This preserves reference placement, multimodal positions, hidden states and modality tags. The chat
+format and token IDs of the resolver stay on the resolver side. The two tokenizers may segment the same text
+differently. The resolver produces no conditioning. The extra encoder occupies memory when resident and can
 cause ComfyUI to offload other models. Candidate validity does not establish visual fidelity.
 
 ## Timing the two encoders

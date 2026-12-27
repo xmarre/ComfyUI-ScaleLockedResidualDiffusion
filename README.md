@@ -820,7 +820,7 @@ disabled. See
 [Krea 2 prompt weighting](docs/krea2-prompt-weighting.md) and
 [`workflows/krea2-prompt-weighting.api.json`](workflows/krea2-prompt-weighting.api.json).
 
-**[Semantic Prompt (Krea 2 Resolver)](docs/minimax-h3-semantic-prompt.md)** uses a separate Krea 2 Qwen3-VL-4B encoder to expand marked text before MiniMax H3 Continuum performs native conditioning.
+**[Semantic Prompt (Language Model Resolver)](docs/minimax-h3-semantic-prompt.md)** uses a separate language model, loaded as a ComfyUI CLIP, to expand marked text before MiniMax H3 Continuum performs native conditioning.
 
 **Krea 2 Semantic Text Encode (Scale-Locked)** encodes the prompt exactly as
 `CLIPTextEncode` does and resolves named target phrases (`identity: ohwx

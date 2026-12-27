@@ -62,6 +62,9 @@ MARK_RE = re.compile(r"^\s*(?:\(?\d+\s*[.):]|[-*\u2022])\s*")
 DEFAULT_WISH = "Think of 16 different specific kinds of the subject and choose one of them."
 DEFAULT_EXCLUSION = "It is not {}."
 DEFAULT_REQUEST = "Picture: {picture} Subject: {phrase}.{out} Which specific kind is it? Answer with the name only."
+# Second request of the standalone resolver when a model answers with the subject itself.
+ECHO_REQUEST = ("Picture: {picture} Subject: {phrase}.{out} Name one specific kind, more specific than the subject itself. "
+                "Answer with the name only.")
 DEFAULT_DRAW_SEED = 20251249
 DEFAULT_SEEDS = 16
 DEFAULT_HEAT = 2.0
@@ -809,6 +812,7 @@ def _pool_cache_payload(
     phrase: str,
     single: Mapping[str, Any] | None,
     model_fields: Mapping[str, Any],
+    echo_request: str = "",
 ) -> str:
     return _sha256_json(
         {
@@ -830,6 +834,7 @@ def _pool_cache_payload(
             "recovery": [cfg.continue_tokens, cfg.recovery_draws],
             **({"member_check": True, "member_check_retries": cfg.member_check_retries,
                 "member_report_version": 2} if cfg.member_check else {}),
+            **({"echo_request": echo_request} if echo_request else {}),
             "prompt_text": prompt_text,
             "phrase": phrase,
             "model": dict(model_fields),
@@ -846,6 +851,7 @@ def pool_cache_key(
     phrase: str,
     identity: ModelIdentity,
     single: Mapping[str, Any] | None = None,
+    echo_request: str = "",
 ) -> str:
     """Persistent SHA-256 key when ``persistent_cacheable`` else lifetime-safe in-memory key."""
     fields = identity.disk_fields() if identity.persistent_cacheable else identity.memory_fields()
@@ -857,6 +863,7 @@ def pool_cache_key(
         phrase=phrase,
         single=single,
         model_fields=fields,
+        echo_request=echo_request,
     )
 
 
@@ -2213,6 +2220,13 @@ def resolve_and_tokenize(
         return {"answer": answer, "raw_answer": raw, "ids": [] if reason else ids, "unfinished": bool(reason), "reason": reason,
                 "continued": continued}
 
+    def request_tail(template: str, phrase: str, out: str) -> list[int]:
+        full = _raw_encode_ids(hf_tok, start_str + " " + template.format(
+            picture=picture, phrase=_escape_roundtrip(phrase), out=out) + suffix)
+        if full[: len(head_ids)] != head_ids:
+            raise ValueError("stored instruction-prefix rows do not match this request")
+        return full[len(head_ids):]
+
     def draw(requests: Sequence[tuple[str, int, int, Sequence[Mapping[str, Any]]]]) -> list[dict[str, Any]]:
         """One entry for each ``(phrase, slot, draw_seed, earlier entries)``, computed as one group.
 
@@ -2227,11 +2241,9 @@ def resolve_and_tokenize(
                 if e["listed"]:
                     asked.setdefault(_norm_words(str(e["answer"])), str(e["answer"]))
             out = _format_without(list(asked.values()), cfg.exclusion_template)
-            full = _raw_encode_ids(hf_tok, start_str + " " + cfg.request_template.format(
-                picture=picture, phrase=_escape_roundtrip(phrase), out=(" " + out) if out else "") + suffix)
-            if full[: len(head_ids)] != head_ids:
-                raise ValueError("stored instruction-prefix rows do not match this request")
-            rows.append({"phrase": phrase, "slot": slot, "seed": draw_seed, "tail": full[len(head_ids):],
+            rows.append({"phrase": phrase, "slot": slot, "seed": draw_seed, "out": (" " + out) if out else "",
+                         "tail": request_tail(cfg.request_template, phrase, (" " + out) if out else ""), "echoes": 0,
+                         "last_echo": None,
                          "known": {_norm_words(str(e["answer"])) for e in earlier if not e["unfinished"]},
                          "log": [], "seconds": 0.0, "failed_checks": 0, "unusable": 0, "plain": False, "scores": {},
                          "best_duplicate": None, "best_member": None, "saw_duplicate": False, "member_rejected": 0})
@@ -2248,8 +2260,12 @@ def resolve_and_tokenize(
                     r["seconds"] += float(g.get("seconds", 0.0))
                     r["this"], r["score"] = judged(g), None
                     r["duplicate"] = not r["this"]["unfinished"] and _norm_words(r["this"]["answer"]) in r["known"]
+                    # A name that repeats its phrase adds nothing. The last one stays when the model gives no other.
+                    r["echo"] = (resolver is not None and r["echoes"] < cfg.recovery_draws and not r["this"]["unfinished"]
+                                 and _norm_words(r["this"]["answer"]) == _norm_words(r["phrase"]))
             if cfg.member_check:
-                to_score = [r for r in pending if not r["this"]["unfinished"] and not (cfg.reject_duplicates and r["duplicate"])]
+                to_score = [r for r in pending if not r["this"]["unfinished"] and not r["echo"]
+                            and not (cfg.reject_duplicates and r["duplicate"])]
                 fresh_scores = [r for r in to_score if r["this"]["answer"] not in r["scores"]]
                 if fresh_scores:
                     for r, (score, sec) in zip(fresh_scores, scored([(r["phrase"], r["this"]["answer"]) for r in fresh_scores])):
@@ -2260,6 +2276,14 @@ def resolve_and_tokenize(
             again = []
             for r in pending:
                 this, unusable = r["this"], r["this"]["unfinished"]
+                if r["echo"]:
+                    this["attempt"], r["last_echo"] = len(r["log"]), this
+                    r["log"].append({"method": "most_likely" if r["plain"] else "draw", "result": "echo",
+                                     "answer": this["raw_answer"], "continued_tokens": this["continued"]})
+                    r["echoes"] += 1
+                    r["tail"] = request_tail(ECHO_REQUEST, r["phrase"], r["out"])
+                    again.append(r)
+                    continue
                 duplicate = cfg.reject_duplicates and r["duplicate"]
                 misfit = r["score"] is not None and r["score"] < 0.0
                 if duplicate:
@@ -2292,6 +2316,8 @@ def resolve_and_tokenize(
     def entry(r: dict[str, Any]) -> dict[str, Any]:
         """The stored record of a finished row of :func:`draw`."""
         this, score = r["this"], r["score"]
+        if this["unfinished"] and r["last_echo"]:
+            this = r["last_echo"]
         kept_member = kept_duplicate = False
         if not r["settled"] and cfg.member_check and r["best_member"] is not None:
             (score, this), kept_member = r["best_member"], True
@@ -2344,7 +2370,7 @@ def resolve_and_tokenize(
         """``layers`` answers for each of ``names``, layer after layer, extended by ``make(layer, entries)``."""
         key = pool_cache_key(cfg=cfg, block_id=block_id, draw_seed=draw_seed, prompt_text=parsed.clean_text,
                              phrase=names[0] if width == 1 else json.dumps(list(names)), identity=identity,
-                             single=single)
+                             single=single, echo_request="" if resolver is None else ECHO_REQUEST)
         entries = this_run.get(key)
         if entries is None:
             entries = (c_cache.get(key, allow_disk=identity.persistent_cacheable) if can_cache else None) or []
