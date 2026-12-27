@@ -81,15 +81,24 @@ a name is rare.
 
 ### Unusable answers
 
-An answer is not used if it is unfinished after eight tokens, empty, a sentence ("Oak is excluded"), or contains template or
-escape text. The node then asks again by itself, with every setting:
+A name normally has up to eight tokens. In about 2% of 1,264 first answers from three rich prompts, the encoder had not ended by
+then. Eleven of these 25 answers were complete names that lacked only the end mark ("Rosewood-veneered ornate frame"),
+others were longer descriptions, and five were sentences or lists. An empty answer, a sentence ("Oak is excluded") and template,
+escape or underscore text cannot be used either.
 
-1. up to three new draws with their own noise,
-2. the most likely answer of the encoder, without noise,
-3. only if all of this fails, the phrase stays without a name and the node shows a warning.
+The node repairs all of these by itself, independently of the two optional checks:
 
-A usable first answer costs nothing extra. The replacement depends on the same things as every other answer and is stored
-like it. In prompts with up to four markers it changes no other entry of the pool.
+1. An unfinished answer goes on for up to eight more tokens. It is used if it ends and is a name, not a list or a remark.
+2. Otherwise the node makes up to three new draws, each with its own noise.
+3. Then it takes the most likely answer of the encoder, without noise.
+4. Only if all of this fails, the phrase stays without a name and the node shows a warning.
+
+A usable first answer costs nothing extra. A repaired answer depends on the same things as every other answer and is stored
+like it.
+
+In prompts with up to four markers, earlier names stay the same as before this repair existed, with two exceptions: a phrase
+that is marked more than once, and the optional checks, can lead to other names after an answer that was unusable. With an
+optional check, such a prompt starts at step 2.
 
 Expansion is skipped, with the markers removed and a warning, for scheduled CLIP hooks, image inputs in the prompt, another
 tokenizer, and prompts with their own chat template or embeddings.
@@ -100,7 +109,7 @@ tokenizer, and prompts with their own chat template or embeddings.
 marker the phrase, slot, answer, token ids, character spans, conditioning rows, attempts, cache use and seconds.
 `initially_unusable`, `recovered` and `unexpanded` count markers, `encoder_passes` counts the encoder runs for names, and
 `text_rows` gives the length of the prompt without and with the names. For each marker, `initial_failure` holds the reason of an
-unusable first answer, `recovery_method` is `new_draw` or `most_likely`, and `attempt_log` lists every attempt with its text.
+unusable first answer, `recovery_method` is `continued`, `new_draw` or `most_likely`, and `attempt_log` lists every attempt with its text.
 The two optional checks share one attempt budget. Unusable answers do not use it up. `member_check_exhausted` flags a retained answer below the membership threshold even when duplicate checks are off. Retry flags indicate failures that triggered another draw. An exhausted check can still return a name.
 
 `duplicate_status` is one of:
@@ -154,6 +163,12 @@ Measured on an RTX PRO 6000 Blackwell with the FP8 encoder in ComfyUI, for promp
 | New random seed, `anchored`, pool not complete | 0.2 to 1.5 s, more when the entry needs a longer part of the pool |
 | New random seed, `independent_blocks` | 0.9 s on average, up to 2 s |
 | First use after loading the encoder | about 1 s more |
+
+From five markers on, the names of 16 phrases are computed together. With the real encoder, 16 names took 0.35 s together
+and 2.9 to 4.5 s one by one. Prompts with 24 to 28 markers took 7 to 8 s for all complete pools and 0.6 to 1.6 s for a new
+random seed in `anchored`. The groups needed up to 1.1 GB of memory, which is free again after the run. These times come from a
+version that read the prompt again for every phrase; the present one reads it once for all groups. If the memory does not
+suffice, the node computes the names one by one and shows a warning.
 
 The stored instruction needs about 8 MB of memory. A known name costs nothing more than ordinary encoding.
 Every new conditioning is sampled again, as with any changed prompt.
