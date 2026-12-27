@@ -52,14 +52,15 @@ for categories and new scripts.
   Detection is heuristic. The report lists the inferred types in source order.
 - Script requests use a local window of up to 320 characters before and 160 after the
   marker. They request a short insertion, stopping on a line boundary or end token with
-  a 32-step limit. Dialogue receives quotation marks unless the prompt already supplies them.
+  a 32-step limit. Dialogue receives quotation marks unless the prompt already supplies them
+  or places the marker directly inside an H3 `<d>[Language] ...</d>` tag.
 - Independent script requests share a cached instruction prefix and run in groups of up to
   16. Dialogue turns and yoga actions use the preceding results in their respective chains.
   A camera cue immediately after an action uses the resolved action as its focus.
   Repetitions of another instruction form their own chain. A new scene does not reset a chain.
 - Script generation uses the selected mode's seed and slot schedule. It draws the requested
   content on demand. Category pools and category membership scores apply only to names.
-  Script results are cached in a dedicated in-memory LRU cache (`script-v3`, cleared by
+  Script results are cached in a dedicated in-memory LRU cache (`script-v4`, cleared by
   `clear_caches()`, never written to disk) separate from Krea 2 category pools (`PoolCache`,
   disk schema `1.2`). The cache key covers the implementation and script cache versions,
   model/patch identity, device, clean scene text, marker spans and kinds, derived seed/slots,

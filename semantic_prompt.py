@@ -12,7 +12,7 @@ import weakref
 from . import krea2_semantic_expand as exp
 
 
-SCRIPT_CACHE_VERSION = "script-v3"
+SCRIPT_CACHE_VERSION = "script-v4"
 _SCRIPT_ANSWER_TOKENS = 31
 _SCRIPT_CONTINUE_TOKENS = 0
 _SCRIPT_HEAT = 0.72
@@ -337,9 +337,14 @@ _TASK = {
 }
 
 
+_DIALOGUE_TAG = re.compile(r"<d>(?:\s*\[[^\[\]\n]+\])?\s*$", re.I)
+
+
 def intent(phrase, left):
     p = phrase.casefold()
     if re.search(r"\b(dialogue|spoken line|reply|response|what .+ says)\b", p):
+        return "dialogue"
+    if _DIALOGUE_TAG.search(left.rstrip('"\u201c')):
         return "dialogue"
     if re.search(r"\byoga (action|move|movement|pose|posture)s?\b", p):
         return "yoga"
@@ -382,6 +387,8 @@ def clean_answer(kind, raw, left, right):
         open_q = left.endswith(('"', '“'))
         close_q = right.startswith(('"', '”'))
         if open_q and close_q:
+            return value
+        if not open_q and not close_q and _DIALOGUE_TAG.search(left):
             return value
         if right.startswith(('.', '?', '!')):
             value = value.rstrip('.?!')

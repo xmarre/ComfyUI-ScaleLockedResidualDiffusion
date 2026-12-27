@@ -1980,3 +1980,26 @@ def test_semantic_selection_always_emits_expansion_ui():
     assert on["ui"]["semantic_expansion"] == ["not expanded: no markers"]
     assert off["ui"]["semantic_expansion"] == []
     assert set(on["ui"].keys()) == set(off["ui"].keys())
+
+
+def test_video_h3_dialogue_tag_intent_and_quoting(monkeypatch):
+    video = nodes.semantic_prompt
+    clip, _ = _script_clip(monkeypatch, ["Seal the gates now!", "Hold the courtyard."])
+    prompt = (
+        "[0-7s] [Shot 1] Maekar shouts while moving:\n\n"
+        "(S1) <d>[English] [[a shouted command to seal the gates]]</d>\n"
+        "(S2) <d>[English] [[a whispered reaction of grief]]</d>\n"
+        "Literal tags stay intact."
+    )
+    out, rep_json = video.resolve(clip, prompt, exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="direct"))
+    rep = json.loads(rep_json)
+    assert rep["kinds"] == ["dialogue", "dialogue"]
+    assert rep["script_cache_version"] == "script-v4"
+    assert "(S1) <d>[English] Seal the gates now!</d>" in out
+    assert "(S2) <d>[English] Hold the courtyard.</d>" in out
+    assert "[0-7s] [Shot 1]" in out
+    # Existing quotes inside <d>...</d> stay intact; non-tag speech keeps auto-quotes.
+    assert video.clean_answer("dialogue", "Seal the gates!", '(S1) <d>[English] "', '"</d>') == "Seal the gates!"
+    assert video.clean_answer("dialogue", "Seal the gates!", "(S1) <d>[English] ", "</d>") == "Seal the gates!"
+    assert video.clean_answer("dialogue", "Seal the gates!", "Maekar shouts: ", "") == '"Seal the gates!"'
+    assert video.intent("friend's name", "(S1) <d>[English] Hello, ") == "category"
