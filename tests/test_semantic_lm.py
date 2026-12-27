@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import inspect
 import json
+import re
 import types
 
 import pytest
@@ -371,6 +372,50 @@ def test_an_exhausted_category_repeats_its_name(working, monkeypatch, count):
     clip = _stub(monkeypatch, lambda phrase: "Mango")
     out, report = video.resolve(clip, "; ".join(["[[a fruit tree]]"] * count) + ".", _cfg())
     assert out.count("Mango") == count and len(json.loads(report)["warnings"]) == count - 1
+
+
+# -- variety between seeds -----------------------------------------------------------
+
+def _letters(monkeypatch, text, seed, answer=lambda k: f"moves in way {'abcdefghijklmnop'[k]}"):
+    exp.clear_caches()
+    clip, asked = _Clip(llama.Qwen3_8B), []
+    resolver = lm.open_resolver(clip)
+
+    def rows_of(kv, rows, cfg):
+        assert cfg.opening == video._SCRIPT_OPENING
+        out = []
+        for ids, *_ in rows:
+            found = re.search(r"begins with the letter (\w)\.", resolver.tok.decode(ids))
+            asked.append(found[1].lower() if found else "")
+            out.append({"text": answer(len(asked)), "ids": [1], "raw_text": ""})
+        return out
+
+    stub = types.SimpleNamespace(build_prefix=lambda ids: (), cache_tag="stub", generate_rows=rows_of)
+    monkeypatch.setattr(lm.Resolver, "backend", lambda self, text="": stub)
+    try:
+        video.resolve(clip, text, _cfg(semantic_seed=seed))
+    except ValueError:
+        pass
+    return asked
+
+
+def test_seeds_and_markers_ask_for_different_first_letters(working, monkeypatch):
+    text = "He [some gesture]. She [some gesture]. He [some gesture]."
+    runs = [_letters(monkeypatch, text, s) for s in range(1000, 1012)]
+    assert all(len(set(r)) == 3 for r in runs) and len({r[0] for r in runs}) >= 5
+    assert runs[3] == _letters(monkeypatch, text, 1003)
+
+
+def test_the_last_attempt_has_no_letter(working, monkeypatch):
+    first, second, last = _letters(monkeypatch, "He [some gesture].", 5, answer=lambda k: exp.UNFINISHED)
+    assert first and second and first != second and last == ""
+
+
+@pytest.mark.parametrize("left, latin", [
+    ("He says: <d>[English] ", True), ("Er sagt: <d>[German] ", True), ("He says: <d>[Japanese] ", False),
+    ("He says: <d>[Mandarin Chinese] ", False), ("\u041e\u043d \u0433\u043e\u0432\u043e\u0440\u0438\u0442: ", False)])
+def test_dialogue_without_latin_letters_gets_no_letter(left, latin):
+    assert bool(video.first_letter("dialogue", left, 1, 0)) is latin
 
 
 # -- model changes ---------------------------------------------------------------

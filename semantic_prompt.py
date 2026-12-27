@@ -13,11 +13,14 @@ from . import krea2_semantic_expand as exp
 from . import semantic_lm
 
 
-SCRIPT_CACHE_VERSION = "script-v4"
+SCRIPT_CACHE_VERSION = "script-v5"
 _SCRIPT_ANSWER_TOKENS = 31
 _SCRIPT_CONTINUE_TOKENS = 0
-_SCRIPT_HEAT = 0.72
-_SCRIPT_GATE = 0.04
+_SCRIPT_HEAT = 0.8
+_SCRIPT_GATE = 0.03
+# The first words decide most of an insert, so they are drawn from a wider choice.
+_SCRIPT_OPENING = ((2.0, 0.003), (2.0, 0.003))
+_SCRIPT_ATTEMPTS = 3
 
 
 class ScriptCache:
@@ -581,6 +584,30 @@ def request(scene, marker, kind, history, rejected, focus=None):
     return (f"Scene: {context}\nFill ___ with {marker.phrase}. " + _TASK[kind] + prior)
 
 
+# First letters that leave the model enough natural words. Confident models give nearly the same insert for every seed
+# at any useful sampling heat. A first letter from the seed changes the insert without a say in its content.
+_LETTERS = {"dialogue": "abcdfghiklmnoprstwy", "yoga": "bcdefghlmprstw", "camera": "cdfgmprstz", "action": "bcfghklmnprstw"}
+_OTHER_SCRIPTS = re.compile(
+    r"<d>\s*\[\s*(?:chinese|mandarin|cantonese|japanese|korean|russian|ukrainian|bulgarian|serbian|greek|arabic|persian|farsi|"
+    r"urdu|hebrew|hindi|bengali|marathi|tamil|telugu|thai|armenian|georgian)\b[^\]]*\]\s*[\"“]?$", re.I)
+
+
+def _latin(text):
+    letters = [c for c in text if c.isalpha()]
+    return sum("LATIN" in unicodedata.name(c, "") for c in letters) * 2 >= len(letters)
+
+
+def first_letter(kind, left, seed, position):
+    """The first letter that the seed gives to insert ``position``, or ``""`` where the insert has no Latin letters.
+
+    The positions of one prompt walk through a shuffled alphabet, so that neighbours differ.
+    """
+    if kind != "yoga" and not _latin(left[-320:]) or kind == "dialogue" and _OTHER_SCRIPTS.search(left):
+        return ""
+    letters = sorted(_LETTERS[kind], key=lambda c: hashlib.sha256(f"{seed}|{c}".encode()).digest())
+    return letters[position % len(letters)]
+
+
 def generate(resolver, scene, jobs, cfg):
     """Batch independent requests. Keep dependencies local to a conversation or movement."""
     tok, clip = resolver.tok, resolver.clip
@@ -612,6 +639,8 @@ def generate(resolver, scene, jobs, cfg):
         _SCRIPT_CONTINUE_TOKENS,
         _SCRIPT_HEAT,
         _SCRIPT_GATE,
+        _SCRIPT_OPENING,
+        _LETTERS,
     ))
     _LAST_SCRIPT_META.info = (SCRIPT_CACHE_VERSION, key[:16])
     cache = _DEFAULT_SCRIPT_CACHE
@@ -646,7 +675,7 @@ def generate(resolver, scene, jobs, cfg):
                  for chain in chains.values() for i in chain if levels[i] == wave}
         rejected = {i: [] for i in ready}
         repeats = {}
-        for attempt in range(3):
+        for attempt in range(_SCRIPT_ATTEMPTS):
             pending = [i for i in ready if i not in done]
             if not pending:
                 break
@@ -661,6 +690,11 @@ def generate(resolver, scene, jobs, cfg):
                         j = focus[i]
                         motion = jobs[j][0], done[j]["answer"]
                     q = request(scene, m, kind, ready[i], rejected[i], motion)
+                    # The last attempt is free, for scenes in which no word with such a letter fits.
+                    letter = "" if attempt + 1 == _SCRIPT_ATTEMPTS else first_letter(
+                        kind, scene[:m.start], (cfg.draw_seed, seed, tuple(slots)), i + attempt * len(jobs))
+                    if letter:
+                        q += f"\nStart with a word that begins with the letter {letter.upper() if kind in ('dialogue', 'yoga') else letter}."
                     sample = exp.single_draw_seed(exp.single_draw_seed(cfg.draw_seed, seed), m.index)
                     rows.append((exp._raw_encode_ids(tok, q + tail), m.phrase, slots[i],
                                  exp.retry_draw_seed(sample, attempt) if attempt else sample))
@@ -670,6 +704,7 @@ def generate(resolver, scene, jobs, cfg):
                     continue_tokens=_SCRIPT_CONTINUE_TOKENS,
                     heat=_SCRIPT_HEAT,
                     gate=_SCRIPT_GATE,
+                    opening=_SCRIPT_OPENING,
                 )
                 answers = backend.generate_rows(kv, rows, settings)
                 for i, item in zip(part, answers, strict=True):

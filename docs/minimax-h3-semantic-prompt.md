@@ -141,12 +141,15 @@ between prose instructions and structural tags.
   Repetitions of another instruction form their own chain. A new scene does not reset a chain.
 - Script generation uses the selected mode's seed and slot schedule. It draws the requested
   content on demand. Category pools and category membership scores apply only to names.
-  Script results are cached in a dedicated in-memory LRU cache (`script-v4`, cleared by
+  Script results are cached in a dedicated in-memory LRU cache (`script-v5`, cleared by
   `clear_caches()`, never written to disk) separate from Krea 2 category pools (`PoolCache`,
   disk schema `1.2`). The cache key covers the implementation and script cache versions,
   model/patch identity, device, clean scene text, marker spans and kinds, derived seed/slots,
   `pool_size`, `draw_seed`, `pool_mode`, task templates and sampling settings.
   A changed seed can produce the same answer.
+- The seed also gives each script insert the first letter of its first word. Confident models otherwise write
+  nearly the same insert for every seed. Inserts of one prompt get different letters. The last of three attempts
+  is free. Dialogue in a language without Latin letters gets no letter, so its variety depends on sampling alone.
 - The resolver checks repeats within a chain and rejects Sanskrit pose labels to reduce
   English/Sanskrit duplicates. It retries unusable script answers up to twice. If the model finds
   nothing new, the last valid answer repeats, with a warning. An answer such as "None of the above"

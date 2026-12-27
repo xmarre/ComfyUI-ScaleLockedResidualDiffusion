@@ -2019,7 +2019,7 @@ def test_video_h3_dialogue_tag_intent_and_quoting(monkeypatch):
     out, rep_json = video.resolve(clip, prompt, exp.ExpandConfig(enabled=True, semantic_seed=0, pool_mode="direct"))
     rep = json.loads(rep_json)
     assert rep["kinds"] == ["dialogue", "dialogue"]
-    assert rep["script_cache_version"] == "script-v4"
+    assert rep["script_cache_version"] == "script-v5"
     assert "(S1) <d>[English] Seal the gates now!</d>" in out
     assert "(S2) <d>[English] Hold the courtyard.</d>" in out
     assert "[0-7s] [Shot 1]" in out

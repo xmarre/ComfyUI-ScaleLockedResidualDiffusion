@@ -215,6 +215,8 @@ class ExpandConfig:
     seeds: int = DEFAULT_SEEDS
     heat: float = DEFAULT_HEAT
     gate: float = DEFAULT_GATE
+    # ``(heat, gate)`` of the first tokens in ``generate_rows``, where they differ from ``heat`` and ``gate``.
+    opening: tuple[tuple[float, float], ...] = ()
     candidates: int = DEFAULT_CANDIDATES
     answer_tokens: int = DEFAULT_ANSWER_TOKENS
     wish: str = DEFAULT_WISH
@@ -1717,8 +1719,9 @@ class ComfyQwen3VLBackend:
                 if noise is None:
                     best = torch.zeros((count, 1), dtype=torch.long, device=self.device)
                 else:
-                    scores = values / cfg.heat + noise.gather(1, (which + moved + 7919 * k) % vocab)
-                    best = scores.masked_fill_(values < values[:, :1] + float(np.log(cfg.gate)), -torch.inf).argmax(-1, keepdim=True)
+                    heat, gate = cfg.opening[k] if k < len(cfg.opening) else (cfg.heat, cfg.gate)
+                    scores = values / heat + noise.gather(1, (which + moved + 7919 * k) % vocab)
+                    best = scores.masked_fill_(values < values[:, :1] + float(np.log(gate)), -torch.inf).argmax(-1, keepdim=True)
                 picked = which.gather(1, best)
                 numbers = torch.cat((picked.double(), values.gather(1, best).double(), values[:, :1].double()), 1).tolist()
                 for r, (token, log, top) in enumerate(numbers):
