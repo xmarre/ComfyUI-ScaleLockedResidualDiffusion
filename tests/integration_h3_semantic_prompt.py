@@ -3,6 +3,7 @@
 Set DORA_REPO_ROOT, IMPACT_PACK_SOURCE, H3_CONTINUUM_SOURCE and COMFY_ROOT.
 Run pytest on this file with --rootdir=tests --confcutdir=tests.
 """
+import json
 import os
 from pathlib import Path
 import sys
@@ -84,3 +85,71 @@ def test_managed_script_to_physical_tokenizer(reviewed_stack, monkeypatch, marke
         clip=capture, plan=plan, descriptor=descriptor, legacy_text=plan["prompts"][1],
         assets=SimpleNamespace(first_image=None, last_image=None), include_first=False, include_last=False)
     assert "Mountain Pose" in capture.text and marker not in capture.text and "<Picture 1>" in capture.text
+
+
+def test_executor_lazy_seed_and_preview(monkeypatch):
+    import asyncio
+    import integration_krea2_wildcard_execution as driver
+    import test_krea2_semantic_expand as t
+    import execution
+    import nodes
+    from comfy_extras.nodes_preview_any import PreviewAny
+
+    calls = []
+
+    class Loader:
+        RETURN_TYPES = ("CLIP",)
+        FUNCTION = "load"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {}}
+
+        def load(self):
+            calls.append("load")
+            return (t._FakeClip(),)
+
+    class Source:
+        RETURN_TYPES = ("STRING",)
+        FUNCTION = "run"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"value": ("STRING", {"multiline": True})}}
+
+        def run(self, value):
+            return (value,)
+
+    def generate(clip, scene, jobs, cfg):
+        calls.append(cfg.semantic_seed)
+        return [{"answer": "Tree Pose"}], False
+
+    monkeypatch.setattr(t.nodes.semantic_prompt, "generate", generate)
+    for name, cls in dict(ScriptSource=Source, ScriptLoader=Loader, PreviewAny=PreviewAny,
+                          Krea2SemanticPrompt=t.nodes.Krea2SemanticPrompt).items():
+        monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, name, cls)
+    executor = execution.PromptExecutor(driver.Server(), cache_type=execution.CacheType.CLASSIC,
+                                        cache_args={"lru": 0, "ram": 0, "ram_inactive": 0})
+    marker = "[[yoga action]]"
+    cases = [("plain", True, 0), (marker, False, 1), (marker, True, 2), (marker, True, 2), (marker, True, 3)]
+    for index, (text, enabled, seed) in enumerate(cases):
+        graph = {
+            "1": dict(class_type="ScriptLoader", inputs={}),
+            "2": dict(class_type="ScriptSource", inputs=dict(value=text)),
+            "3": dict(class_type="Krea2SemanticPrompt", inputs=dict(
+                resolver_clip=["1", 0], text=["2", 0], semantic_expand=enabled, semantic_seed=seed,
+                expand_pool_mode="direct", expand_reject_duplicates=False, expand_member_check=False)),
+            "4": dict(class_type="PreviewAny", inputs=dict(source=["3", 0])),
+            "5": dict(class_type="PreviewAny", inputs=dict(source=["3", 1])),
+        }
+        valid = asyncio.run(execution.validate_prompt(str(index), graph, None))
+        assert valid[0], valid
+        result = executor.execute(graph, str(index), {}, valid[2])
+        run = result if result is not None else executor
+        assert run.success
+        outputs = run.history_result["outputs"]
+        assert outputs["4"]["text"][0] == ("Tree Pose" if index >= 2 else text)
+        assert json.loads(outputs["5"]["text"][0])["semantic_seed"] == seed
+        if index < 2:
+            assert not calls
+    assert calls == ["load", 2, 3]

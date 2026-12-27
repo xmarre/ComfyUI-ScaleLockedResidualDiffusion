@@ -1855,3 +1855,33 @@ def test_video_script_grammar_and_pose_equivalence():
     for a, b in [("Tree", "Tree Pose"), ("Warrior II", "Warrior Two"), ("Down Dog", "Downward Facing Dog")]:
         assert script._meaning("yoga", a) == script._meaning("yoga", b)
     assert script._meaning("yoga", "Warrior I") != script._meaning("yoga", "Warrior II")
+
+
+def test_video_camera_uses_neighboring_motion(monkeypatch):
+    node = nodes.Krea2SemanticPrompt()
+    clip, calls = _script_clip(monkeypatch, ["His hand shakes", "A short dolly in"])
+    text = "[0-5s]\n[[a subtle reaction of grief]]. [[a natural camera movement]]."
+    out, _ = node.expand(text, True, 123, "direct", resolver_clip=clip)
+    assert out == "[0-5s]\nHis hand shakes. A short dolly in."
+    assert len(calls) == 2 and "His hand shakes" in calls[1][0]
+
+
+def test_video_mixed_offsets_escapes_and_batch_width(monkeypatch):
+    node = nodes.Krea2SemanticPrompt()
+    video = nodes.semantic_prompt
+    clip = _FakeClip()
+    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", lambda *_: _answers("Palm"))
+    monkeypatch.setattr(video, "generate", lambda _, scene, jobs, cfg: (
+        [{"answer": "Tree Pose"} for job in jobs], False))
+    text = r"\[[literal\]] [[tropical plants]]. [[yoga action]] by [[plants]]."
+    out, _ = node.expand(text, True, 51, "direct", resolver_clip=clip)
+    assert out == "[[literal]] tropical plants, Palm. Tree Pose by plants, Palm."
+
+
+def test_video_thirty_independent_script_inserts(monkeypatch):
+    node = nodes.Krea2SemanticPrompt()
+    clip, calls = _script_clip(monkeypatch, [f"She waves flag {i}" for i in range(30)])
+    text = " ".join(f"[[action number {i}]]" for i in range(30))
+    out, _ = node.expand(text, True, 289374, "direct", resolver_clip=clip)
+    assert out.count("She waves") == 30
+    assert list(map(len, calls)) == [16, 14]

@@ -1006,9 +1006,12 @@ class Krea2SemanticPrompt:
             "semantic_expand": ("BOOLEAN", {"default": True, "tooltip": "Off passes the input through verbatim."}),
             "semantic_seed": ("INT", {"default": 0, "min": 0, "max": _semantic_expand.MAX_WIDGET_SEED,
                                       "control_after_generate": True}),
-            "expand_pool_mode": (list(_semantic_expand.POOL_MODES), {"default": "direct"}),
-            "expand_reject_duplicates": ("BOOLEAN", {"default": False}),
-            "expand_member_check": ("BOOLEAN", {"default": False}),
+            "expand_pool_mode": (list(_semantic_expand.POOL_MODES), {"default": "direct",
+                                        "tooltip": "Direct draws once per marker before recovery. Other modes select category pools and script seed slots."}),
+            "expand_reject_duplicates": ("BOOLEAN", {"default": False,
+                "tooltip": "Retry duplicate names in a category pool. Repeated categories enable this automatically."}),
+            "expand_member_check": ("BOOLEAN", {"default": False,
+                "tooltip": "Check category membership with Qwen. Applies to category names only."}),
         }}
 
     def check_lazy_status(self, text, semantic_expand, resolver_clip=None, **kwargs):

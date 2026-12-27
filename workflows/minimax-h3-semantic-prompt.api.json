@@ -2,7 +2,7 @@
   "1": {
     "class_type": "PrimitiveStringMultiline",
     "inputs": {
-      "value": "A camera moves past [[tropical plants]] and [[flowering shrubs]]."
+      "value": "<Picture 1> A garden with [[tropical plants]].\n[0-5s]\nShe performs [[yoga action]].\n[5-10s]\nShe performs [[yoga action]]. Her friend says: [[dialogue encouraging her]]."
     }
   },
   "363": {
@@ -37,6 +37,24 @@
       "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
       "type": "minimax",
       "device": "default"
+    }
+  },
+  "365": {
+    "class_type": "PreviewAny",
+    "inputs": {
+      "source": [
+        "364",
+        0
+      ]
+    }
+  },
+  "366": {
+    "class_type": "PreviewAny",
+    "inputs": {
+      "source": [
+        "364",
+        1
+      ]
     }
   }
 }

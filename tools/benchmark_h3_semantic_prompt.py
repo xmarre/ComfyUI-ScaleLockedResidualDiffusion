@@ -1,10 +1,12 @@
 """Measure the standalone Krea resolver and native H3 text conditioning on one CUDA device."""
 
 import argparse
+import importlib
 import json
 from pathlib import Path
 import sys
 import time
+import types
 
 import torch
 
@@ -35,9 +37,11 @@ def main():
     if not torch.cuda.is_available():
         parser.error("CUDA is required for GPU timing")
     sys.path.insert(0, str(args.comfy_root.resolve()))
-    sys.path.append(str(Path(__file__).resolve().parents[1]))
     import comfy.sd
-    import krea2_semantic_expand as expansion
+    package = types.ModuleType("slrd_benchmark")
+    package.__path__ = [str(Path(__file__).resolve().parents[1])]
+    sys.modules[package.__name__] = package
+    prompt = importlib.import_module("slrd_benchmark.semantic_prompt")
 
     phrases = (
         "tropical plants|a geological formation|a blue summer dress|a silver necklace|a Gothic building|"
@@ -47,7 +51,7 @@ def main():
         "a ceramic vase|a wooden chair|a musical instrument|a sailing boat|a cloud formation"
     ).split("|")
     text = args.prompt.read_text(encoding="utf-8") if args.prompt else ", ".join(f"[[{p}]]" for p in phrases) + "."
-    if not expansion.has_markers(text):
+    if not prompt.prepare(text)[1].markers:
         parser.error("The prompt must contain a well-formed marker")
     resolver = measure("load_resolver", lambda: comfy.sd.load_clip(
         [str(args.resolver)], clip_type=comfy.sd.CLIPType.KREA2))
@@ -56,11 +60,9 @@ def main():
     if h3.tokenizer.clip != "qwen3vl_32b":
         parser.error("Expected the MiniMax H3 video encoder")
     for label, seed in (("cold", args.seed), ("repeat", args.seed), ("changed", args.seed + 1)):
-        cfg = expansion.ExpandConfig(enabled=True, semantic_seed=seed, pool_mode="direct")
-        _, expanded, report = measure(label + "_resolve", lambda: expansion.resolve_and_tokenize(resolver, text, cfg))
-        if report.bypassed_reason:
-            raise RuntimeError(report.bypassed_reason)
-        print(json.dumps(report.to_dict(), ensure_ascii=False), flush=True)
+        cfg = prompt.exp.ExpandConfig(enabled=True, semantic_seed=seed, pool_mode="direct")
+        expanded, report = measure(label + "_resolve", lambda: prompt.resolve(resolver, text, cfg))
+        print(report, flush=True)
         if label == "cold":
             first = expanded
         elif label == "repeat" and first != expanded:

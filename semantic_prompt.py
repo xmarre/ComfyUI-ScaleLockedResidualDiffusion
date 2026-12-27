@@ -107,7 +107,7 @@ def intent(phrase, left):
         return "yoga"
     if re.search(r"\bcamera (movement|move|motion|pan)\b", p):
         return "camera"
-    if re.search(r"\b(action|gesture|reaction|expression|movement|body language|description)\b", p):
+    if re.search(r"\b(action(?! (?:figure|camera|movie|film|hero))|gesture|reaction|expression|movement|body language|description)\b", p):
         return "action"
     if re.search(r"\b(says|asks|replies|whispers|shouts)[:,]?\s*[\"“]?$", left, re.I):
         return "dialogue"
@@ -146,19 +146,26 @@ def clean_answer(kind, raw, left, right):
         if right.startswith(('.', '?', '!')):
             value = value.rstrip('.?!')
         return '"' + value + '"'
+    if kind == "yoga" and not _meaning(kind, value):
+        return None
     if kind == "yoga" and re.search(r"asana\b|[()/]|\bor\b", _plain(value)):
         return None
     return value.rstrip(".") if right.startswith((".", ",", ";")) or kind == "yoga" else value
 
 
-def request(scene, marker, kind, history, rejected):
+def request(scene, marker, kind, history, rejected, focus=None):
     left, right = scene[:marker.start], scene[marker.end:]
+    if focus is not None:
+        previous, movement = focus
+        left = scene[:previous.start] + movement + scene[previous.end:marker.start]
     context = left[-320:] + "___" + right[:160]
     prior = ""
     if history:
         prior = ("\nPrevious lines in order. Continue the conversation: " if kind == "dialogue" else
                  "\nPrevious movements in order. Continue from the last position. Avoid repeats or aliases: ")
         prior += " / ".join(history[-8:])
+    if focus is not None:
+        prior += "\nFrame the immediately preceding movement. Keep the same subject."
     if rejected:
         prior += "\nDo not repeat: " + " / ".join(rejected)
     return (f"Scene: {context}\nFill ___ with {marker.phrase}. " + _TASK[kind] + prior + _END)
@@ -197,14 +204,23 @@ def generate(clip, scene, jobs, cfg):
         kv = backend.build_prefix(prefix)
         if identity.in_memory_cacheable:
             exp._DEFAULT_PREFIX_CACHE.put(pk, kv, clip.cond_stage_model)
-    chains = {}
+    chains, levels, focus = {}, {}, {}
     for i, (m, kind) in enumerate(jobs):
         label = (kind, "" if kind in ("dialogue", "yoga") else exp._norm_words(m.phrase))
-        chains.setdefault(label, []).append(i)
+        earlier = chains.setdefault(label, [])
+        level = levels[earlier[-1]] + 1 if earlier else 0
+        # A camera cue immediately after an action should frame that actual motion.
+        if i and kind == "camera" and jobs[i - 1][1] in ("action", "yoga"):
+            gap = scene[jobs[i - 1][0].end:m.start]
+            if not gap.strip(" .,!?:;\t\n"):
+                focus[i] = i - 1
+                level = max(level, levels[i - 1] + 1)
+        levels[i] = level
+        earlier.append(i)
     done = {}
-    for wave in range(max(map(len, chains.values()))):
-        ready = {chain[wave]: [done[j]["answer"] for j in chain[:wave]]
-                 for chain in chains.values() if len(chain) > wave}
+    for wave in range(max(levels.values()) + 1):
+        ready = {i: [done[j]["answer"] for j in chain if j < i]
+                 for chain in chains.values() for i in chain if levels[i] == wave}
         rejected = {i: [] for i in ready}
         for attempt in range(3):
             pending = [i for i in ready if i not in done]
@@ -216,7 +232,11 @@ def generate(clip, scene, jobs, cfg):
                 rows = []
                 for i in part:
                     m, kind = jobs[i]
-                    q = request(scene, m, kind, ready[i], rejected[i])
+                    motion = None
+                    if i in focus:
+                        j = focus[i]
+                        motion = jobs[j][0], done[j]["answer"]
+                    q = request(scene, m, kind, ready[i], rejected[i], motion)
                     sample = exp.single_draw_seed(exp.single_draw_seed(cfg.draw_seed, seed), m.index)
                     rows.append((exp._raw_encode_ids(tok, q), m.phrase, slots[i],
                                  exp.retry_draw_seed(sample, attempt) if attempt else sample))
@@ -226,8 +246,10 @@ def generate(clip, scene, jobs, cfg):
                     m, kind = jobs[i]
                     value = clean_answer(kind, item["text"], scene[:m.start], scene[m.end:])
                     if not value or _meaning(kind, value) in {_meaning(kind, s) for s in ready[i] + [m.phrase]}:
-                        if value or kind == "yoga":
-                            rejected[i].append(value or item["text"])
+                        if value:
+                            rejected[i].append(value)
+                        elif kind == "yoga" and re.fullmatch(r"[\w -]{1,60}", item["text"]):
+                            rejected[i].append(item["text"])
                         continue
                     done[i] = dict(index=m.index, kind=kind, phrase=m.phrase, answer=value, attempts=attempt + 1)
         if any(i not in done for i in ready):

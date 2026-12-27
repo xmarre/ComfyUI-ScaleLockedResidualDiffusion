@@ -12,12 +12,12 @@ fragment with a text source and the two loaders.
 3. Connect `expanded_text` to Continuum's `sequence_prompt`. Keep the MiniMax loader, LoRAs and references
    connected to Continuum as usual. The resolver sees the supplied text only. It cannot see the reference
    images or infer constraints from downstream LoRAs.
-4. Mark ordinary prose in the source, for example `[0-7s] A camera moves past [[tropical plants]] and [[flowering shrubs]].`
+4. Mark ordinary prose in the source, for example `A camera moves past [[tropical plants]] and [[flowering shrubs]].`
    Leave time codes, reference labels and other control syntax outside markers. The node processes the entire
    string before Continuum splits it. Studio overrides that replace the external prompt bypass this path.
 
 Use `direct` with a randomized `semantic_seed` for one initial draw per marker. The diffusion seed remains
-independent. The [selection modes, recovery and optional checks](krea2-semantic-expansion.md) use the
+independent. For category names, the [selection modes, recovery and optional checks](krea2-semantic-expansion.md) use the
 same resolver as Krea 2. A new seed can still repeat a name. The second output reports resolver tokens,
 attempts and cache hits. Its token positions apply only to the 4B model.
 
@@ -25,6 +25,57 @@ Turn off `semantic_expand` to pass the original string through verbatim, includi
 marker delimiters to compare against the unmarked phrase. With expansion enabled and no markers, the
 node handles bracket escapes without requesting the resolver. ComfyUI still validates connected loader
 selections. Changing an input seed may invalidate downstream graph caches even with expansion disabled.
+
+## Marker behavior
+
+Use double brackets around natural-language instructions. For example:
+
+```text
+<Picture 1> A woman in a garden with [[tropical plants]].
+[0-5s]
+She performs [[yoga action]].
+[5-10s]
+She performs [[yoga action]]. Her instructor says: [[dialogue encouraging her]]
+```
+
+Continuum recognizes a time range on a line of its own. Inline time ranges remain in the
+string and may follow Continuum's fixed-prompt path. The resolver never moves a header.
+Keep speaker names, reference tags and time ranges outside markers. Use `\[[literal\]]`
+for literal double brackets. Single-bracket action labels such as `[YOGA ACTION]` are also
+recognized. Single brackets are ambiguous with production cues, so use double brackets
+for categories and new scripts.
+
+- Ordinary categories retain the phrase and add a name. They use the existing selection
+  modes and optional membership check. Repeated categories enable duplicate retries.
+- English wording such as dialogue, reply, response, yoga pose, camera movement, gesture
+  or reaction selects a replacement. A preceding speech verb can also signal dialogue.
+  Detection is heuristic. The report lists the inferred types in source order.
+- Script requests use a local window of up to 320 characters before and 160 after the
+  marker. They request a short insertion, stopping on a line boundary or end token with
+  a 32-step limit. Dialogue receives quotation marks unless the prompt already supplies them.
+- Independent script requests share a cached instruction prefix and run in groups of up to
+  16. Dialogue turns and yoga actions use the preceding results in their respective chains.
+  A camera cue immediately after an action uses the resolved action as its focus.
+  Repetitions of another instruction form their own chain. A new scene does not reset a chain.
+- Script generation uses the selected mode's seed and slot schedule. It draws the requested
+  content on demand. Category pools and category membership scores apply only to names.
+  Script results are cached for the complete request including context, model and patch identity.
+  A changed seed can produce the same answer.
+- The resolver checks repeats within a chain and rejects Sanskrit pose labels to reduce
+  English/Sanskrit duplicates. It retries unusable script answers up to twice. It cannot
+  prove semantic uniqueness, grammatical fit or physically continuous motion.
+
+## Inspection
+
+Connect a core **Preview Any** to each output. The first shows the exact sequence string
+supplied to Continuum. The second shows the status, seed, hashes, marker types, choices
+and cache information. The status distinguishes `disabled`, `no_markers` and `expanded`.
+Malformed double brackets, blocked resolution and exhausted candidate generation raise
+node errors before sampling. A failed queue can leave a previous preview visible.
+Impact's populated text is upstream of the resolver. Continuum can split, overlap or
+rewrite the sequence for each physical chunk, so the first preview is not a per-chunk
+tokenizer trace. A string transform also prevents direct managed-prompt sidecar verification.
+Use the external sequence input in Auto mode for ordinary timelines.
 
 ## Why the encoders stay separate
 
