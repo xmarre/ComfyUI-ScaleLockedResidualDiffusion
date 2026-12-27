@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 
 from . import krea2_semantic_expand as exp
 
@@ -47,7 +48,7 @@ def resolve(clip, text, cfg):
     kinds = [intent(m.phrase, scene[:m.start]) for m in parsed.markers]
     categories = [m for m, k in zip(parsed.markers, kinds) if k == "category"]
     jobs = [(m, k) for m, k in zip(parsed.markers, kinds) if k != "category"]
-    details = dict(enabled=True, markers=len(kinds), cache_hits=0, summary=[])
+    details = dict(enabled=True, markers=len(kinds), cache_hits=0, summary=[], kinds=kinds)
     changes = []
     if categories:
         # Keep the original marker grammar for the name resolver. Hide only script delimiters.
@@ -85,6 +86,7 @@ def resolve(clip, text, cfg):
         expanded = expanded[:start] + value + expanded[end:]
     return receipt(text, expanded, "expanded", cfg, details)
 
+
 _SYSTEM = ("<|im_start|>system\nYou write short, concrete video script inserts. Answer with only the missing "
            "words, one line, in the scene language. No labels, brackets, timestamps or explanations."
            "<|im_end|>\n<|im_start|>user\n")
@@ -112,8 +114,27 @@ def intent(phrase, left):
     return "category"
 
 
+def _plain(value):
+    return "".join(c for c in unicodedata.normalize("NFKD", value.casefold())
+                   if not unicodedata.combining(c))
+
+
+def _meaning(kind, text):
+    if kind == "yoga":
+        text = re.sub(r"\b(?:yoga|pose|posture|facing)\b", "", _plain(text))
+        text = re.sub(r"\b(?:down|up)ward\b", lambda m: m[0][:-4], text)
+        text = re.sub(r"\b(i{1,3}|one|two|three)\b",
+                      lambda m: {"one": "1", "two": "2", "three": "3"}.get(m[0], str(len(m[0]))), text)
+    return exp._norm_words(text)
+
+
 def clean_answer(kind, raw, left, right):
-    value = raw.strip().strip('"“”').strip()
+    value = raw.strip()
+    # The model can copy the subject and verb before the blank.
+    lead = re.split(r"[.?!\n\]]", left)[-1].strip()
+    if lead and value.casefold().startswith(lead.casefold() + " "):
+        value = value[len(lead):].strip()
+    value = value.strip('"“”').strip()
     if (not value or raw == exp.UNFINISHED or re.search(r'[\r\n<>\[\]{}|\ufffd]', value)
             or not any(c.isalpha() for c in value) or value.endswith((':', ','))):
         return None
@@ -122,8 +143,10 @@ def clean_answer(kind, raw, left, right):
             return None
         if left.endswith(('"', '“')) and right.startswith(('"', '”')):
             return value
-        return '"' + value.rstrip('.' if right.startswith('.') else ' ') + '"'
-    if kind == "yoga" and re.search(r"\basana\b|asana\b|[()/]|\bor\b", value, re.I):
+        if right.startswith(('.', '?', '!')):
+            value = value.rstrip('.?!')
+        return '"' + value + '"'
+    if kind == "yoga" and re.search(r"asana\b|[()/]|\bor\b", _plain(value)):
         return None
     return value.rstrip(".") if right.startswith((".", ",", ";")) or kind == "yoga" else value
 
@@ -144,7 +167,7 @@ def request(scene, marker, kind, history, rejected):
 def generate(clip, scene, jobs, cfg):
     """Batch independent requests. Keep dependencies local to a conversation or movement."""
     tok = exp._qwen_wrapper(clip.tokenizer)
-    if tok is None or exp._has_scheduled_hooks(clip):
+    if tok is None or exp._has_scheduled_hooks(clip) or "<|" in scene:
         raise ValueError("Semantic script generation requires a static Krea 2 resolver.")
     precision = exp._probe_model_dtypes(clip)
     if precision is None:
@@ -159,7 +182,7 @@ def generate(clip, scene, jobs, cfg):
         seed = 0
     elif cfg.pool_mode == "independent_blocks":
         seed //= cfg.pool_size
-    key = exp._sha256_json(("script-v1", identity.memory_fields(), device, scene, group, seed, slots))
+    key = exp._sha256_json(("script-v2", identity.memory_fields(), device, scene, group, seed, slots, cfg.draw_seed, cfg.pool_mode))
     cache = exp._DEFAULT_POOL_CACHE
     if identity.in_memory_cacheable:
         cached = cache.get(key, allow_disk=False)
@@ -176,7 +199,7 @@ def generate(clip, scene, jobs, cfg):
             exp._DEFAULT_PREFIX_CACHE.put(pk, kv, clip.cond_stage_model)
     chains = {}
     for i, (m, kind) in enumerate(jobs):
-        label = kind if kind in ("dialogue", "yoga") else exp._norm_words(m.phrase)
+        label = (kind, "" if kind in ("dialogue", "yoga") else exp._norm_words(m.phrase))
         chains.setdefault(label, []).append(i)
     done = {}
     for wave in range(max(map(len, chains.values()))):
@@ -202,7 +225,7 @@ def generate(clip, scene, jobs, cfg):
                 for i, item in zip(part, answers, strict=True):
                     m, kind = jobs[i]
                     value = clean_answer(kind, item["text"], scene[:m.start], scene[m.end:])
-                    if not value or exp._norm_words(value) in {exp._norm_words(s) for s in ready[i] + [m.phrase]}:
+                    if not value or _meaning(kind, value) in {_meaning(kind, s) for s in ready[i] + [m.phrase]}:
                         if value or kind == "yoga":
                             rejected[i].append(value or item["text"])
                         continue

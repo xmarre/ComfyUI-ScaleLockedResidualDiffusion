@@ -1787,3 +1787,71 @@ def test_video_marker_transport(monkeypatch):
     assert node.check_lazy_status("[YOGA ACTION]", True) == ["resolver_clip"]
     with pytest.raises(ValueError, match="blocked"):
         node.expand("<|image_pad|> [[animals]]", True, 42, "direct", resolver_clip=_FakeClip())
+
+
+def _script_clip(monkeypatch, answers):
+    clip = _FakeClip()
+    clip.patcher.load_device = torch.device("cpu")
+    calls = []
+    iterator = iter(answers)
+
+    class Backend:
+        def build_prefix(self, ids):
+            return ("prefix",)
+
+        def generate_rows(self, kv, rows, cfg):
+            calls.append([exp._raw_decode(exp._qwen_wrapper(clip.tokenizer), row[0]) for row in rows])
+            return [{"text": next(iterator)} for _ in rows]
+
+    monkeypatch.setattr(exp, "_probe_model_dtypes", lambda _: ("bf16", "fp8"))
+    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", lambda *_: Backend())
+    return clip, calls
+
+
+def test_script_batches_and_conversation(monkeypatch):
+    node = nodes.Krea2SemanticPrompt()
+    clip, calls = _script_clip(monkeypatch, ["I still miss her.", "Slow dolly in.", "I do too."])
+    text = ('<Picture 1>\n[0-5s]\nAmy says: [[dialogue for a sad funeral scene]]\n'
+            '[[a natural camera movement]].\n[5-10s]\nBen replies: "[[a reply]]"')
+    expected = ('<Picture 1>\n[0-5s]\nAmy says: "I still miss her."\nSlow dolly in.\n'
+                '[5-10s]\nBen replies: "I do too."')
+    for hits in [0, 3]:
+        out, report = node.expand(text, True, 128, "direct", resolver_clip=clip)
+        assert out == expected
+        assert json.loads(report)["cache_hits"] == hits
+    assert list(map(len, calls)) == [2, 1]
+    assert "I still miss her." in calls[1][0]
+
+
+def test_script_occurrences_retry_alias_and_fail_closed(monkeypatch):
+    node = nodes.Krea2SemanticPrompt()
+    clip, calls = _script_clip(monkeypatch, ["Tree Pose", "Vrksasana", "Mountain Pose", "Warrior II"])
+    text = "\n".join(f"[{i}-{i+5}s] She performs [[yoga action]]." for i in [0, 5, 10])
+    out, _ = node.expand(text, True, 123, "direct", resolver_clip=clip)
+    assert out.splitlines() == ["[0-5s] She performs Tree Pose.", "[5-10s] She performs Mountain Pose.",
+                                "[10-15s] She performs Warrior II."]
+    assert "Tree Pose" in calls[1][0]
+    assert "Mountain Pose" in calls[-1][0]
+    clip, _ = _script_clip(monkeypatch, ["[4-8s]", "<Picture 2>", exp.UNFINISHED])
+    with pytest.raises(ValueError, match="generation failed"):
+        node.expand("[[dialogue]]", True, 123, "direct", resolver_clip=clip)
+
+
+def test_script_seed_context_and_model_isolation(monkeypatch):
+    node = nodes.Krea2SemanticPrompt()
+    clip, calls = _script_clip(monkeypatch, ["A slow pan", "A gentle tilt", "A tracking shot"])
+    for seed, prefix in [(11, "A"), (12, "A"), (12, "B")]:
+        node.expand(prefix + " [[camera movement]]", True, seed, "direct", resolver_clip=clip)
+    assert len(calls) == 3
+    other, other_calls = _script_clip(monkeypatch, ["A crane shot"])
+    out, _ = node.expand("B [[camera movement]]", True, 12, "direct", resolver_clip=other)
+    assert out == "B A crane shot" and len(other_calls) == 1
+
+
+def test_video_script_grammar_and_pose_equivalence():
+    script = nodes.semantic_prompt
+    assert script.clean_answer("yoga", "She performs Tree Pose.", "[10-15s]\nShe performs ", ".") == "Tree Pose"
+    assert script.clean_answer("yoga", "Vṛkṣāsana", "", "") is None
+    for a, b in [("Tree", "Tree Pose"), ("Warrior II", "Warrior Two"), ("Down Dog", "Downward Facing Dog")]:
+        assert script._meaning("yoga", a) == script._meaning("yoga", b)
+    assert script._meaning("yoga", "Warrior I") != script._meaning("yoga", "Warrior II")
