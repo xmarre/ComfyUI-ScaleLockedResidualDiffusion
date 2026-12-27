@@ -1,4 +1,5 @@
 """String transport for video prompts. Only the consumer creates conditioning."""
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -42,10 +43,174 @@ def resolve(clip, text, cfg):
                        dict(enabled=True, bypassed_reason="no_markers"))
     if getattr(getattr(clip, "tokenizer", None), "clip", None) != exp.TOKENIZER_KEY:
         raise ValueError("Semantic prompt requires a Krea 2 Qwen3-VL-4B resolver CLIP.")
-    _, expanded, report = exp.resolve_and_tokenize(clip, source, cfg)
-    if report.bypassed_reason:
-        raise ValueError(f"Semantic resolution blocked: {report.bypassed_reason}")
-    if len(report.entries) != len(parsed.markers) or any(e.falls_back for e in report.entries):
-        raise ValueError("Semantic candidate generation failed after recovery. No prompt sent.")
-    return receipt(text, expanded, "expanded", cfg, dict(enabled=True, markers=len(report.entries),
-                   summary=report.summary(), cache_hits=report.cache_hits, resolver=report.to_dict()))
+    scene = parsed.clean_text
+    kinds = [intent(m.phrase, scene[:m.start]) for m in parsed.markers]
+    categories = [m for m, k in zip(parsed.markers, kinds) if k == "category"]
+    jobs = [(m, k) for m, k in zip(parsed.markers, kinds) if k != "category"]
+    details = dict(enabled=True, markers=len(kinds), cache_hits=0, summary=[])
+    changes = []
+    if categories:
+        # Keep the original marker grammar for the name resolver. Hide only script delimiters.
+        name_source = source
+        if jobs:
+            spans = iter(kinds)
+            name_source = re.sub(r"(?<!\\)\[\[(.*?)\]\]",
+                                 lambda m: m[0] if next(spans) == "category" else m[1], source, flags=re.S)
+        repeat = len({exp._norm_words(m.phrase) for m in categories}) != len(categories)
+        _, _, report = exp.resolve_and_tokenize(clip, name_source,
+                                                replace(cfg, reject_duplicates=cfg.reject_duplicates or repeat))
+        if report.bypassed_reason:
+            raise ValueError(f"Semantic resolution blocked: {report.bypassed_reason}")
+        if len(report.entries) != len(categories) or any(e.falls_back for e in report.entries):
+            raise ValueError("Semantic candidate generation failed after recovery. No prompt sent.")
+        used = {}
+        for m, e in zip(categories, report.entries):
+            names = used.setdefault(exp._norm_words(m.phrase), set())
+            key = exp._norm_words(e.answer)
+            if key in names or not key or re.search(r'[\[\]<>\r\n]', e.answer):
+                raise ValueError(f"Semantic candidate failed distinctness or syntax checks at marker {m.index}.")
+            names.add(key)
+            tail = "" if scene[m.end:m.end + 1] in exp.STOP_PUNCT else ","
+            changes.append((m.end, m.end, ", " + e.answer + tail))
+        details.update(summary=report.summary(), cache_hits=report.cache_hits, resolver=report.to_dict())
+    if jobs:
+        entries, hit = generate(clip, scene, jobs, cfg)
+        details.update(script=entries, script_cache_hit=hit)
+        details["cache_hits"] += len(jobs) if hit else 0
+        for (m, _), e in zip(jobs, entries, strict=True):
+            changes.append((m.start, m.end, e["answer"]))
+            details["summary"].append(f'{m.phrase} → {e["answer"]}')
+    expanded = scene
+    for start, end, value in sorted(changes, reverse=True):
+        expanded = expanded[:start] + value + expanded[end:]
+    return receipt(text, expanded, "expanded", cfg, details)
+
+_SYSTEM = ("<|im_start|>system\nYou write short, concrete video script inserts. Answer with only the missing "
+           "words, one line, in the scene language. No labels, brackets, timestamps or explanations."
+           "<|im_end|>\n<|im_start|>user\n")
+_END = "<|im_end|>\n<|im_start|>assistant\n"
+_TASK = {
+    "dialogue": "Write only the actual spoken words, one short sentence of 5 to 10 words. No speaker label.",
+    "yoga": "Name one yoga pose in English only, e.g. Mountain Pose. Use a different pose each time. No Sanskrit.",
+    "camera": "Describe one smooth camera move in 4 to 8 words. Do not add locations or objects.",
+    "action": "Write one concrete visible movement or expression in 4 to 10 words. Match the grammar.",
+}
+
+
+def intent(phrase, left):
+    p = phrase.casefold()
+    if re.search(r"\b(dialogue|spoken line|reply|response|what .+ says)\b", p):
+        return "dialogue"
+    if re.search(r"\byoga (action|move|movement|pose|posture)s?\b", p):
+        return "yoga"
+    if re.search(r"\bcamera (movement|move|motion|pan)\b", p):
+        return "camera"
+    if re.search(r"\b(action|gesture|reaction|expression|movement|body language|description)\b", p):
+        return "action"
+    if re.search(r"\b(says|asks|replies|whispers|shouts)[:,]?\s*[\"“]?$", left, re.I):
+        return "dialogue"
+    return "category"
+
+
+def clean_answer(kind, raw, left, right):
+    value = raw.strip().strip('"“”').strip()
+    if (not value or raw == exp.UNFINISHED or re.search(r'[\r\n<>\[\]{}|\ufffd]', value)
+            or not any(c.isalpha() for c in value) or value.endswith((':', ','))):
+        return None
+    if kind == "dialogue":
+        if ':' in value or '"' in value or (value.isascii() and len(value.split()) < 3):
+            return None
+        if left.endswith(('"', '“')) and right.startswith(('"', '”')):
+            return value
+        return '"' + value.rstrip('.' if right.startswith('.') else ' ') + '"'
+    if kind == "yoga" and re.search(r"\basana\b|asana\b|[()/]|\bor\b", value, re.I):
+        return None
+    return value.rstrip(".") if right.startswith((".", ",", ";")) or kind == "yoga" else value
+
+
+def request(scene, marker, kind, history, rejected):
+    left, right = scene[:marker.start], scene[marker.end:]
+    context = left[-320:] + "___" + right[:160]
+    prior = ""
+    if history:
+        prior = ("\nPrevious lines in order. Continue the conversation: " if kind == "dialogue" else
+                 "\nPrevious movements in order. Continue from the last position. Avoid repeats or aliases: ")
+        prior += " / ".join(history[-8:])
+    if rejected:
+        prior += "\nDo not repeat: " + " / ".join(rejected)
+    return (f"Scene: {context}\nFill ___ with {marker.phrase}. " + _TASK[kind] + prior + _END)
+
+
+def generate(clip, scene, jobs, cfg):
+    """Batch independent requests. Keep dependencies local to a conversation or movement."""
+    tok = exp._qwen_wrapper(clip.tokenizer)
+    if tok is None or exp._has_scheduled_hooks(clip):
+        raise ValueError("Semantic script generation requires a static Krea 2 resolver.")
+    precision = exp._probe_model_dtypes(clip)
+    if precision is None:
+        raise ValueError("Missing Qwen3-VL-4B language weights for script generation.")
+    identity = exp._model_identity(clip, _SYSTEM, _END, *precision)
+    device = str(clip.patcher.load_device)
+    group = [(m.index, m.start, m.end, kind) for m, kind in jobs]
+    slots = [exp.marker_slot(cfg.semantic_seed, cfg.pool_mode, cfg.pool_size, m.index, len(jobs))
+             for m, _ in jobs]
+    seed = cfg.semantic_seed
+    if cfg.pool_mode == "fixed_8" or (cfg.pool_mode == "anchored" and seed < cfg.pool_size):
+        seed = 0
+    elif cfg.pool_mode == "independent_blocks":
+        seed //= cfg.pool_size
+    key = exp._sha256_json(("script-v1", identity.memory_fields(), device, scene, group, seed, slots))
+    cache = exp._DEFAULT_POOL_CACHE
+    if identity.in_memory_cacheable:
+        cached = cache.get(key, allow_disk=False)
+        if cached is not None:
+            return cached, True
+    clip.load_model(clip.tokenize(scene))
+    backend = exp.ComfyQwen3VLBackend(clip, tok)
+    prefix = exp._raw_encode_ids(tok, _SYSTEM)
+    pk = exp.prefix_cache_key(clip.cond_stage_model, identity, prefix, device)
+    kv = exp._DEFAULT_PREFIX_CACHE.get(pk) if identity.in_memory_cacheable else None
+    if kv is None:
+        kv = backend.build_prefix(prefix)
+        if identity.in_memory_cacheable:
+            exp._DEFAULT_PREFIX_CACHE.put(pk, kv, clip.cond_stage_model)
+    chains = {}
+    for i, (m, kind) in enumerate(jobs):
+        label = kind if kind in ("dialogue", "yoga") else exp._norm_words(m.phrase)
+        chains.setdefault(label, []).append(i)
+    done = {}
+    for wave in range(max(map(len, chains.values()))):
+        ready = {chain[wave]: [done[j]["answer"] for j in chain[:wave]]
+                 for chain in chains.values() if len(chain) > wave}
+        rejected = {i: [] for i in ready}
+        for attempt in range(3):
+            pending = [i for i in ready if i not in done]
+            if not pending:
+                break
+            for offset in range(0, len(pending), exp.ROW_WIDTH):
+                exp._check_interrupt()
+                part = pending[offset:offset + exp.ROW_WIDTH]
+                rows = []
+                for i in part:
+                    m, kind = jobs[i]
+                    q = request(scene, m, kind, ready[i], rejected[i])
+                    sample = exp.single_draw_seed(exp.single_draw_seed(cfg.draw_seed, seed), m.index)
+                    rows.append((exp._raw_encode_ids(tok, q), m.phrase, slots[i],
+                                 exp.retry_draw_seed(sample, attempt) if attempt else sample))
+                settings = replace(cfg, answer_tokens=31, continue_tokens=0, heat=0.72, gate=0.04)
+                answers = backend.generate_rows(kv, rows, settings)
+                for i, item in zip(part, answers, strict=True):
+                    m, kind = jobs[i]
+                    value = clean_answer(kind, item["text"], scene[:m.start], scene[m.end:])
+                    if not value or exp._norm_words(value) in {exp._norm_words(s) for s in ready[i] + [m.phrase]}:
+                        if value or kind == "yoga":
+                            rejected[i].append(value or item["text"])
+                        continue
+                    done[i] = dict(index=m.index, kind=kind, phrase=m.phrase, answer=value, attempts=attempt + 1)
+        if any(i not in done for i in ready):
+            raise ValueError(f"Semantic candidate generation failed for markers "
+                             f"{[jobs[i][0].index for i in ready if i not in done]} after three attempts.")
+    result = [done[i] for i in range(len(jobs))]
+    cache.put(key, result, cacheable=identity.in_memory_cacheable, persist=False,
+              scope=identity.model_scope, owner=clip.cond_stage_model)
+    return result, False
