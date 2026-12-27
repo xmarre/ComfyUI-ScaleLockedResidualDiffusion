@@ -989,13 +989,63 @@ class Krea2PromptWeighting:
         return (settings,)
 
 
+class Krea2SemanticPrompt:
+    """Resolve names with Krea's CLIP and leave downstream tokenization to the consumer."""
+
+    CATEGORY = "conditioning/scale_locked"
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("expanded_text", "resolver_report_json")
+    FUNCTION = "expand"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "text": ("STRING", {"forceInput": True}),
+            "resolver_clip": ("CLIP", {"lazy": True, "tooltip": "Use CLIPLoader type krea2 with Qwen3-VL-4B."}),
+            "semantic_expand": ("BOOLEAN", {"default": True, "tooltip": "Off passes the input through verbatim."}),
+            "semantic_seed": ("INT", {"default": 0, "min": 0, "max": _semantic_expand.MAX_WIDGET_SEED,
+                                      "control_after_generate": True}),
+            "expand_pool_mode": (list(_semantic_expand.POOL_MODES), {"default": "direct"}),
+            "expand_reject_duplicates": ("BOOLEAN", {"default": False}),
+            "expand_member_check": ("BOOLEAN", {"default": False}),
+        }}
+
+    def check_lazy_status(self, text, semantic_expand, resolver_clip=None, **kwargs):
+        if semantic_expand and resolver_clip is None and _semantic_expand.has_markers(text):
+            return ["resolver_clip"]
+        return []
+
+    def expand(self, text, semantic_expand, semantic_seed, expand_pool_mode,
+               expand_reject_duplicates=False, expand_member_check=False, resolver_clip=None):
+        if not semantic_expand:
+            return text, json.dumps({"enabled": False, "bypassed_reason": "disabled"})
+        parsed = _semantic_expand.parse_markers(text)
+        if not parsed.markers:
+            for warning in parsed.warnings:
+                logger.warning("Semantic prompt: %s", warning)
+            return parsed.clean_text, json.dumps({"enabled": True, "bypassed_reason": "no_markers",
+                                                  "warnings": parsed.warnings})
+        if getattr(getattr(resolver_clip, "tokenizer", None), "clip", None) != _semantic_expand.TOKENIZER_KEY:
+            raise ValueError("Semantic prompt requires a Krea 2 Qwen3-VL-4B resolver CLIP.")
+        cfg = _semantic_expand.ExpandConfig(
+            enabled=True, semantic_seed=semantic_seed, pool_mode=expand_pool_mode,
+            reject_duplicates=expand_reject_duplicates, member_check=expand_member_check,
+        )
+        _, expanded, report = _semantic_expand.resolve_and_tokenize(resolver_clip, text, cfg)
+        for warning in report.warnings:
+            logger.warning("Semantic prompt: %s", warning)
+        return expanded, json.dumps(report.to_dict(), ensure_ascii=False)
+
+
 NODE_CLASS_MAPPINGS = {
+    "Krea2SemanticPrompt": Krea2SemanticPrompt,
     "Krea2SemanticTextEncode": Krea2SemanticTextEncode,
     "Krea2TokenGuidance": Krea2TokenGuidance,
     "Krea2WeightedPromptEncode": Krea2WeightedPromptEncode,
     "Krea2PromptWeighting": Krea2PromptWeighting,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "Krea2SemanticPrompt": "Semantic Prompt (Krea 2 Resolver)",
     "Krea2SemanticTextEncode": "Krea 2 Semantic Text Encode (Scale-Locked)",
     "Krea2TokenGuidance": "Krea 2 Token Guidance (Scale-Locked)",
     "Krea2WeightedPromptEncode": "Krea 2 Weighted Prompt Encode (Scale-Locked)",

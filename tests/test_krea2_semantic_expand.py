@@ -1740,3 +1740,37 @@ def test_direct_random_seed_skips_anchor_pool_and_isolates_cache():
     calls = len(stub.groups)
     assert run("direct", seed)[0] == first[0]
     assert run("direct", seed)[2].cache_hits == 30 and len(stub.groups) == calls
+
+
+def test_prompt_lazy_and_literal_paths():
+    node = nodes.NODE_CLASS_MAPPINGS["Krea2SemanticPrompt"]()
+    text = "<Picture 1>\n[0-7s] [[tropical plants]]"
+    assert node.check_lazy_status(text, False) == []
+    assert node.expand(text, False, 91, "direct")[0] == text
+    assert node.check_lazy_status(r"\[[literal\]]", True) == []
+    assert node.expand(r"\[[literal\]]", True, 91, "direct")[0] == "[[literal]]"
+    assert node.check_lazy_status(text, True) == ["resolver_clip"]
+    with pytest.raises(ValueError, match="Qwen3-VL-4B"):
+        node.expand(text, True, 91, "direct", resolver_clip=object())
+
+
+@pytest.mark.parametrize("mode", exp.POOL_MODES)
+def test_prompt_h3_retokenizes_text(monkeypatch, mode):
+    from comfy.text_encoders.minimax import MiniMaxH3Tokenizer
+    node = nodes.Krea2SemanticPrompt()
+    clip = _FakeClip()
+    stub = _answers("Heliconia")
+    monkeypatch.setattr(exp, "ComfyQwen3VLBackend", lambda c, t: stub)
+    prefix = "<Picture 1>\n[0-7s] "
+    text = prefix + "[[tropical plants]] near [[flowers]]."
+    assert node.check_lazy_status(text, True, clip) == []
+    result, report = node.expand(text, True, 123456789, mode, resolver_clip=clip)
+    expected = prefix + "tropical plants, Heliconia, near flowers, Heliconia."
+    assert result == expected
+    assert json.loads(report)["pool_mode"] == mode
+    h3 = MiniMaxH3Tokenizer()
+    tokens = h3.tokenize_with_weights(result, images=[torch.zeros(1, 32, 32, 3)])
+    row = tokens["qwen3vl_32b"][0]
+    assert sum(isinstance(entry[0], dict) for entry in row) == 1
+    plain = h3.tokenize_with_weights(expected)["qwen3vl_32b"][0]
+    assert row[-len(plain):] == plain
