@@ -480,6 +480,23 @@ class Resolver:
     def identity(self, prefix: str, suffix: str, **kwargs):
         return exp._model_identity(self.clip, prefix, suffix, *self.precision, **kwargs)
 
+    def script_writer(self, head: str, tail: str, identity, text: str):
+        """A function that answers rows of ``(request, phrase, slot, draw seed)`` behind the shared prefix ``head``."""
+        backend, te = self.backend(text), self.clip.cond_stage_model
+        prefix = exp._raw_encode_ids(self.tok, head)
+        key = exp.prefix_cache_key(te, identity, prefix, str(getattr(backend, "cache_tag", self.device)))
+        kv = exp._DEFAULT_PREFIX_CACHE.get(key) if identity.in_memory_cacheable else None
+        if kv is None:
+            kv = backend.build_prefix(prefix)
+            if identity.in_memory_cacheable:
+                exp._DEFAULT_PREFIX_CACHE.put(key, kv, te)
+
+        def write(rows, settings):
+            return backend.generate_rows(
+                kv, [(exp._raw_encode_ids(self.tok, request + tail), *row) for request, *row in rows], settings)
+
+        return write
+
     # -- self-check --------------------------------------------------------
 
     @functools.cached_property

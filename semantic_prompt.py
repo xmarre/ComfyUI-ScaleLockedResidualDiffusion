@@ -11,6 +11,7 @@ import weakref
 
 from . import krea2_semantic_expand as exp
 from . import semantic_lm
+from . import semantic_server
 
 
 SCRIPT_CACHE_VERSION = "script-v5"
@@ -364,7 +365,10 @@ def _resolve_single(clip, text, cfg):
             enabled=True, bypassed_reason="no_markers", brackets=brackets
         )
     scene = parsed.clean_text
-    resolver = semantic_lm.open_resolver(clip)
+    if isinstance(clip, semantic_server.Server):
+        resolver = semantic_server.ServerResolver(clip)
+    else:
+        resolver = semantic_lm.open_resolver(clip)
     resolver.refuse_control_text(scene)
     kinds = [intent(m.phrase, scene[:m.start]) for m in parsed.markers]
     categories = [m for m, k in zip(parsed.markers, kinds) if k == "category"]
@@ -378,7 +382,9 @@ def _resolve_single(clip, text, cfg):
         problems.append(message)
         logging.warning("Semantic Prompt: %s", message)
 
-    if categories:
+    if categories and isinstance(clip, semantic_server.Server):
+        report = resolver.resolve_names(scene, categories, cfg)
+    elif categories:
         # Keep the original marker grammar for the name resolver. Hide only script delimiters.
         name_source = source
         if jobs:
@@ -400,6 +406,7 @@ def _resolve_single(clip, text, cfg):
                                                 resolver=resolver)
         if report.bypassed_reason:
             raise ValueError(f"Semantic resolution blocked: {report.bypassed_reason}")
+    if categories:
         # A phrase for which the model has no name stays as written. Other failures stop the run.
         nameless = [e.falls_back and any(x["result"] == "no_answer" for x in e.attempt_log) for e in report.entries]
         if len(report.entries) != len(categories) or any(
@@ -610,7 +617,6 @@ def first_letter(kind, left, seed, position):
 
 def generate(resolver, scene, jobs, cfg):
     """Batch independent requests. Keep dependencies local to a conversation or movement."""
-    tok, clip = resolver.tok, resolver.clip
     head, tail = resolver.frame(_SYSTEM)
     identity = resolver.identity(head, tail)
     device = str(resolver.device)
@@ -648,14 +654,7 @@ def generate(resolver, scene, jobs, cfg):
         cached = cache.get(key)
         if cached is not None:
             return cached, True
-    backend = resolver.backend(scene)
-    prefix = exp._raw_encode_ids(tok, head)
-    pk = exp.prefix_cache_key(clip.cond_stage_model, identity, prefix, str(getattr(backend, "cache_tag", device)))
-    kv = exp._DEFAULT_PREFIX_CACHE.get(pk) if identity.in_memory_cacheable else None
-    if kv is None:
-        kv = backend.build_prefix(prefix)
-        if identity.in_memory_cacheable:
-            exp._DEFAULT_PREFIX_CACHE.put(pk, kv, clip.cond_stage_model)
+    write = resolver.script_writer(head, tail, identity, scene)
     chains, levels, focus = {}, {}, {}
     for i, (m, kind) in enumerate(jobs):
         label = (kind, "" if kind in ("dialogue", "yoga") else exp._norm_words(m.phrase))
@@ -696,7 +695,7 @@ def generate(resolver, scene, jobs, cfg):
                     if letter:
                         q += f"\nStart with a word that begins with the letter {letter.upper() if kind in ('dialogue', 'yoga') else letter}."
                     sample = exp.single_draw_seed(exp.single_draw_seed(cfg.draw_seed, seed), m.index)
-                    rows.append((exp._raw_encode_ids(tok, q + tail), m.phrase, slots[i],
+                    rows.append((q, m.phrase, slots[i],
                                  exp.retry_draw_seed(sample, attempt) if attempt else sample))
                 settings = replace(
                     cfg,
@@ -706,7 +705,7 @@ def generate(resolver, scene, jobs, cfg):
                     gate=_SCRIPT_GATE,
                     opening=_SCRIPT_OPENING,
                 )
-                answers = backend.generate_rows(kv, rows, settings)
+                answers = write(rows, settings)
                 for i, item in zip(part, answers, strict=True):
                     m, kind = jobs[i]
                     value = clean_answer(kind, item["text"], scene[:m.start], scene[m.end:])
@@ -729,5 +728,5 @@ def generate(resolver, scene, jobs, cfg):
                              f"{[jobs[i][0].index for i in ready if i not in done]} after three attempts.")
     result = [done[i] for i in range(len(jobs))]
     cache.put(key, result, cacheable=identity.in_memory_cacheable,
-              scope=identity.model_scope, owner=clip.cond_stage_model)
+              scope=identity.model_scope, owner=getattr(resolver.clip, "cond_stage_model", None))
     return result, False

@@ -1,0 +1,61 @@
+{
+  "1": {
+    "class_type": "PrimitiveStringMultiline",
+    "inputs": {
+      "value": "<Picture 1> A garden with [[tropical plants]].\n[0-5s]\nShe performs [[yoga action]].\n[5-10s]\nShe performs [[yoga action]]. Her friend says: [[dialogue encouraging her]]."
+    }
+  },
+  "363": {
+    "class_type": "SemanticResolverServer",
+    "inputs": {
+      "base_url": "http://127.0.0.1:8081/v1",
+      "model": "",
+      "reasoning": "off",
+      "max_tokens": 2048
+    }
+  },
+  "364": {
+    "class_type": "Krea2SemanticPrompt",
+    "inputs": {
+      "semantic_expand": true,
+      "semantic_seed": 0,
+      "expand_pool_mode": "direct",
+      "expand_reject_duplicates": false,
+      "expand_member_check": false,
+      "resolver_clip": [
+        "363",
+        0
+      ],
+      "text": [
+        "1",
+        0
+      ]
+    }
+  },
+  "197": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+      "type": "minimax",
+      "device": "default"
+    }
+  },
+  "365": {
+    "class_type": "PreviewAny",
+    "inputs": {
+      "source": [
+        "364",
+        0
+      ]
+    }
+  },
+  "366": {
+    "class_type": "PreviewAny",
+    "inputs": {
+      "source": [
+        "364",
+        1
+      ]
+    }
+  }
+}

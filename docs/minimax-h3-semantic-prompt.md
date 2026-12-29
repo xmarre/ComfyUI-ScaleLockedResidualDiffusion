@@ -9,7 +9,8 @@ fragment with a text source and the two loaders.
 
 1. Send the processed positive prompt from Impact or another string source to `text`.
 2. Connect a CLIP Loader with a complete language model to `resolver_clip`, for example
-   `qwen3vl_4b_fp8_scaled.safetensors` with type `krea2`. See [Resolver models](#resolver-models).
+   `qwen3vl_4b_fp8_scaled.safetensors` with type `krea2`. See [Resolver models](#resolver-models). A running
+   language model server can take its place. See [Language model server](#language-model-server).
 3. Connect `expanded_text` to Continuum's `sequence_prompt`. Keep the MiniMax loader, LoRAs and references
    connected to Continuum as usual. The resolver sees the supplied text only. It cannot see the reference
    images or infer constraints from downstream LoRAs.
@@ -87,6 +88,42 @@ always give better names. Some models answer with the marked phrase itself. The 
 name with its own request, up to three times. The report shows such an answer as `echo` in the `attempt_log`.
 
 Caches are separate for each loaded model, so switching models never returns the answers of another model.
+
+## Language model server
+
+**Resolver Server (OpenAI API)** connects the same `resolver_clip` input to an OpenAI-compatible chat server, for
+example Basalt, llama.cpp or LM Studio. ComfyUI then loads no resolver. See the
+[example](../workflows/minimax-h3-semantic-prompt-server.api.json).
+
+| Input | Meaning |
+| --- | --- |
+| `base_url` | API address, for example `http://127.0.0.1:8081/v1`. Without a path, `/v1` is added. Only this computer and private IP addresses are allowed. |
+| `model` | Model name for the server. Empty uses the reported model if there is exactly one. |
+| `reasoning` | `off` sends `chat_template_kwargs: {"enable_thinking": false}`. If the server refuses the field, the node repeats the request without it. `server default` never sends it. |
+| `max_tokens` | Limit of one answer, reasoning included. |
+
+Sampling settings such as temperature stay those of the server. The node sends a seed with each request. A `<think>`
+block in an answer is removed. The server must support Chat Completions. Its `/v1/models` route is used only
+when `model` is empty. API keys are not supported, because ComfyUI stores inputs in saved workflows and images.
+
+Marker recognition, script requests, first letters, retries and the report are the same as with a CLIP. These parts differ,
+because a server returns text and no token probabilities:
+
+- **Names** come from lists. One request asks for several names for a phrase, and the semantic seed selects from the list.
+  Markers with the same phrase share the list and take different names. `fixed_8` selects from one list of eight for all
+  seeds, `independent_blocks` uses a new list for every eight seeds, and `direct` a new list of 16 for each seed. `anchored`
+  equals `fixed_8` for seeds 0 to 7 and then uses new lists without those names.
+- **`expand_member_check`** asks a yes/no question for each selected name and takes the next name after a "no".
+- **Requests** run one after another. `requests` in the report counts those of the run.
+- **Repeatability** within a session comes from the cache. After a restart, the same seed gives the same result only if
+  the server honors the request seed. The cache key has the address and model name. After loading other weights under the
+  same name, change the semantic seed or restart ComfyUI.
+
+The server keeps its GPU memory during sampling, and ComfyUI cannot unload it. A server on the same GPU leaves less memory
+for the video model. An interrupt in ComfyUI closes the connection.
+
+`Krea 2 Semantic Text Encode` expands with its own text encoder and does not accept a server. To use a server for
+Krea 2, connect `expanded_text` to its text input.
 
 ## Marker behavior
 
