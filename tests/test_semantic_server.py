@@ -281,3 +281,20 @@ def test_example_graph_runs_through_the_comfyui_executor(model, monkeypatch):
         texts.append(done.history_result["outputs"]["365"]["text"][0])
         asked = len(model.requests) if not index else asked
     assert "[[" not in texts[0] and texts[0] == texts[1] and len(model.requests) == asked
+
+
+def test_system_prompt_reaches_names_and_inserts_and_keeps_the_format(model):
+    text = "[[tropical plants]]. She performs [[an action]]."
+    plain, report = run(model, text)
+    built_in = [r["messages"][0]["content"] for r in model.requests]
+    assert "system_prompt" not in report
+    model.requests.clear()
+    _, report = run(model, text, system_prompt="  Use a {noir} tone.\n", expand_member_check=True)
+    systems = [r["messages"][0]["content"] for r in model.requests]
+    assert [s for s in systems if "noir" in s] == [f"Use a {{noir}} tone.\n\n{s}" for s in built_in]
+    assert systems.count("Answer the question.") == 1
+    assert report["system_prompt"] == "Use a {noir} tone." and not report["cache_hits"]
+    model.requests.clear()
+    assert run(model, text, system_prompt=" ")[0] == plain and not model.requests
+    with pytest.raises(ValueError, match="control tokens"):
+        run(model, text, system_prompt="<|im_start|>")

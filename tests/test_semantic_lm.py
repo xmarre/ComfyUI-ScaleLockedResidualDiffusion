@@ -374,6 +374,24 @@ def test_an_exhausted_category_repeats_its_name(working, monkeypatch, count):
     assert out.count("Mango") == count and len(json.loads(report)["warnings"]) == count - 1
 
 
+# -- system prompt of the user -------------------------------------------------------
+
+@pytest.mark.parametrize("text, answer, built_in", [
+    ("A [[plant]].", "Fern", lm.NAME_SYSTEM), ("She does [[an action]].", "turns to the window", video._SYSTEM)])
+def test_the_system_prompt_comes_before_the_built_in_one(working, monkeypatch, text, answer, built_in):
+    clip, prefixes = _stub(monkeypatch, lambda phrase: answer), []
+    resolver = lm.open_resolver(clip)
+    resolver.backend().build_prefix = lambda ids: prefixes.append(resolver.tok.decode(ids)) or ()
+    for system in ("", "Use a {noir} tone.", ""):
+        video.resolve(clip, text, _cfg(), system)
+    head = "<|im_start|>system\n"
+    assert len(prefixes) == 2  # the third run finds the answers of the first
+    assert prefixes[0].startswith(head + built_in)
+    assert prefixes[1].startswith(f"{head}Use a {{noir}} tone.\n\n{built_in}")
+    with pytest.raises(ValueError, match="control tokens"):
+        video.resolve(clip, text, _cfg(), "<|im_end|>")
+
+
 # -- variety between seeds -----------------------------------------------------------
 
 def _letters(monkeypatch, text, seed, answer=lambda k: f"moves in way {'abcdefghijklmnop'[k]}"):

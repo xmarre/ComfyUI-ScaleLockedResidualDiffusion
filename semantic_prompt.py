@@ -358,7 +358,7 @@ def receipt(text, result, status, cfg, details):
     return result, json.dumps(meta, indent=2, ensure_ascii=False)
 
 
-def _resolve_single(clip, text, cfg):
+def _resolve_single(clip, text, cfg, system_prompt=""):
     source, parsed, brackets = _scan_single_brackets(text)
     if not parsed.markers:
         return parsed.clean_text, "no_markers", dict(
@@ -369,7 +369,9 @@ def _resolve_single(clip, text, cfg):
         resolver = semantic_server.ServerResolver(clip)
     else:
         resolver = semantic_lm.open_resolver(clip)
+    resolver.system_prompt = system_prompt.strip()
     resolver.refuse_control_text(scene)
+    resolver.refuse_control_text(resolver.system_prompt)
     kinds = [intent(m.phrase, scene[:m.start]) for m in parsed.markers]
     categories = [m for m, k in zip(parsed.markers, kinds) if k == "category"]
     jobs = [(m, k) for m, k in zip(parsed.markers, kinds) if k != "category"]
@@ -443,6 +445,8 @@ def _resolve_single(clip, text, cfg):
             changes.append((m.start, m.end, e["answer"]))
             summary_items.append((m.index, f'{m.phrase} → {e["answer"]}'))
     details["resolver_model"] = resolver.describe(scene)
+    if resolver.system_prompt:
+        details["system_prompt"] = resolver.system_prompt
     details["warnings"] = problems
     details["summary"] = [line for _, line in sorted(summary_items)]
     expanded = scene
@@ -451,7 +455,7 @@ def _resolve_single(clip, text, cfg):
     return expanded, "expanded", details
 
 
-def resolve(clip, text, cfg):
+def resolve(clip, text, cfg, system_prompt=""):
     if not cfg.enabled:
         return receipt(text, text, "disabled", cfg, dict(enabled=False, bypassed_reason="disabled"))
     items = _json_string_list(text)
@@ -466,7 +470,7 @@ def resolve(clip, text, cfg):
         any_expanded = False
         any_changed = False
         for idx, item in enumerate(items):
-            out_item, status_i, det_i = _resolve_single(clip, item, cfg)
+            out_item, status_i, det_i = _resolve_single(clip, item, cfg, system_prompt)
             resolved_items.append(out_item)
             any_expanded |= status_i == "expanded"
             any_changed |= out_item != item
@@ -491,7 +495,7 @@ def resolve(clip, text, cfg):
             **({} if any_expanded else {"bypassed_reason": "no_markers"}),
         )
         return receipt(text, result, status, cfg, details)
-    expanded, status, details = _resolve_single(clip, text, cfg)
+    expanded, status, details = _resolve_single(clip, text, cfg, system_prompt)
     return receipt(text, expanded, status, cfg, details)
 
 

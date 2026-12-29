@@ -81,6 +81,13 @@ MEMBER_QUESTION = ("Subject: {subject}. Proposed answer: {answer}. "
 
 # Self-check: every working language model copies a short list from its own context almost with certainty.
 CHECK_SYSTEM = "You repeat text."
+
+
+def joined_system(custom: str, built_in: str) -> str:
+    """The user's system prompt before the built-in one, which defines the answer format that the node reads."""
+    return f"{custom}\n\n{built_in}" if custom else built_in
+
+
 CHECK_ANSWER = "river, candle, window, garden, silver, mountain, button, paper"
 CHECK_MIN_LOG_PROB = -2.5
 # Logits of trained models spread by a few units. A projection without its quantization scale gives hundreds to thousands,
@@ -412,6 +419,8 @@ class Resolver:
     :func:`krea2_semantic_expand._model_identity`.
     """
 
+    system_prompt = ""  # of the user; requests for names and inserts have it, the self-check does not
+
     def __init__(self, clip, lm: LanguageModel):
         self.clip, self.lm = clip, lm
         self.tok = _tokenizer_of(lm.tokenizer)
@@ -446,7 +455,7 @@ class Resolver:
         batched = supports_batched_engine(self.lm.core)
         if batched and self._window is not None:
             # The batched engine has no sliding mask. Leave room for the instructions, the answer and the row padding.
-            batched = len(exp._raw_encode_ids(self.tok, text)) + 512 <= self._window
+            batched = len(exp._raw_encode_ids(self.tok, self.system_prompt + text)) + 512 <= self._window
         if batched:
             return BatchedBackend
         if not callable(getattr(self.lm.transformer, "init_kv_cache", None)):
@@ -462,7 +471,7 @@ class Resolver:
     # -- requests ----------------------------------------------------------
 
     def frame(self, system: str) -> tuple[str, str]:
-        head, tail = self.chat.frame(system)
+        head, tail = self.chat.frame(joined_system(self.system_prompt, system))
         return head, tail + self.check.reasoning
 
     def name_frame(self) -> tuple[str, str]:

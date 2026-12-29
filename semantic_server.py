@@ -21,7 +21,7 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from . import krea2_semantic_expand as exp
-from .semantic_lm import MEMBER_QUESTION, _CheckCache
+from .semantic_lm import MEMBER_QUESTION, _CheckCache, joined_system
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +166,7 @@ class ServerResolver:
 
     clip = None  # no ComfyUI model stands behind the answers
     device = "server"
+    system_prompt = ""
 
     def __init__(self, server: Server):
         self.server = server
@@ -221,7 +222,7 @@ class ServerResolver:
             raise ValueError("Semantic prompt: the text contains control tokens of a language model (<|).")
 
     def frame(self, system: str) -> tuple[str, str]:
-        return system, ""
+        return joined_system(self.system_prompt, system), ""
 
     def identity(self, prefix: str, suffix: str) -> exp.ModelIdentity:
         return exp.ModelIdentity(te_class="server", te_precision="", execution_dtype="", tokenizer_metadata={},
@@ -250,7 +251,8 @@ class ServerResolver:
 
     def _names(self, scene: str, phrase: str, count: int, needed: int, seed: int, without=()) -> tuple[list[str], bool, int]:
         """``(names, cache hit, requests)``: up to ``count`` different names, and at least ``needed`` if the model has them."""
-        key = exp._sha256_json((NAMES_VERSION, self.identity(NAMES_SYSTEM, NAMES_REQUEST).memory_fields(), scene, phrase, count,
+        system, _ = self.frame(NAMES_SYSTEM)
+        key = exp._sha256_json((NAMES_VERSION, self.identity(system, NAMES_REQUEST).memory_fields(), scene, phrase, count,
                                 needed, seed, list(without)))
         found = _NAMES.get(key)
         if found is not None:
@@ -262,7 +264,7 @@ class ServerResolver:
             listed = [*without, *names.values()]
             if listed:
                 request += "\nDo not list: " + ", ".join(listed)
-            answer, complete = self.chat(NAMES_SYSTEM, request, exp.retry_draw_seed(seed, attempt) if attempt else seed)
+            answer, complete = self.chat(system, request, exp.retry_draw_seed(seed, attempt) if attempt else seed)
             lines = answer.splitlines()
             for line in lines if complete else lines[:-1]:
                 name = clean_name(line, phrase)

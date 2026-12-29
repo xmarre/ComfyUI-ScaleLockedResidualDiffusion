@@ -125,6 +125,20 @@ for the video model. An interrupt in ComfyUI closes the connection.
 `Krea 2 Semantic Text Encode` expands with its own text encoder and does not accept a server. To use a server for
 Krea 2, connect `expanded_text` to its text input.
 
+## System prompt
+
+`system_prompt` gives the language model your own instructions, for example a genre, a period, a tone or things to
+avoid. It works with a CLIP and with a server, and it applies to names and to script inserts. The marked text itself
+belongs in the prompt, not here.
+
+Your text comes first in the system message. The built-in instructions follow it and cannot be replaced, because the
+node reads answers in their format: names only, or one line. An instruction that asks for another format can cause
+retries or an error. An empty field sends exactly the built-in instructions. The yes/no question of
+`expand_member_check` does not include your text.
+
+A changed system prompt gives new answers for the same seed. The report shows the text as `system_prompt`. Control
+tokens of the model, such as `<|im_start|>`, are refused.
+
 ## Marker behavior
 
 Use double brackets around natural-language instructions. For example:

@@ -1019,6 +1019,10 @@ class Krea2SemanticPrompt:
                 "tooltip": "Retry duplicate names in a category pool. Repeated categories enable this automatically."}),
             "expand_member_check": ("BOOLEAN", {"default": False,
                 "tooltip": "Check category membership with the resolver. Applies to category names only."}),
+        }, "optional": {
+            "system_prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False, "tooltip":
+                "Your instructions for the language model, for example style, setting or tone. They come before the built-in "
+                "instructions, which keep the answer format. Empty uses only the built-in instructions."}),
         }}
 
     def check_lazy_status(self, text, semantic_expand, resolver_clip=None, **kwargs):
@@ -1027,12 +1031,13 @@ class Krea2SemanticPrompt:
         return []
 
     def expand(self, text, semantic_expand, semantic_seed, expand_pool_mode,
-               expand_reject_duplicates=False, expand_member_check=False, resolver_clip=None):
+               expand_reject_duplicates=False, expand_member_check=False, resolver_clip=None,
+               system_prompt=""):
         cfg = _semantic_expand.ExpandConfig(
             enabled=semantic_expand, semantic_seed=semantic_seed, pool_mode=expand_pool_mode,
             reject_duplicates=expand_reject_duplicates, member_check=expand_member_check,
         )
-        return semantic_prompt.resolve(resolver_clip, text, cfg)
+        return semantic_prompt.resolve(resolver_clip, text, cfg, system_prompt)
 
 
 class SemanticResolverLoader:
