@@ -20,6 +20,7 @@ from . import krea2_semantic as semantic
 from . import krea2_semantic_expand as _semantic_expand
 from . import semantic_prompt
 from . import semantic_lm
+from . import semantic_server
 from . import krea2_guidance_ops as ops
 
 logger = logging.getLogger(__name__)
@@ -1006,8 +1007,8 @@ class Krea2SemanticPrompt:
     def INPUT_TYPES(cls):
         return {"required": {
             "text": ("STRING", {"forceInput": True}),
-            "resolver_clip": ("CLIP", {"lazy": True, "tooltip":
-                "A CLIP whose text encoder is a complete autoregressive language model: token embeddings, all layers, final "
+            "resolver_clip": (f"CLIP,{semantic_server.SOCKET_TYPE}", {"lazy": True, "tooltip":
+                "The language model: a Resolver Server, or a CLIP whose text encoder is a complete autoregressive language model: token embeddings, all layers, final "
                 "norm and output projection. The type of the CLIP loader does not matter as long as it loads the model."}),
             "semantic_expand": ("BOOLEAN", {"default": True, "tooltip": "Off passes the input through verbatim."}),
             "semantic_seed": ("INT", {"default": 0, "min": 0, "max": _semantic_expand.MAX_WIDGET_SEED,
@@ -1018,6 +1019,10 @@ class Krea2SemanticPrompt:
                 "tooltip": "Retry duplicate names in a category pool. Repeated categories enable this automatically."}),
             "expand_member_check": ("BOOLEAN", {"default": False,
                 "tooltip": "Check category membership with the resolver. Applies to category names only."}),
+        }, "optional": {
+            "system_prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False, "tooltip":
+                "Your instructions for the language model, for example style, setting or tone. They come before the built-in "
+                "instructions, which keep the answer format. Empty uses only the built-in instructions."}),
         }}
 
     def check_lazy_status(self, text, semantic_expand, resolver_clip=None, **kwargs):
@@ -1026,12 +1031,13 @@ class Krea2SemanticPrompt:
         return []
 
     def expand(self, text, semantic_expand, semantic_seed, expand_pool_mode,
-               expand_reject_duplicates=False, expand_member_check=False, resolver_clip=None):
+               expand_reject_duplicates=False, expand_member_check=False, resolver_clip=None,
+               system_prompt=""):
         cfg = _semantic_expand.ExpandConfig(
             enabled=semantic_expand, semantic_seed=semantic_seed, pool_mode=expand_pool_mode,
             reject_duplicates=expand_reject_duplicates, member_check=expand_member_check,
         )
-        return semantic_prompt.resolve(resolver_clip, text, cfg)
+        return semantic_prompt.resolve(resolver_clip, text, cfg, system_prompt)
 
 
 class SemanticResolverLoader:
@@ -1065,8 +1071,37 @@ class SemanticResolverLoader:
                                                  model_options=options),)
 
 
+class SemanticResolverServer:
+    """Use a running language model server for the semantic prompt."""
+
+    CATEGORY = "loaders/scale_locked"
+    RETURN_TYPES = (semantic_server.SOCKET_TYPE,)
+    RETURN_NAMES = ("resolver_server",)
+    FUNCTION = "connect"
+    DESCRIPTION = ("Connects 'Semantic Prompt (Language Model Resolver)' to an OpenAI-compatible chat server such as Basalt, "
+                   "llama.cpp or LM Studio. The server keeps its model loaded; ComfyUI does not manage that memory.")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "base_url": ("STRING", {"default": "http://127.0.0.1:8081/v1", "tooltip":
+                "API address of the server. Only this computer and private network addresses are allowed."}),
+            "model": ("STRING", {"default": "", "tooltip":
+                "Model name for the server. Empty uses the model that the server reports, if there is only one."}),
+            "reasoning": (list(semantic_server.REASONING), {"default": "off", "tooltip":
+                "Off asks the server for direct answers (enable_thinking: false). Short inserts do not need reasoning, and it "
+                "multiplies the time of every marker."}),
+            "max_tokens": ("INT", {"default": 2048, "min": 64, "max": 32768, "step": 64, "tooltip":
+                "Limit of one answer, reasoning included. Raise it if the model reasons."}),
+        }}
+
+    def connect(self, base_url, model, reasoning, max_tokens):
+        return (semantic_server.Server(semantic_server.normalize_url(base_url), model.strip(), reasoning, max_tokens),)
+
+
 NODE_CLASS_MAPPINGS = {
     "Krea2SemanticPrompt": Krea2SemanticPrompt,
+    "SemanticResolverServer": SemanticResolverServer,
     "SemanticResolverLoader": SemanticResolverLoader,
     "Krea2SemanticTextEncode": Krea2SemanticTextEncode,
     "Krea2TokenGuidance": Krea2TokenGuidance,
@@ -1075,6 +1110,7 @@ NODE_CLASS_MAPPINGS = {
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Krea2SemanticPrompt": "Semantic Prompt (Language Model Resolver)",
+    "SemanticResolverServer": "Resolver Server (OpenAI API)",
     "SemanticResolverLoader": "Load Resolver CLIP (Output Projection)",
     "Krea2SemanticTextEncode": "Krea 2 Semantic Text Encode (Scale-Locked)",
     "Krea2TokenGuidance": "Krea 2 Token Guidance (Scale-Locked)",
